@@ -141,4 +141,37 @@ public struct RequestRecord: Codable, Sendable, Equatable {
         self.autoApproveAfterGuardrails = autoApproveAfterGuardrails
         self.builtinVeilMCP = builtinVeilMCP
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, threadID, presentThreadID, turnID, itemID, sessionID, nativeID
+        case kind, risk, status, command, cwd, reason, paths, options, questions
+        case sourceLabel, resolution, cancelReason, createdAt
+        case autoApproveAfterGuardrails, builtinVeilMCP
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(RequestID.self, forKey: .id)
+        threadID = try container.decode(ThreadID.self, forKey: .threadID)
+        presentThreadID = try container.decode(ThreadID.self, forKey: .presentThreadID)
+        turnID = try container.decodeIfPresent(TurnID.self, forKey: .turnID)
+        itemID = try container.decodeIfPresent(ItemID.self, forKey: .itemID)
+        sessionID = try container.decodeIfPresent(SessionID.self, forKey: .sessionID)
+        nativeID = try container.decode(String.self, forKey: .nativeID)
+        kind = try container.decode(RequestKind.self, forKey: .kind)
+        risk = try container.decode(Risk.self, forKey: .risk)
+        status = try container.decode(RequestStatus.self, forKey: .status)
+        command = try container.decodeIfPresent(String.self, forKey: .command)
+        cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
+        reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        paths = try container.decodeIfPresent([String].self, forKey: .paths) ?? []
+        options = try container.decodeIfPresent([DecisionOption].self, forKey: .options) ?? []
+        questions = try container.decodeIfPresent([QuestionRecord].self, forKey: .questions) ?? []
+        sourceLabel = try container.decodeIfPresent(String.self, forKey: .sourceLabel)
+        resolution = try container.decodeIfPresent(Resolution.self, forKey: .resolution)
+        cancelReason = try container.decodeIfPresent(String.self, forKey: .cancelReason)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        autoApproveAfterGuardrails = try container.decodeIfPresent(Bool.self, forKey: .autoApproveAfterGuardrails) ?? false
+        builtinVeilMCP = try container.decodeIfPresent(Bool.self, forKey: .builtinVeilMCP) ?? false
+    }
 }

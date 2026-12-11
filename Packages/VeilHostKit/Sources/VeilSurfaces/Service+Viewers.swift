@@ -244,4 +244,12 @@ extension BrowserService {
             reconcileViewers(page)
         }
     }
+
+    /// Starts the kernel in the background when a person opens the browser panel, so the first page does not wait for it.
+    public func prewarm() {
+        guard isAvailable else { return }
+        let busy = state.withLock { s in s.stopping || s.launching != nil || (s.kernel.map { $0.process.exitStatus == nil } ?? false) }
+        guard !busy else { return }
+        Task { [weak self] in _ = try? await self?.kernel() }
+    }
 }

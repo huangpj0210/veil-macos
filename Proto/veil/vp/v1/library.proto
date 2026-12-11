@@ -55,6 +55,12 @@ message McpCatalogEntry {
   repeated McpCatalogField fields = 3;
   repeated string expected_tools = 4;
 }
+message BuiltinMcpPolicy {
+  string group_id = 1; // "browser" | "tasks" | "schedules" | "wait" | "collab"
+  bool enabled = 2;
+  repeated string excluded_instances = 3;
+  map<string, bool> project_overrides = 4;
+}
 message AgentLibrary {
   uint64 revision = 1;
   repeated Skill skills = 2;
@@ -63,6 +69,7 @@ message AgentLibrary {
   // Read-only host projection, never a user server or a session credential.
   BuiltinMcpServer builtin_mcp = 5;
   repeated McpCatalogEntry mcp_catalog = 6;
+  repeated BuiltinMcpPolicy builtin_policies = 7;
 }
 message BuiltinMcpServer {
   string name = 1;
@@ -81,6 +88,7 @@ message LibraryRequest {
   map<string, string> secrets = 6; // omitted keys named by secret_keys keep their previous values
   AgentEnvironment environment = 7;
   bool refresh_from_source = 8;
+  BuiltinMcpPolicy builtin_policy = 9;
 }
 message SkillPreview { string markdown = 1; }
 message McpTestResult { repeated string tools = 1; }

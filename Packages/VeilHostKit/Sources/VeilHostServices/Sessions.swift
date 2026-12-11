@@ -241,10 +241,13 @@ actor SessionManager {
             request.environment["VEIL_MODEL"] = model
         }
         var issuedTokens: [String] = []
-        if let builtinEndpoint = mcp?.issue(
+        let disabledBuiltin = await library.disabledBuiltinGroups(for: record, projectID: effect.projectID)
+        if disabledBuiltin.count < VPBuiltinMcpGroup.allCases.count,
+           let builtinEndpoint = mcp?.issue(
             for: effect.threadID,
             videoInput: record.capabilities.videoInput,
-            inlineVideoResource: record.capabilities.mcpInlineVideoResource
+            inlineVideoResource: record.capabilities.mcpInlineVideoResource,
+            disabledGroups: disabledBuiltin
         ) {
             request.mcp = builtinEndpoint
             issuedTokens.append(builtinEndpoint.token)

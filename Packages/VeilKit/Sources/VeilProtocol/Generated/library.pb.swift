@@ -193,6 +193,25 @@ public nonisolated struct VPMcpCatalogEntry: Sendable {
   public init() {}
 }
 
+public nonisolated struct VPBuiltinMcpPolicy: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "browser" | "tasks" | "schedules" | "wait" | "collab"
+  public var groupID: String = String()
+
+  public var enabled: Bool = false
+
+  public var excludedInstances: [String] = []
+
+  public var projectOverrides: Dictionary<String,Bool> = [:]
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct VPAgentLibrary: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -217,6 +236,8 @@ public nonisolated struct VPAgentLibrary: Sendable {
   public mutating func clearBuiltinMcp() {self._builtinMcp = nil}
 
   public var mcpCatalog: [VPMcpCatalogEntry] = []
+
+  public var builtinPolicies: [VPBuiltinMcpPolicy] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -302,6 +323,15 @@ public nonisolated struct VPLibraryRequest: @unchecked Sendable {
     get {_storage._refreshFromSource}
     set {_uniqueStorage()._refreshFromSource = newValue}
   }
+
+  public var builtinPolicy: VPBuiltinMcpPolicy {
+    get {_storage._builtinPolicy ?? VPBuiltinMcpPolicy()}
+    set {_uniqueStorage()._builtinPolicy = newValue}
+  }
+  /// Returns true if `builtinPolicy` has been explicitly set.
+  public var hasBuiltinPolicy: Bool {_storage._builtinPolicy != nil}
+  /// Clears the value of `builtinPolicy`. Subsequent reads from it will return its default value.
+  public mutating func clearBuiltinPolicy() {_uniqueStorage()._builtinPolicy = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -749,9 +779,54 @@ nonisolated extension VPMcpCatalogEntry: SwiftProtobuf.Message, SwiftProtobuf._M
   }
 }
 
+nonisolated extension VPBuiltinMcpPolicy: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BuiltinMcpPolicy"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}group_id\0\u{1}enabled\0\u{3}excluded_instances\0\u{3}project_overrides\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.groupID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.enabled) }()
+      case 3: try { try decoder.decodeRepeatedStringField(value: &self.excludedInstances) }()
+      case 4: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBool>.self, value: &self.projectOverrides) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.groupID.isEmpty {
+      try visitor.visitSingularStringField(value: self.groupID, fieldNumber: 1)
+    }
+    if self.enabled != false {
+      try visitor.visitSingularBoolField(value: self.enabled, fieldNumber: 2)
+    }
+    if !self.excludedInstances.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.excludedInstances, fieldNumber: 3)
+    }
+    if !self.projectOverrides.isEmpty {
+      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufBool>.self, value: self.projectOverrides, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPBuiltinMcpPolicy, rhs: VPBuiltinMcpPolicy) -> Bool {
+    if lhs.groupID != rhs.groupID {return false}
+    if lhs.enabled != rhs.enabled {return false}
+    if lhs.excludedInstances != rhs.excludedInstances {return false}
+    if lhs.projectOverrides != rhs.projectOverrides {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension VPAgentLibrary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AgentLibrary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}revision\0\u{1}skills\0\u{1}servers\0\u{1}environments\0\u{3}builtin_mcp\0\u{3}mcp_catalog\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}revision\0\u{1}skills\0\u{1}servers\0\u{1}environments\0\u{3}builtin_mcp\0\u{3}mcp_catalog\0\u{3}builtin_policies\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -765,6 +840,7 @@ nonisolated extension VPAgentLibrary: SwiftProtobuf.Message, SwiftProtobuf._Mess
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.environments) }()
       case 5: try { try decoder.decodeSingularMessageField(value: &self._builtinMcp) }()
       case 6: try { try decoder.decodeRepeatedMessageField(value: &self.mcpCatalog) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.builtinPolicies) }()
       default: break
       }
     }
@@ -793,6 +869,9 @@ nonisolated extension VPAgentLibrary: SwiftProtobuf.Message, SwiftProtobuf._Mess
     if !self.mcpCatalog.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.mcpCatalog, fieldNumber: 6)
     }
+    if !self.builtinPolicies.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.builtinPolicies, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -803,6 +882,7 @@ nonisolated extension VPAgentLibrary: SwiftProtobuf.Message, SwiftProtobuf._Mess
     if lhs.environments != rhs.environments {return false}
     if lhs._builtinMcp != rhs._builtinMcp {return false}
     if lhs.mcpCatalog != rhs.mcpCatalog {return false}
+    if lhs.builtinPolicies != rhs.builtinPolicies {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -855,7 +935,7 @@ nonisolated extension VPBuiltinMcpServer: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".LibraryRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}revision\0\u{1}id\0\u{3}import_path\0\u{1}skill\0\u{1}server\0\u{1}secrets\0\u{1}environment\0\u{3}refresh_from_source\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}revision\0\u{1}id\0\u{3}import_path\0\u{1}skill\0\u{1}server\0\u{1}secrets\0\u{1}environment\0\u{3}refresh_from_source\0\u{3}builtin_policy\0")
 
   fileprivate class _StorageClass {
     var _revision: UInt64 = 0
@@ -866,6 +946,7 @@ nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
     var _secrets: Dictionary<String,String> = [:]
     var _environment: VPAgentEnvironment? = nil
     var _refreshFromSource: Bool = false
+    var _builtinPolicy: VPBuiltinMcpPolicy? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -884,6 +965,7 @@ nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
       _secrets = source._secrets
       _environment = source._environment
       _refreshFromSource = source._refreshFromSource
+      _builtinPolicy = source._builtinPolicy
     }
   }
 
@@ -910,6 +992,7 @@ nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
         case 6: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMap<SwiftProtobuf.ProtobufString,SwiftProtobuf.ProtobufString>.self, value: &_storage._secrets) }()
         case 7: try { try decoder.decodeSingularMessageField(value: &_storage._environment) }()
         case 8: try { try decoder.decodeSingularBoolField(value: &_storage._refreshFromSource) }()
+        case 9: try { try decoder.decodeSingularMessageField(value: &_storage._builtinPolicy) }()
         default: break
         }
       }
@@ -946,6 +1029,9 @@ nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
       if _storage._refreshFromSource != false {
         try visitor.visitSingularBoolField(value: _storage._refreshFromSource, fieldNumber: 8)
       }
+      try { if let v = _storage._builtinPolicy {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -963,6 +1049,7 @@ nonisolated extension VPLibraryRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
         if _storage._secrets != rhs_storage._secrets {return false}
         if _storage._environment != rhs_storage._environment {return false}
         if _storage._refreshFromSource != rhs_storage._refreshFromSource {return false}
+        if _storage._builtinPolicy != rhs_storage._builtinPolicy {return false}
         return true
       }
       if !storagesAreEqual {return false}

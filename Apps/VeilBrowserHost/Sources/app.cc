@@ -12,6 +12,8 @@ void App::OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr
   // occluded and muted explicitly via VeilPageWindow.veilVisible = NO.
   command_line->AppendSwitch("disable-renderer-backgrounding");
   command_line->AppendSwitch("disable-component-update");
+  // Pages from the same site (e.g. multiple routes on one local dev server) share one Renderer process.
+  command_line->AppendSwitch("process-per-site");
 }
 
 void App::OnContextInitialized() { Kernel::Get().Start(); }

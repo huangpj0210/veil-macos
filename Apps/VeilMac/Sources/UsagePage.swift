@@ -41,10 +41,12 @@ struct UsagePage: View {
     var body: some View {
         let providers = AgentOrder.sorted(host.shell.providers.values.filter { !$0.isSynthetic })
         let driverCounts = Dictionary(grouping: providers, by: \.driver).mapValues(\.count)
-        let active = providers.filter(\.canQueryUsage)
+        let queryable = providers.filter(\.canQueryUsage)
+        let active = queryable.filter { store.records[$0.id]?.failure != .notLoggedIn }
         let activeDriverCounts = Dictionary(grouping: active, by: \.driver).mapValues(\.count)
         let activeDrivers = orderedDrivers(in: active)
-        let others = providers.filter { !$0.canQueryUsage }
+        let others = providers.filter { $0.isReady && !$0.capabilities.accountUsage }
+        let visibleLoadingCount = active.filter { store.records[$0.id]?.loading == true }.count
 
         VStack(spacing: 0) {
             TopBar {
@@ -64,12 +66,12 @@ struct UsagePage: View {
 
                     if !active.isEmpty {
                         Button {
-                            store.refreshAll(active)
+                            store.refreshAll(queryable)
                         } label: {
                             HStack(spacing: 5) {
-                                if store.isAnyLoading {
+                                if visibleLoadingCount > 0 {
                                     ProgressView().controlSize(.mini)
-                                    Text("usage.refreshing_count \(store.loadingCount)")
+                                    Text("usage.refreshing_count \(visibleLoadingCount)")
                                 } else {
                                     Image(systemName: "arrow.clockwise")
                                     Text("usage.refresh_all")
@@ -78,13 +80,13 @@ struct UsagePage: View {
                         }
                         .buttonStyle(SecondaryCapsuleStyle())
                         .keyboardShortcut("r")
-                        .disabled(store.isAnyLoading || host.connection != .connected)
+                        .disabled(visibleLoadingCount > 0 || host.connection != .connected)
                         .accessibilityIdentifier("usage.refreshAll")
                     }
                 }
             }
 
-            if providers.isEmpty {
+            if active.isEmpty && others.isEmpty {
                 ContentUnavailableView("usage.no_agents", systemImage: "chart.bar.xaxis")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -103,7 +105,7 @@ struct UsagePage: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             if !active.isEmpty {
-                                kpiStrip(active: active, others: others, driverCount: activeDrivers.count, now: now)
+                                kpiStrip(active: active, driverCount: activeDrivers.count, now: now)
                                 controlToolbar(active: active, activeDrivers: activeDrivers, activeDriverCounts: activeDriverCounts)
                                 activeContent(
                                     filtered: filtered,
@@ -134,7 +136,7 @@ struct UsagePage: View {
 
     // MARK: - KPI Overview Strip
 
-    private func kpiStrip(active: [VPProviderInstance], others: [VPProviderInstance], driverCount: Int, now: Date) -> some View {
+    private func kpiStrip(active: [VPProviderInstance], driverCount: Int, now: Date) -> some View {
         let attentionCount = active.filter {
             let sev = UsageMetrics.severity(for: store.records[$0.id], now: now)
             return sev == .warning || sev == .exhausted
@@ -142,12 +144,10 @@ struct UsagePage: View {
         let resetSoonCount = active.filter {
             UsageMetrics.resetsSoon(store.records[$0.id]?.response?.account, now: now)
         }.count
-        let issueActiveCount = active.filter {
+        let issueCount = active.filter {
             let sev = UsageMetrics.severity(for: store.records[$0.id], now: now)
             return sev == .error || sev == .pastReset
         }.count
-        let notLoggedInCount = others.filter { !$0.isReady }.count
-        let totalIssues = issueActiveCount + notLoggedInCount
 
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
             kpiTile(
@@ -178,16 +178,11 @@ struct UsagePage: View {
             kpiTile(
                 filter: .issues,
                 title: "usage.kpi.issues.title",
-                count: totalIssues,
-                subtitle: totalIssues > 0
-                    ? String(localized: "usage.kpi.issues.sub \(issueActiveCount) \(notLoggedInCount)")
+                count: issueCount,
+                subtitle: issueCount > 0
+                    ? String(localized: "usage.kpi.issues.sub")
                     : String(localized: "usage.kpi.issues.empty"),
-                tint: totalIssues > 0 ? VeilTheme.danger : VeilTheme.tertiaryText,
-                onSelect: {
-                    if notLoggedInCount > 0 {
-                        othersExpanded = true
-                    }
-                }
+                tint: issueCount > 0 ? VeilTheme.danger : VeilTheme.tertiaryText
             )
         }
     }
@@ -197,16 +192,11 @@ struct UsagePage: View {
         title: LocalizedStringKey,
         count: Int,
         subtitle: String,
-        tint: Color,
-        onSelect: (() -> Void)? = nil
+        tint: Color
     ) -> some View {
         let selected = kpiFilter == filter
         return Button {
-            let next: UsageKPIFilter = (selected && filter != .all) ? .all : filter
-            kpiFilter = next
-            if next == filter {
-                onSelect?()
-            }
+            kpiFilter = (selected && filter != .all) ? .all : filter
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -575,7 +565,8 @@ struct UsagePage: View {
     // MARK: - Collapsible Others Section
 
     private func othersSection(others: [VPProviderInstance], hasActive: Bool) -> some View {
-        VStack(spacing: 0) {
+        let expanded = othersExpanded || !hasActive
+        return VStack(spacing: 0) {
             Button {
                 othersExpanded.toggle()
             } label: {
@@ -583,7 +574,7 @@ struct UsagePage: View {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(VeilTheme.secondaryText)
-                        .rotationEffect(.degrees(othersExpanded ? 90 : 0))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                         .frame(width: 14)
                     Text("usage.other")
                         .font(.system(size: 13, weight: .semibold))
@@ -596,7 +587,7 @@ struct UsagePage: View {
                         .padding(.vertical, 2)
                         .background(VeilTheme.background.opacity(0.75), in: Capsule())
                     Spacer(minLength: 8)
-                    Text(othersExpanded ? "usage.other.hint_open" : "usage.other.hint_closed")
+                    Text(expanded ? "usage.other.hint_open" : "usage.other.hint_closed")
                         .font(.system(size: 12))
                         .foregroundStyle(VeilTheme.secondaryText)
                 }
@@ -606,7 +597,7 @@ struct UsagePage: View {
             }
             .buttonStyle(.plain)
 
-            if othersExpanded || !hasActive {
+            if expanded {
                 Divider()
                 ForEach(Array(others.enumerated()), id: \.element.id) { index, provider in
                     if index > 0 { Divider() }
@@ -615,31 +606,12 @@ struct UsagePage: View {
                         Text(verbatim: VeilLabels.instance(provider))
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(VeilTheme.primaryText)
-                        if !provider.isReady {
-                            Text(verbatim: VeilLabels.providerState(provider))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(VeilTheme.warning)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(VeilTheme.warning.opacity(0.12), in: Capsule())
-                        }
                         Spacer(minLength: 12)
-                        if provider.isReady {
-                            Text(verbatim: VeilLabels.dynamic("usage.manual.\(provider.driver)",
-                                                              fallback: String(localized: "usage.unsupported")))
-                                .font(.system(size: 12))
-                                .foregroundStyle(VeilTheme.secondaryText)
-                                .multilineTextAlignment(.trailing)
-                        } else {
-                            Text(verbatim: provider.hasError ? ErrorText.describe(provider.error) : VeilLabels.providerState(provider))
-                                .font(.system(size: 12))
-                                .foregroundStyle(VeilTheme.secondaryText)
-                                .lineLimit(1)
-                            Button("usage.action.go_login") { window.go(.agents) }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(VeilTheme.link)
-                        }
+                        Text(verbatim: VeilLabels.dynamic("usage.manual.\(provider.driver)",
+                                                          fallback: String(localized: "usage.unsupported")))
+                            .font(.system(size: 12))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .multilineTextAlignment(.trailing)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)

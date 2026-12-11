@@ -420,6 +420,266 @@ import VeilTransport
         try await waitUntil { requests.last?.width == 1200 && requests.last?.height == 900 }
     }
 
+    @Test func physicalKeyDownAndUpReachTheInputStream() async throws {
+        _ = NSApplication.shared
+        let (endpoint, peer) = InMemoryTransport.pair()
+        let session = SurfaceSession(client: VPClient(transport: endpoint), surfaceID: "page")
+        var watchID: UInt64 = 0
+        var inputSID: UInt64 = 0
+        var batches: [VPSurfaceInputBatch] = []
+        let host = Task {
+            for try await frame in peer.inbound {
+                if frame.streamOpen.op == VPOperation.surfaceWatch.rawValue {
+                    watchID = frame.streamOpen.sid
+                    let initial = VPSurfaceWatchUpdate.with {
+                        $0.page.surfaceID = "page"
+                        $0.space.threadID = "thread"
+                        $0.space.controller = .none
+                        $0.space.epoch = 1
+                    }
+                    let data = try initial.serializedData()
+                    peer.send(.with { $0.streamItem = .with { $0.sid = watchID; $0.payload = data } })
+                } else if frame.streamOpen.op == VPOperation.surfaceInput.rawValue {
+                    inputSID = frame.streamOpen.sid
+                } else if inputSID != 0, frame.streamItem.sid == inputSID,
+                          let batch = try? VPSurfaceInputBatch(serializedBytes: frame.streamItem.payload) {
+                    batches.append(batch)
+                }
+            }
+        }
+        defer { session.stop(); peer.close(); host.cancel() }
+        session.start()
+        try await waitUntil { session.personMayAct && inputSID != 0 }
+
+        let view = SurfaceInputView(session: session)
+        let event = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+        view.keyDown(with: event)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .down && $0.key.nativeKeyCode == 0 && $0.key.key == "a"
+            }
+        }
+        let sentEvents = batches.flatMap(\.events)
+        let downs = sentEvents.filter { $0.key.phase == .down && $0.key.nativeKeyCode == 0 }
+        #expect(downs.count == 1)
+
+        view.keyUp(with: event)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .up && $0.key.nativeKeyCode == 0 && $0.key.key == "a"
+            }
+        }
+
+        let shiftA = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "A",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+        view.keyDown(with: shiftA)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .down && $0.key.key == "A" && $0.key.code == "KeyA" && ($0.key.modifiers & 1) != 0
+            }
+        }
+
+        let shiftOne = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "!",
+            charactersIgnoringModifiers: "1",
+            isARepeat: false,
+            keyCode: 18
+        ))
+        view.keyDown(with: shiftOne)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .down && $0.key.key == "!" && $0.key.code == "Digit1"
+            }
+        }
+
+        let shiftDown = try #require(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 56
+        ))
+        view.flagsChanged(with: shiftDown)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .down && $0.key.key == "Shift" && $0.key.code == "ShiftLeft"
+            }
+        }
+        let shiftUp = try #require(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 56
+        ))
+        view.flagsChanged(with: shiftUp)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .up && $0.key.key == "Shift" && $0.key.code == "ShiftLeft"
+            }
+        }
+
+        let commandDown = try #require(NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: 55
+        ))
+        view.flagsChanged(with: commandDown)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .down && $0.key.key == "Meta" && $0.key.code == "MetaLeft"
+            }
+        }
+        view.setActive(false)
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.key.phase == .up && $0.key.key == "Meta" && $0.key.code == "MetaLeft"
+            }
+        }
+    }
+
+    @Test func dragAndReleaseOutsideClampToTheNearestEdge() async throws {
+        _ = NSApplication.shared
+        let (endpoint, peer) = InMemoryTransport.pair()
+        let session = SurfaceSession(client: VPClient(transport: endpoint), surfaceID: "page")
+        var watchID: UInt64 = 0
+        var inputSID: UInt64 = 0
+        var batches: [VPSurfaceInputBatch] = []
+        let host = Task {
+            for try await frame in peer.inbound {
+                if frame.streamOpen.op == VPOperation.surfaceWatch.rawValue {
+                    watchID = frame.streamOpen.sid
+                    let initial = VPSurfaceWatchUpdate.with {
+                        $0.page.surfaceID = "page"
+                        $0.space.threadID = "thread"
+                        $0.space.controller = .none
+                        $0.space.epoch = 1
+                    }
+                    let data = try initial.serializedData()
+                    peer.send(.with { $0.streamItem = .with { $0.sid = watchID; $0.payload = data } })
+                } else if frame.streamOpen.op == VPOperation.surfaceInput.rawValue {
+                    inputSID = frame.streamOpen.sid
+                } else if inputSID != 0, frame.streamItem.sid == inputSID,
+                          let batch = try? VPSurfaceInputBatch(serializedBytes: frame.streamItem.payload) {
+                    batches.append(batch)
+                }
+            }
+        }
+        defer { session.stop(); peer.close(); host.cancel() }
+        session.start()
+        try await waitUntil { session.personMayAct && inputSID != 0 }
+
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 100, 100, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+        session.show(try #require(buffer))
+        #expect(session.displayRect == CGRect(x: 0, y: 0, width: 50, height: 50))
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50), styleMask: [.borderless], backing: .buffered, defer: false)
+        let view = SurfaceInputView(session: session)
+        view.frame = NSRect(x: 0, y: 0, width: 50, height: 50)
+        window.contentView?.addSubview(view)
+
+        func mouseEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: -10, y: 25),
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+        }
+
+        view.mouseDragged(with: try mouseEvent(.leftMouseDragged))
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.pointer.phase == .move && abs(CGFloat($0.pointer.x) - 0) < 0.001 && abs(CGFloat($0.pointer.y) - 0.5) < 0.001
+            }
+        }
+        view.mouseUp(with: try mouseEvent(.leftMouseUp))
+        try await waitUntil {
+            batches.flatMap(\.events).contains {
+                $0.pointer.phase == .up && abs(CGFloat($0.pointer.x) - 0) < 0.001 && abs(CGFloat($0.pointer.y) - 0.5) < 0.001
+            }
+        }
+    }
+
+    @Test func applicationShortcutsStayWithTheApp() throws {
+        func event(_ character: String, _ flags: NSEvent.ModifierFlags, keyCode: UInt16 = 0) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: character,
+                charactersIgnoringModifiers: character,
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+        }
+
+        #expect(SurfaceInputView.applicationShortcut(try event("n", [.command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("n", [.shift, .command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("f", [.command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("s", [.control, .command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("i", [.option, .command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("b", [.shift, .command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("t", [.shift, .command])))
+        #expect(SurfaceInputView.applicationShortcut(try event("\\", [.command])))
+        #expect(!SurfaceInputView.applicationShortcut(try event("a", [.command])))
+        #expect(!SurfaceInputView.applicationShortcut(try event("b", [.command])))
+        #expect(!SurfaceInputView.applicationShortcut(try event("f", [.shift, .command])))
+    }
+
     @Test func recordingClockFormatsMinutesSecondsAndHours() {
         let baseMs: Int64 = 1_765_000_000_000
         #expect(VeilLabels.recordingClock(startedAtMs: 0, now: Date(timeIntervalSince1970: 1_765_000_010)) == "00:00")

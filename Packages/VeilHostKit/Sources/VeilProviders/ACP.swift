@@ -222,6 +222,7 @@ public struct ACPProfile: Sendable {
                                          sessionModes: [.autoAcceptEdits: "accept-edits", .auto: "smart", .fullAccess: "bypass"],
                                          modeFallbacks: [.supervised: .autoAcceptEdits],
                                          approvesEverything: [], resume: true, imageInput: true,
+                                         usageFetcher: { try await DevinAccountUsage.fetch($0) },
                                          probeModelOptions: true,
                                          isolation: AgentIsolation("3000.16.16", ".agents/skills",
                                                                    homeDirectories: [".agents", ".devin"]),
@@ -370,7 +371,8 @@ extension ACPDriver {
                 observer: context.processObserver
             ) { process, _ in
                 let rpc = JSONRPCConnection(process: process, includeVersion: true)
-                let harvested = try await Self.harvestResult(rpc: rpc, profile: profile, workspace: context.workspacePath, instance: context.instanceID)
+                let harvested = try await Self.harvestResult(rpc: rpc, profile: profile, workspace: context.workspacePath,
+                                                             instance: context.instanceID, onPreliminary: context.onPreliminary)
                 return HarvestResult(models: harvested.models,
                                      slashCommands: harvested.slashCommands,
                                      partialModelOptions: profile.probeModelOptions && harvested.models.contains { !$0.effortOptionsKnown })
@@ -412,7 +414,8 @@ extension ACPDriver {
     }
 
     static func harvestResult(rpc: JSONRPCConnection, profile: ACPProfile, workspace: String,
-                              instance: InstanceID, commandGrace: Duration = .milliseconds(1500)) async throws -> (models: [ModelInfo], slashCommands: [SlashCommandInfo]) {
+                              instance: InstanceID, commandGrace: Duration = .milliseconds(1500),
+                              onPreliminary: (@Sendable (HarvestResult) async -> Void)? = nil) async throws -> (models: [ModelInfo], slashCommands: [SlashCommandInfo]) {
         let initialize: JSONValue
         do {
             initialize = try await rpc.request("initialize", [
@@ -493,6 +496,13 @@ extension ACPDriver {
 
         var options = await absorbed.options
         if profile.probeModelOptions, let sessionID = result["sessionId"]?.string {
+            let willProbeOptions = ACPMapping.configOption(options, category: "model")?["currentValue"]?.string.map { original in
+                !original.isEmpty && catalog.contains { $0.id != original }
+            } == true
+            if let onPreliminary, willProbeOptions, !catalog.isEmpty {
+                let preliminaryCommands = await absorbed.commands
+                await onPreliminary(HarvestResult(models: catalog, slashCommands: preliminaryCommands, partialModelOptions: true))
+            }
             await discoverModelOptions(rpc: rpc, sessionID: sessionID, initial: options, catalog: &catalog,
                                        latestOptions: { await absorbed.options })
             options = await absorbed.options

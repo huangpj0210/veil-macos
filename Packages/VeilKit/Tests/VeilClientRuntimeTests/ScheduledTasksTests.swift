@@ -10,7 +10,7 @@ import VeilProtocol
         _ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int,
         tz: TimeZone = shanghai
     ) -> Date {
-        var cal = ScheduleRecurrence.calendar(for: tz)
+        let cal = ScheduleRecurrence.calendar(for: tz)
         var comps = DateComponents()
         comps.year = year
         comps.month = month

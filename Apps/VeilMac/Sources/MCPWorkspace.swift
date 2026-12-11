@@ -4,36 +4,93 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
-// MARK: - Built-in Browser MCP Workspace
+// MARK: - Built-in Functional MCP Metadata
 
-struct MCPBuiltinWorkspace: View {
+extension VPBuiltinMcpGroup {
+    var iconName: String {
+        switch self {
+        case .browser: "globe"
+        case .tasks: "checklist"
+        case .schedules: "clock"
+        case .wait: "hourglass"
+        case .collab: "lock.shield"
+        }
+    }
+
+    var titleKey: LocalizedStringKey {
+        switch self {
+        case .browser: "mcp.builtin.group.browser.title"
+        case .tasks: "mcp.builtin.group.tasks.title"
+        case .schedules: "mcp.builtin.group.schedules.title"
+        case .wait: "mcp.builtin.group.wait.title"
+        case .collab: "mcp.builtin.group.collab.title"
+        }
+    }
+
+    var localizedTitle: String {
+        switch self {
+        case .browser: String(localized: "mcp.builtin.group.browser.title")
+        case .tasks: String(localized: "mcp.builtin.group.tasks.title")
+        case .schedules: String(localized: "mcp.builtin.group.schedules.title")
+        case .wait: String(localized: "mcp.builtin.group.wait.title")
+        case .collab: String(localized: "mcp.builtin.group.collab.title")
+        }
+    }
+
+    var summaryKey: LocalizedStringKey {
+        switch self {
+        case .browser: "mcp.builtin.group.browser.summary"
+        case .tasks: "mcp.builtin.group.tasks.summary"
+        case .schedules: "mcp.builtin.group.schedules.summary"
+        case .wait: "mcp.builtin.group.wait.summary"
+        case .collab: "mcp.builtin.group.collab.summary"
+        }
+    }
+
+    var localizedSummary: String {
+        switch self {
+        case .browser: String(localized: "mcp.builtin.group.browser.summary")
+        case .tasks: String(localized: "mcp.builtin.group.tasks.summary")
+        case .schedules: String(localized: "mcp.builtin.group.schedules.summary")
+        case .wait: String(localized: "mcp.builtin.group.wait.summary")
+        case .collab: String(localized: "mcp.builtin.group.collab.summary")
+        }
+    }
+
+    var policyKey: LocalizedStringKey {
+        switch self {
+        case .browser: "mcp.builtin.group.browser.policy"
+        case .tasks: "mcp.builtin.group.tasks.policy"
+        case .schedules: "mcp.builtin.group.schedules.policy"
+        case .wait: "mcp.builtin.group.wait.policy"
+        case .collab: "mcp.builtin.group.collab.policy"
+        }
+    }
+}
+
+// MARK: - Built-in Functional MCP Workspace
+
+struct MCPBuiltinGroupWorkspace: View {
     @Environment(HostStore.self) private var host
-    let server: VPBuiltinMcpServer
-    let hasExternalServers: Bool
-    let onAddServer: () -> Void
-    let onOpenImport: () -> Void
-    let onOpenCatalog: () -> Void
+    let group: VPBuiltinMcpGroup
+    let builtin: VPBuiltinMcpServer
+    let policy: VPBuiltinMcpPolicy
+    @Binding var activeTab: MCPInspectorTab
 
     @State private var toolQuery = ""
     @State private var copiedTool: String?
+    @State private var showIncompatible = false
 
     private var library: AgentLibraryModel { host.agentLibrary }
 
-    private var assignedProviders: [VPProviderInstance] {
-        AgentOrder.sorted(server.instanceIds.compactMap { host.shell.providers[$0] })
-    }
-
-    private var excludedProviders: [VPProviderInstance] {
-        let assigned = Set(server.instanceIds)
-        return AgentOrder.sorted(library.catalog.environments.compactMap { env in
-            assigned.contains(env.instanceID) ? nil : host.shell.providers[env.instanceID]
-        })
+    private var groupTools: [String] {
+        VPBuiltinMcpGroup.tools(in: group, from: builtin.tools)
     }
 
     private var filteredTools: [String] {
         let q = toolQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return server.tools }
-        return server.tools.filter { name in
+        guard !q.isEmpty else { return groupTools }
+        return groupTools.filter { name in
             if name.localizedCaseInsensitiveContains(q) { return true }
             if let desc = Self.toolDescription(name) {
                 return desc.localizedCaseInsensitiveContains(q)
@@ -42,229 +99,279 @@ struct MCPBuiltinWorkspace: View {
         }
     }
 
+    private var compatibleEnvs: [VPAgentEnvironment] {
+        library.catalog.environments.filter { $0.isolated && ($0.http || $0.stdio) }
+    }
+
+    private var incompatibleEnvs: [VPAgentEnvironment] {
+        library.catalog.environments.filter { !($0.isolated && ($0.http || $0.stdio)) }
+    }
+
+    private var compatibleProviders: [(VPProviderInstance, VPAgentEnvironment)] {
+        let map = Dictionary(uniqueKeysWithValues: compatibleEnvs.map { ($0.instanceID, $0) })
+        return AgentOrder.sorted(compatibleEnvs.compactMap { host.shell.providers[$0.instanceID] })
+            .compactMap { provider in map[provider.id].map { (provider, $0) } }
+    }
+
+    private var incompatibleProviders: [(VPProviderInstance, VPAgentEnvironment)] {
+        let map = Dictionary(uniqueKeysWithValues: incompatibleEnvs.map { ($0.instanceID, $0) })
+        return AgentOrder.sorted(incompatibleEnvs.compactMap { host.shell.providers[$0.instanceID] })
+            .compactMap { provider in map[provider.id].map { (provider, $0) } }
+    }
+
+    private var enabledCompatibleCount: Int {
+        compatibleEnvs.filter { !policy.excludedInstances.contains($0.instanceID) }.count
+    }
+
+    private var isAvailable: Bool {
+        builtin.available && !groupTools.isEmpty
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if !hasExternalServers {
-                    emptyExternalInviteCard
-                }
-                heroCard
-                instancesCard
-                toolsCard
+            VStack(alignment: .leading, spacing: 18) {
+                heroHeader
+                mcpInspectorTabBar(
+                    activeTab: $activeTab,
+                    scopeBadge: scopeBadge,
+                    toolsBadge: "\(groupTools.count)",
+                    configLabel: "mcp.tab.builtin_config",
+                    configBadge: nil
+                )
+                tabBody
             }
             .frame(maxWidth: 960, alignment: .leading)
             .padding(20)
             .frame(maxWidth: .infinity)
         }
-    }
-
-    private var emptyExternalInviteCard: some View {
-        HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("mcp.empty.banner.title")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
-                Text("library.mcp.hint")
-                    .font(.system(size: 12))
-                    .foregroundStyle(VeilTheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 10)
-            HStack(spacing: 8) {
-                if !library.catalog.mcpCatalog.isEmpty {
-                    Button("mcp.catalog.browse", action: onOpenCatalog)
-                        .buttonStyle(PrimaryCapsuleStyle())
-                        .disabled(host.connection != .connected || library.saving)
-                }
-                Button("library.paste", action: onOpenImport)
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(host.connection != .connected || library.saving)
-                Button("library.add", action: onAddServer)
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(host.connection != .connected || library.saving)
-            }
+        .onChange(of: group) {
+            toolQuery = ""
+            copiedTool = nil
         }
-        .padding(16)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
-    private var heroCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private var scopeBadge: String {
+        let base = "\(enabledCompatibleCount)/\(compatibleEnvs.count)"
+        return policy.projectOverrides.isEmpty ? base : "\(base) · +\(policy.projectOverrides.count)"
+    }
+
+    private var heroHeader: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "globe")
-                    .font(.system(size: 20, weight: .medium))
+                Image(systemName: group.iconName)
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(VeilTheme.accent)
                     .frame(width: 44, height: 44)
-                    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VeilTheme.border))
+                    .background(VeilTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VeilTheme.accent.opacity(0.28)))
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text("library.builtin")
+                        Text(group.titleKey)
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(VeilTheme.primaryText)
-                        Text(verbatim: server.name)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(VeilTheme.border))
-                        mcpBadge(
-                            server.available ? "library.builtin.automatic" : "mcp.status.unavailable",
-                            tint: server.available ? VeilTheme.added : VeilTheme.warning
-                        )
+                        mcpBadge("mcp.transport.builtin_full", tint: VeilTheme.accent)
+                        if isAvailable {
+                            mcpBadge("mcp.status.ready_tools \(groupTools.count)", tint: VeilTheme.added)
+                        } else {
+                            mcpBadge("mcp.status.unavailable", tint: VeilTheme.warning)
+                        }
+                        if !policy.enabled {
+                            mcpBadge("mcp.status.disabled", tint: VeilTheme.warning)
+                        }
                     }
-                    Text("library.builtin.detail")
+
+                    Text(group.summaryKey)
                         .font(.system(size: 12.5))
                         .foregroundStyle(VeilTheme.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    Group {
+                        if policy.enabled {
+                            Text("mcp.hero.active_summary \(enabledCompatibleCount) \(compatibleEnvs.count)")
+                        } else if !policy.projectOverrides.isEmpty {
+                            Text("mcp.hero.project_only_summary")
+                        } else {
+                            Text("mcp.hero.disabled_summary")
+                        }
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.tertiaryText)
                 }
 
                 Spacer(minLength: 10)
 
-                if server.available {
-                    if library.testing.contains(server.name) {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button("library.test") {
-                            Task { await library.test(host, id: server.name) }
+                HStack(spacing: 8) {
+                    Toggle("library.enabled", isOn: Binding(
+                        get: { policy.enabled },
+                        set: { value in updatePolicy { $0.enabled = value } }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(library.saving || host.connection != .connected)
+
+                    if builtin.available {
+                        if library.testing.contains(builtin.name) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button("mcp.builtin.verify_channel") {
+                                activeTab = .tools
+                                Task { await library.test(host, id: builtin.name) }
+                            }
+                            .buttonStyle(SecondaryCapsuleStyle())
+                            .disabled(host.connection != .connected)
+                            .accessibilityIdentifier("mcp.builtin.test")
                         }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                        .disabled(host.connection != .connected)
-                        .accessibilityIdentifier("mcp.builtin.test")
                     }
                 }
             }
 
-            if !server.available {
+            if !builtin.available {
                 mcpCalloutBanner(icon: "exclamationmark.triangle.fill", tint: VeilTheme.warning) {
                     Text("library.builtin.unavailable")
                 }
-            } else if server.tools.isEmpty {
+            } else if group == .browser && groupTools.isEmpty {
                 mcpCalloutBanner(icon: "exclamationmark.triangle.fill", tint: VeilTheme.warning) {
                     Text("library.builtin.noTools")
                 }
-            } else if let result = library.results[server.name] {
+            }
+        }
+    }
+
+    @ViewBuilder private var tabBody: some View {
+        switch activeTab {
+        case .scope:
+            scopeTab
+        case .tools:
+            toolsTab
+        case .config:
+            configTab
+        }
+    }
+
+    private var scopeTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if !policy.isActiveAnywhere {
+                mcpCalloutBanner(icon: "exclamationmark.triangle.fill", tint: VeilTheme.warning) {
+                    Text("mcp.disabled.banner")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("library.assignments")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(VeilTheme.primaryText)
+                        Text("library.scope")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if !compatibleProviders.isEmpty {
+                        HStack(spacing: 8) {
+                            Button("mcp.agents.select_all") {
+                                updatePolicy { $0.excludedInstances = [] }
+                            }
+                            .buttonStyle(SecondaryCapsuleStyle())
+                            .disabled(!policy.isActiveAnywhere || library.saving || enabledCompatibleCount == compatibleEnvs.count)
+
+                            Button("mcp.agents.exclude_all") {
+                                let allCompatIDs = compatibleEnvs.map(\.instanceID).sorted()
+                                updatePolicy { $0.excludedInstances = allCompatIDs }
+                            }
+                            .buttonStyle(SecondaryCapsuleStyle())
+                            .disabled(!policy.isActiveAnywhere || library.saving || enabledCompatibleCount == 0)
+                        }
+                    }
+                }
+
+                if compatibleProviders.isEmpty {
+                    Text("library.no.compatible")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .padding(.vertical, 8)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
+                        ForEach(compatibleProviders, id: \.0.id) { provider, env in
+                            let included = !policy.excludedInstances.contains(env.instanceID)
+                            mcpAgentSwitchCard(
+                                provider: provider,
+                                included: included,
+                                transportKey: env.http ? "mcp.transport.http_direct" : "mcp.transport.stdio_bridge",
+                                disabled: library.saving || !policy.isActiveAnywhere,
+                                onToggle: { toggleInstance(env.instanceID) }
+                            )
+                        }
+                    }
+                }
+
+                if !incompatibleProviders.isEmpty {
+                    Divider().padding(.top, 2)
+                    DisclosureGroup("mcp.incompatible.title \(incompatibleProviders.count)", isExpanded: $showIncompatible) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 8) {
+                            ForEach(incompatibleProviders, id: \.0.id) { provider, env in
+                                let reason = (!env.isolated && !env.reason.isEmpty)
+                                    ? VeilLabels.error(VPVeilError(code: env.reason))
+                                    : String(localized: "mcp.incompatible.no_mcp")
+                                mcpIncompatibleRow(provider: provider, reason: reason)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                }
+            }
+            .padding(18)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+
+            ProjectOverridesEditor(
+                globalEnabled: policy.enabled,
+                overrides: policy.projectOverrides,
+                projects: Array(host.shell.projects.values),
+                disabled: library.saving || host.connection != .connected,
+                onChange: { updated in
+                    updatePolicy { $0.projectOverrides = updated }
+                }
+            )
+            .padding(18)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        }
+    }
+
+    private var toolsTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let result = library.results[builtin.name] {
                 switch result {
-                case .success(let tools):
-                    mcpCalloutBanner(icon: "checkmark.circle.fill", tint: VeilTheme.added, checkedAt: library.testedAt[server.name]) {
-                        Text("library.tools \(tools.count)")
+                case .success(let verified):
+                    let count = VPBuiltinMcpGroup.tools(in: group, from: verified).count
+                    mcpCalloutBanner(icon: "checkmark.circle.fill", tint: VeilTheme.added, checkedAt: library.testedAt[builtin.name]) {
+                        Text("library.tools \(count)")
                     }
                 case .failure(let failure):
-                    mcpCalloutBanner(icon: "xmark.octagon.fill", tint: VeilTheme.danger, checkedAt: library.testedAt[server.name]) {
+                    mcpCalloutBanner(icon: "xmark.octagon.fill", tint: VeilTheme.danger, checkedAt: library.testedAt[builtin.name]) {
                         Text(verbatim: VeilLabels.error(failure.error))
                     }
                 }
             }
-        }
-        .padding(18)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
-    }
 
-    private var instancesCard: some View {
-        let envs = Dictionary(uniqueKeysWithValues: library.catalog.environments.map { ($0.instanceID, $0) })
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("mcp.builtin.instances \(assignedProviders.count)")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
-                Spacer(minLength: 8)
-                Text("mcp.builtin.instances_hint")
-                    .font(.system(size: 12))
-                    .foregroundStyle(VeilTheme.secondaryText)
-            }
-
-            if assignedProviders.isEmpty {
-                Text("library.no.compatible")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
-                    ForEach(assignedProviders, id: \.id) { provider in
-                        let env = envs[provider.id]
-                        let transportKey: LocalizedStringKey = (env?.http == true) ? "mcp.transport.http_full" : "mcp.transport.stdio_bridge"
-                        HStack(spacing: 10) {
-                            AgentLogo(provider.driver, size: 20)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: VeilLabels.instance(provider))
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(VeilTheme.primaryText)
-                                    .lineLimit(1)
-                                Text(transportKey)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(VeilTheme.secondaryText)
-                            }
-                            Spacer(minLength: 4)
-                            Circle()
-                                .fill(server.available ? VeilTheme.added : VeilTheme.warning)
-                                .frame(width: 6, height: 6)
-                        }
-                        .padding(10)
-                        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
-                        .help(VeilLabels.instance(provider) + " · " + VeilLabels.providerState(provider))
-                    }
-                }
-            }
-
-            if !excludedProviders.isEmpty {
-                HStack(spacing: 8) {
-                    Text("mcp.builtin.excluded_label")
-                        .font(.system(size: 12))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                    FlowWrap(spacing: 6) {
-                        ForEach(excludedProviders, id: \.id) { provider in
-                            let env = envs[provider.id]
-                            let reason: String = {
-                                if let env, !env.isolated, !env.reason.isEmpty {
-                                    return VeilLabels.error(VPVeilError(code: env.reason))
-                                }
-                                return String(localized: "mcp.incompatible.no_mcp")
-                            }()
-                            HStack(spacing: 5) {
-                                Text(verbatim: VeilLabels.instance(provider))
-                                    .fontWeight(.medium)
-                                    .foregroundStyle(VeilTheme.primaryText)
-                                Text(verbatim: "· \(reason)")
-                                    .foregroundStyle(VeilTheme.secondaryText)
-                            }
-                            .font(.system(size: 11.5))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(VeilTheme.border))
-                        }
-                    }
-                }
-                .padding(.top, 2)
-            }
-        }
-        .padding(18)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
-    }
-
-    private var toolsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Text("mcp.builtin.tools_title \(server.tools.count)")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
                 Text("mcp.tools.copy_hint")
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
                 Spacer(minLength: 8)
-                if !server.tools.isEmpty {
+                if !groupTools.isEmpty {
                     mcpSearchField(text: $toolQuery, placeholder: "mcp.tools.search")
                         .frame(maxWidth: 220)
                 }
             }
 
-            if server.tools.isEmpty {
-                Text(server.available ? "library.builtin.noTools" : "library.builtin.unavailable")
+            if groupTools.isEmpty {
+                Text(builtin.available ? "library.builtin.noTools" : "library.builtin.unavailable")
                     .font(.system(size: 12.5))
                     .foregroundStyle(VeilTheme.secondaryText)
                     .padding(.vertical, 12)
@@ -277,35 +384,15 @@ struct MCPBuiltinWorkspace: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 10, alignment: .top)], spacing: 10) {
                     ForEach(filteredTools, id: \.self) { name in
-                        Button {
-                            copyToPasteboard(name)
-                            copiedTool = name
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(verbatim: name)
-                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(VeilTheme.primaryText)
-                                    Spacer(minLength: 4)
-                                    Image(systemName: copiedTool == name ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(copiedTool == name ? VeilTheme.added : VeilTheme.tertiaryText)
-                                }
-                                if let desc = Self.toolDescription(name) {
-                                    Text(verbatim: desc)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(VeilTheme.secondaryText)
-                                        .multilineTextAlignment(.leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
+                        mcpToolCard(
+                            name: name,
+                            description: Self.toolDescription(name),
+                            copied: copiedTool == name,
+                            onCopy: {
+                                copyToPasteboard(name)
+                                copiedTool = name
                             }
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        )
                     }
                 }
             }
@@ -315,7 +402,86 @@ struct MCPBuiltinWorkspace: View {
         .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
-    private static func toolDescription(_ name: String) -> String? {
+    private var configTab: some View {
+        let httpCount = compatibleEnvs.filter(\.http).count
+        let stdioCount = compatibleEnvs.filter { !$0.http && $0.stdio }.count
+        return VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("mcp.builtin.channel_title")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(VeilTheme.primaryText)
+                        Text("mcp.builtin.channel_subtitle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                    }
+                    Spacer(minLength: 8)
+                    mcpBadge("mcp.builtin.hosted_badge", tint: VeilTheme.accent)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    mcpSpecRow("mcp.builtin.spec.group") {
+                        Text(group.titleKey)
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    Divider()
+                    mcpSpecRow("mcp.builtin.spec.tools") {
+                        Text("library.builtin.count \(groupTools.count)")
+                            .font(.system(size: 12.5))
+                            .monospacedDigit()
+                    }
+                    Divider()
+                    mcpSpecRow("mcp.builtin.spec.matrix") {
+                        Text("mcp.builtin.spec.matrix_value \(httpCount) \(stdioCount)")
+                            .font(.system(size: 12.5))
+                            .monospacedDigit()
+                    }
+                }
+                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+            }
+            .padding(18)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Label("mcp.builtin.policy_title", systemImage: "lock.shield")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(VeilTheme.primaryText)
+                Text(group.policyKey)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        }
+    }
+
+    private func toggleInstance(_ instanceID: String) {
+        updatePolicy { next in
+            var ids = Set(next.excludedInstances)
+            if !ids.insert(instanceID).inserted {
+                ids.remove(instanceID)
+            }
+            next.excludedInstances = ids.sorted()
+        }
+    }
+
+    private func updatePolicy(_ mutate: (inout VPBuiltinMcpPolicy) -> Void) {
+        var next = policy
+        next.groupID = group.rawValue
+        mutate(&next)
+        let request = VPLibraryRequest.with {
+            $0.builtinPolicy = next
+        }
+        Task { await library.save(host, .mcpBuiltinPut, request) }
+    }
+
+    static func toolDescription(_ name: String) -> String? {
         switch name {
         case "veil_browser_open": String(localized: "mcp.builtin.tool.open")
         case "veil_browser_navigate": String(localized: "mcp.builtin.tool.navigate")
@@ -358,7 +524,7 @@ struct MCPBuiltinWorkspace: View {
     }
 }
 
-// MARK: - Shared MCP Helpers
+// MARK: - Shared MCP UI Helpers
 
 func mcpBadge(_ key: LocalizedStringKey, tint: Color) -> some View {
     Text(key)
@@ -418,6 +584,159 @@ func mcpCalloutBanner<Content: View>(
     .padding(.vertical, 10)
     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(tint.opacity(0.25)))
+}
+
+func mcpInspectorTabBar(
+    activeTab: Binding<MCPInspectorTab>,
+    scopeBadge: String,
+    toolsBadge: String?,
+    configLabel: LocalizedStringKey,
+    configBadge: String?
+) -> some View {
+    VStack(spacing: 0) {
+        HStack(spacing: 4) {
+            ForEach(MCPInspectorTab.allCases) { tab in
+                let selected = activeTab.wrappedValue == tab
+                let title: LocalizedStringKey = tab == .config ? configLabel : tab.title
+                let badge: String? = switch tab {
+                case .scope: scopeBadge
+                case .tools: toolsBadge
+                case .config: configBadge
+                }
+                Button {
+                    activeTab.wrappedValue = tab
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(title)
+                        if let badge {
+                            Text(verbatim: badge)
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(badge == "!" ? VeilTheme.danger : (selected ? VeilTheme.primaryText : VeilTheme.tertiaryText))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                    }
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? VeilTheme.primaryText : VeilTheme.secondaryText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .overlay(alignment: .bottom) {
+                        if selected {
+                            Rectangle().fill(VeilTheme.accent).frame(height: 2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        Divider()
+    }
+}
+
+func mcpAgentSwitchCard(
+    provider: VPProviderInstance,
+    included: Bool,
+    transportKey: LocalizedStringKey,
+    disabled: Bool,
+    onToggle: @escaping () -> Void
+) -> some View {
+    HStack(spacing: 10) {
+        AgentLogo(provider.driver, size: 18)
+        VStack(alignment: .leading, spacing: 1.5) {
+            Text(verbatim: VeilLabels.instance(provider))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(VeilTheme.primaryText)
+                .lineLimit(1)
+            HStack(spacing: 4) {
+                Text(included ? "mcp.agent.included" : "mcp.agent.excluded")
+                    .foregroundStyle(included ? VeilTheme.added : VeilTheme.secondaryText)
+                Text(verbatim: "·")
+                    .foregroundStyle(VeilTheme.tertiaryText)
+                Text(transportKey)
+                    .foregroundStyle(VeilTheme.secondaryText)
+            }
+            .font(.system(size: 11))
+            .lineLimit(1)
+        }
+        Spacer(minLength: 4)
+        Toggle("", isOn: Binding(get: { included }, set: { _ in onToggle() }))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .disabled(disabled)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(included ? VeilTheme.accent.opacity(0.35) : VeilTheme.border))
+    .opacity(disabled ? 0.6 : 1)
+}
+
+func mcpIncompatibleRow(provider: VPProviderInstance, reason: String) -> some View {
+    HStack(spacing: 8) {
+        AgentLogo(provider.driver, size: 16)
+        Text(verbatim: VeilLabels.instance(provider))
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(VeilTheme.primaryText)
+            .lineLimit(1)
+        Spacer(minLength: 6)
+        Text(verbatim: reason)
+            .font(.system(size: 11.5))
+            .foregroundStyle(VeilTheme.secondaryText)
+            .multilineTextAlignment(.trailing)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
+}
+
+func mcpToolCard(name: String, description: String?, copied: Bool, onCopy: @escaping () -> Void) -> some View {
+    Button(action: onCopy) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(verbatim: name)
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(copied ? VeilTheme.added : VeilTheme.tertiaryText)
+            }
+            if let description {
+                Text(verbatim: description)
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+}
+
+func mcpSpecRow<Content: View>(_ label: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+    HStack(alignment: .top, spacing: 12) {
+        Text(label)
+            .font(.system(size: 12))
+            .foregroundStyle(VeilTheme.secondaryText)
+            .frame(width: 120, alignment: .leading)
+        content()
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
 }
 
 func copyToPasteboard(_ value: String) {

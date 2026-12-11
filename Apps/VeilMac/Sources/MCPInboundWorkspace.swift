@@ -3,9 +3,49 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
+/// Modal sheet for configuring Veil's opt-in local Inbound MCP server ("开放给其他应用").
+struct MCPInboundSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var onStatusChange: ((VPInboundMcpAccessLevel) -> Void)? = nil
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.up.forward.app")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(VeilTheme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(VeilTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("mcp.inbound.sheet_title")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VeilTheme.primaryText)
+                    Text("mcp.inbound.sheet_subtitle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                }
+                Spacer()
+                Button("agents.done") { dismiss() }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            MCPInboundWorkspace(onStatusChange: onStatusChange)
+                .background(VeilTheme.background)
+        }
+        .frame(width: 720, height: 600)
+    }
+}
+
 /// Dedicated management workspace for Veil's opt-in local Inbound MCP server.
 struct MCPInboundWorkspace: View {
     @Environment(HostStore.self) private var host
+    var onStatusChange: ((VPInboundMcpAccessLevel) -> Void)? = nil
+
     @State private var status: VPInboundMcpStatus?
     @State private var loading = false
     @State private var saving = false
@@ -13,35 +53,42 @@ struct MCPInboundWorkspace: View {
     @State private var revealToken = false
     @State private var confirmRotate = false
     @State private var copiedKind: CopiedKind?
+    @State private var snippetTab: SnippetTab = .stdio
 
     private enum CopiedKind: Equatable {
-        case token, stdio, http
+        case token, snippet
+    }
+
+    private enum SnippetTab: String, CaseIterable, Identifiable {
+        case stdio, http
+        var id: String { rawValue }
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                heroCard
                 if let error {
                     mcpCalloutBanner(icon: "exclamationmark.triangle.fill", tint: VeilTheme.danger) {
                         Text(verbatim: error)
                     }
                 }
                 if let status {
-                    accessCard(status)
-                    if status.accessLevel != .disabled {
+                    directionCard(status)
+                    accessTiersGrid(status)
+                    if status.accessLevel == .disabled {
+                        disabledPlaceholderCard
+                    } else {
                         credentialsCard(status)
                         snippetsCard(status)
                         toolsCard(status)
                     }
                 } else if loading {
                     ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 160)
+                        .frame(maxWidth: .infinity, minHeight: 180)
                 }
             }
-            .frame(maxWidth: 960, alignment: .leading)
             .padding(20)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .task(id: host.connection == .connected) {
             if host.connection == .connected {
@@ -50,100 +97,111 @@ struct MCPInboundWorkspace: View {
         }
     }
 
-    private var heroCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "arrow.down.left.circle")
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(VeilTheme.accent)
-                    .frame(width: 44, height: 44)
-                    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VeilTheme.border))
+    private func directionCard(_ status: VPInboundMcpStatus) -> some View {
+        HStack(spacing: 8) {
+            Text("mcp.inbound.flow.clients")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(VeilTheme.primaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(VeilTheme.border))
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text("mcp.inbound.title")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(VeilTheme.primaryText)
-                        if let status {
-                            mcpBadge(levelBadgeKey(status.accessLevel), tint: levelTint(status.accessLevel))
-                        }
-                    }
-                    Text("mcp.inbound.subtitle")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Button("library.refresh") {
-                    Task { await load(includeToken: revealToken) }
-                }
-                .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(loading || saving || host.connection != .connected)
-            }
+            Image(systemName: "arrow.right")
+                .font(.system(size: 11))
+                .foregroundStyle(VeilTheme.tertiaryText)
+
+            Text("mcp.inbound.flow.transport")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(VeilTheme.accent)
+
+            Image(systemName: "arrow.right")
+                .font(.system(size: 11))
+                .foregroundStyle(VeilTheme.tertiaryText)
+
+            Text("mcp.inbound.flow.veil \(status.tools.count)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(VeilTheme.primaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(VeilTheme.border))
+
+            Spacer(minLength: 4)
+            mcpBadge(levelBadgeKey(status.accessLevel), tint: levelTint(status.accessLevel))
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        .padding(12)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
-    private func accessCard(_ status: VPInboundMcpStatus) -> some View {
-        let selection = Binding<VPInboundMcpAccessLevel>(
-            get: { status.accessLevel },
-            set: { next in
-                guard next != status.accessLevel else { return }
-                Task { await setAccess(next) }
-            }
-        )
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("mcp.inbound.access.title")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(VeilTheme.primaryText)
-                    Text("mcp.inbound.access.hint")
-                        .font(.system(size: 12))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 10)
-                Picker("", selection: selection) {
-                    Text("mcp.inbound.level.disabled").tag(VPInboundMcpAccessLevel.disabled)
-                    Text("mcp.inbound.level.read_only").tag(VPInboundMcpAccessLevel.readOnly)
-                    Text("mcp.inbound.level.supervised").tag(VPInboundMcpAccessLevel.supervised)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 280)
-                .disabled(saving || host.connection != .connected)
-            }
+    private func accessTiersGrid(_ status: VPInboundMcpStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("mcp.inbound.access.title")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(VeilTheme.primaryText)
 
-            Divider()
+            HStack(alignment: .top, spacing: 10) {
+                tierCard(.disabled, titleKey: "mcp.inbound.level.disabled", descKey: "mcp.inbound.level.disabled.desc", current: status.accessLevel)
+                tierCard(.readOnly, titleKey: "mcp.inbound.level.read_only", descKey: "mcp.inbound.level.read_only.desc", current: status.accessLevel)
+                tierCard(.supervised, titleKey: "mcp.inbound.level.supervised", descKey: "mcp.inbound.level.supervised.desc", current: status.accessLevel)
+            }
+        }
+    }
 
+    private func tierCard(
+        _ level: VPInboundMcpAccessLevel,
+        titleKey: LocalizedStringKey,
+        descKey: LocalizedStringKey,
+        current: VPInboundMcpAccessLevel
+    ) -> some View {
+        let selected = current == level
+        let tint = levelTint(level)
+        return Button {
+            guard level != current else { return }
+            Task { await setAccess(level) }
+        } label: {
             VStack(alignment: .leading, spacing: 6) {
-                levelDescriptionRow(.disabled, key: "mcp.inbound.level.disabled.desc", current: status.accessLevel)
-                levelDescriptionRow(.readOnly, key: "mcp.inbound.level.read_only.desc", current: status.accessLevel)
-                levelDescriptionRow(.supervised, key: "mcp.inbound.level.supervised.desc", current: status.accessLevel)
+                HStack(spacing: 6) {
+                    Text(titleKey)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeilTheme.primaryText)
+                    Spacer(minLength: 4)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(selected ? tint : VeilTheme.tertiaryText)
+                }
+                Text(descKey)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(selected ? tint : VeilTheme.border, lineWidth: selected ? 1.5 : 1))
+            .contentShape(Rectangle())
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        .buttonStyle(.plain)
+        .disabled(saving || host.connection != .connected)
     }
 
-    private func levelDescriptionRow(_ level: VPInboundMcpAccessLevel, key: LocalizedStringKey, current: VPInboundMcpAccessLevel) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: current == level ? "checkmark.circle.fill" : "circle")
+    private var disabledPlaceholderCard: some View {
+        VStack(spacing: 6) {
+            Text("mcp.inbound.disabled_placeholder.title")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(VeilTheme.primaryText)
+            Text("mcp.inbound.disabled_placeholder.body")
                 .font(.system(size: 12))
-                .foregroundStyle(current == level ? VeilTheme.accent : VeilTheme.tertiaryText)
-                .padding(.top, 1)
-            Text(key)
-                .font(.system(size: 12))
-                .foregroundStyle(current == level ? VeilTheme.primaryText : VeilTheme.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(VeilTheme.secondaryText)
+                .multilineTextAlignment(.center)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .padding(.horizontal, 16)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
     }
 
     private func credentialsCard(_ status: VPInboundMcpStatus) -> some View {
@@ -151,7 +209,7 @@ struct MCPInboundWorkspace: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("mcp.inbound.token.title")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(VeilTheme.primaryText)
                     Text("mcp.inbound.token.hint")
                         .font(.system(size: 12))
@@ -208,10 +266,10 @@ struct MCPInboundWorkspace: View {
             .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
         }
-        .padding(18)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
         .alert("mcp.inbound.rotate.title", isPresented: $confirmRotate) {
             Button("mcp.inbound.token.rotate", role: .destructive) {
                 Task { await rotateToken() }
@@ -223,74 +281,68 @@ struct MCPInboundWorkspace: View {
     }
 
     private func snippetsCard(_ status: VPInboundMcpStatus) -> some View {
-        let stdioSnippet = stdioJSON(status)
-        let httpSnippet = httpJSON(status)
-        return VStack(alignment: .leading, spacing: 14) {
-            Text("mcp.inbound.config.title")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
+        let activeCode = snippetTab == .stdio ? stdioJSON(status) : httpJSON(status)
+        let hintKey: LocalizedStringKey = snippetTab == .stdio ? "mcp.inbound.config.stdio_hint" : "mcp.inbound.config.http_hint"
 
-            snippetBox(
-                titleKey: "mcp.inbound.config.stdio",
-                subtitleKey: "mcp.inbound.config.stdio_hint",
-                code: stdioSnippet,
-                kind: .stdio
-            )
-
-            snippetBox(
-                titleKey: "mcp.inbound.config.http",
-                subtitleKey: "mcp.inbound.config.http_hint",
-                code: httpSnippet,
-                kind: .http
-            )
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
-    }
-
-    private func snippetBox(titleKey: LocalizedStringKey, subtitleKey: LocalizedStringKey, code: String, kind: CopiedKind) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(titleKey)
-                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("mcp.inbound.config.title")
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(VeilTheme.primaryText)
-                    Text(subtitleKey)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(hintKey)
                         .font(.system(size: 11.5))
                         .foregroundStyle(VeilTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                Button {
-                    copyToPasteboard(code)
-                    copiedKind = kind
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copiedKind == kind ? "checkmark" : "doc.on.doc")
-                        Text(copiedKind == kind ? "agents.copied" : "mcp.copy")
-                    }
-                    .font(.system(size: 12))
-                    .foregroundStyle(copiedKind == kind ? VeilTheme.added : VeilTheme.secondaryText)
+                Picker("", selection: $snippetTab) {
+                    Text("mcp.inbound.config.stdio").tag(SnippetTab.stdio)
+                    Text("mcp.inbound.config.http").tag(SnippetTab.http)
                 }
-                .buttonStyle(.plain)
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
             }
-            Text(verbatim: code)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(VeilTheme.primaryText)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Spacer()
+                    Button {
+                        copyToPasteboard(activeCode)
+                        copiedKind = .snippet
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedKind == .snippet ? "checkmark" : "doc.on.doc")
+                            Text(copiedKind == .snippet ? "agents.copied" : "mcp.copy")
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(copiedKind == .snippet ? VeilTheme.added : VeilTheme.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text(verbatim: activeCode)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
     private func toolsCard(_ status: VPInboundMcpStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("mcp.tab.tools")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(VeilTheme.primaryText)
                 mcpBadge("library.tools \(status.tools.count)", tint: VeilTheme.added)
             }
@@ -307,10 +359,10 @@ struct MCPInboundWorkspace: View {
                 }
             }
         }
-        .padding(18)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
     private func levelBadgeKey(_ level: VPInboundMcpAccessLevel) -> LocalizedStringKey {
@@ -369,7 +421,9 @@ struct MCPInboundWorkspace: View {
         loading = true
         defer { loading = false }
         do {
-            status = try await host.inboundMCPStatus(includeToken: includeToken)
+            let next = try await host.inboundMCPStatus(includeToken: includeToken)
+            status = next
+            onStatusChange?(next.accessLevel)
             error = nil
         } catch {
             self.error = AgentLibraryModel.message(error)
@@ -382,6 +436,7 @@ struct MCPInboundWorkspace: View {
         do {
             let next = try await host.setInboundMCPAccess(level, includeToken: revealToken)
             status = next
+            onStatusChange?(next.accessLevel)
             if !next.token.isEmpty { revealToken = true }
             error = nil
         } catch {
@@ -393,7 +448,9 @@ struct MCPInboundWorkspace: View {
         saving = true
         defer { saving = false }
         do {
-            status = try await host.rotateInboundMCPToken()
+            let next = try await host.rotateInboundMCPToken()
+            status = next
+            onStatusChange?(next.accessLevel)
             revealToken = true
             error = nil
         } catch {

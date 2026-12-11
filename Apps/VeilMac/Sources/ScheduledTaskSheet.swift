@@ -3,9 +3,21 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
-/// ChatGPT-style Create / Edit Scheduled Task modal with standard cadences and Custom Repeat controls.
+/// Spacious two-column Create / Edit Scheduled Task sheet with quick templates,
+/// full-height prompt editor, visual cadence controls, and live upcoming-run preview.
 struct ScheduledTaskSheet: View {
-    @Environment(HostStore.self) private var host
+    struct QuickTemplate: Identifiable {
+        let id: String
+        let pillTitle: LocalizedStringKey
+        let taskName: String
+        let instructions: String
+        let frequency: VPScheduleFrequency
+        let hour: Int
+        let minute: Int
+        let weekdays: Set<UInt32>
+    }
+
+    @Environment(HostStore.self) var host
     @Environment(WindowModel.self) private var window
     @Environment(\.dismiss) private var dismiss
 
@@ -17,49 +29,50 @@ struct ScheduledTaskSheet: View {
     @AppStorage("new.last.mode") private var lastMode = VPRuntimeMode.autoAcceptEdits.rawValue
     @AppStorage("new.last.selection") private var lastSelection = ""
 
-    @State private var name = ""
-    @State private var instructions = ""
-    @State private var frequency: VPScheduleFrequency = .daily
-    @State private var timeOfDay = ScheduledTaskSheet.defaultTime(hour: 9, minute: 0)
-    @State private var onceDate = ScheduledTaskSheet.defaultTomorrow(hour: 9, minute: 0)
-    @State private var weekdays: Set<UInt32> = [1]
-    @State private var monthDay: Int = 1
-    @State private var annualMonth: Int = 1
-    @State private var customInterval: Int = 1
-    @State private var customUnit: VPScheduleUnit = .week
-    @State private var useStartAnchor = false
-    @State private var startAnchorDate = Date()
-    @State private var endKind: VPScheduleEndKind = .never
-    @State private var endDate = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
-    @State private var maxOccurrences: Int = 10
+    @State var activeTemplateID = ""
+    @State var name = ""
+    @State var instructions = ""
+    @State var frequency: VPScheduleFrequency = .daily
+    @State var timeOfDay = ScheduledTaskSheet.defaultTime(hour: 9, minute: 0)
+    @State var onceDate = ScheduledTaskSheet.defaultTomorrow(hour: 9, minute: 0)
+    @State var weekdays: Set<UInt32> = [1]
+    @State var monthDay: Int = 1
+    @State var annualMonth: Int = 1
+    @State var customInterval: Int = 1
+    @State var customUnit: VPScheduleUnit = .week
+    @State var useStartAnchor = false
+    @State var startAnchorDate = Date()
+    @State var endKind: VPScheduleEndKind = .never
+    @State var endDate = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
+    @State var maxOccurrences: Int = 10
 
-    @State private var linkedThreadID = ""
-    @State private var keepLinkedToThread = true
-    @State private var projectID = ""
-    @State private var worktree = false
-    @State private var instanceID = ""
-    @State private var selection = VPModelSelection()
-    @State private var runtimeMode: VPRuntimeMode = .autoAcceptEdits
+    @State var linkedThreadID = ""
+    @State var keepLinkedToThread = true
+    @State var projectID = ""
+    @State var worktree = false
+    @State var instanceID = ""
+    @State var selection = VPModelSelection()
+    @State var runtimeMode: VPRuntimeMode = .autoAcceptEdits
 
     @State private var saving = false
     @State private var initialized = false
 
-    private var editingTask: VPScheduledTask? {
+    var editingTask: VPScheduledTask? {
         if case let .edit(task) = target { return task }
         return nil
     }
 
-    private var projects: [VPProject] {
+    var projects: [VPProject] {
         host.shell.projects.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
-    private var providers: [VPProviderInstance] {
+    var providers: [VPProviderInstance] {
         ModelCatalog.ordered(host.shell.providers.values.filter(\.isReady))
     }
-    private var provider: VPProviderInstance? { host.shell.providers[instanceID] }
-    private var project: VPProject? { host.shell.projects[projectID] }
-    private var supportedModes: [VPRuntimeMode] { provider?.capabilities.permissionModes ?? [.supervised] }
+    var provider: VPProviderInstance? { host.shell.providers[instanceID] }
+    var project: VPProject? { host.shell.projects[projectID] }
+    var supportedModes: [VPRuntimeMode] { provider?.capabilities.permissionModes ?? [.supervised] }
 
-    private var effectiveRule: VPScheduleRule {
+    var effectiveRule: VPScheduleRule {
         let cal = Calendar.current
         let hm = cal.dateComponents([.hour, .minute], from: timeOfDay)
         let hour = UInt32(max(0, min(23, hm.hour ?? 9)))
@@ -127,81 +140,180 @@ struct ScheduledTaskSheet: View {
         }
     }
 
-    private var previewNextRun: Date? {
-        ScheduleRecurrence.nextOccurrence(for: effectiveRule, after: Date(), runCount: 0)
+    var upcomingRuns: [Date] {
+        let rule = effectiveRule
+        var results: [Date] = []
+        var cursor = Date()
+        for idx in 0..<3 {
+            guard let next = ScheduleRecurrence.nextOccurrence(for: rule, after: cursor, runCount: UInt32(idx)) else {
+                break
+            }
+            results.append(next)
+            cursor = next
+        }
+        return results
     }
 
-    private var onceIsInPast: Bool {
+    var previewNextRun: Date? {
+        upcomingRuns.first
+    }
+
+    var onceIsInPast: Bool {
         guard frequency == .once else { return false }
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000).rounded())
         return effectiveRule.startAtMs <= nowMs
     }
 
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedInstructions: String {
+        instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var canSave: Bool {
         !saving
             && host.connection == .connected
-            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !trimmedName.isEmpty
+            && !trimmedInstructions.isEmpty
             && !onceIsInPast
             && previewNextRun != nil
     }
 
+    private var quickTemplates: [QuickTemplate] {
+        [
+            QuickTemplate(
+                id: "health",
+                pillTitle: LocalizedStringKey("scheduled.sheet.template.health"),
+                taskName: String(localized: "scheduled.template.health.title"),
+                instructions: String(localized: "scheduled.template.health.prompt"),
+                frequency: .daily,
+                hour: 9,
+                minute: 0,
+                weekdays: weekdays
+            ),
+            QuickTemplate(
+                id: "weekly",
+                pillTitle: LocalizedStringKey("scheduled.sheet.template.weekly"),
+                taskName: String(localized: "scheduled.template.weekly.title"),
+                instructions: String(localized: "scheduled.template.weekly.prompt"),
+                frequency: .weekly,
+                hour: 17,
+                minute: 0,
+                weekdays: [5]
+            ),
+            QuickTemplate(
+                id: "todo",
+                pillTitle: LocalizedStringKey("scheduled.sheet.template.todo"),
+                taskName: String(localized: "scheduled.template.todo.title"),
+                instructions: String(localized: "scheduled.template.todo.prompt"),
+                frequency: .weekly,
+                hour: 10,
+                minute: 0,
+                weekdays: [1]
+            ),
+            QuickTemplate(
+                id: "once",
+                pillTitle: LocalizedStringKey("scheduled.sheet.template.once"),
+                taskName: String(localized: "scheduled.template.once.title"),
+                instructions: String(localized: "scheduled.template.once.prompt"),
+                frequency: .once,
+                hour: 10,
+                minute: 0,
+                weekdays: weekdays
+            ),
+        ]
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             headerBar
             Divider().overlay(VeilTheme.separator)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    nameField
-                    instructionsField
-                    scheduleSection
-                    executionContextSection
-                }
-                .padding(20)
+            HStack(spacing: 0) {
+                leftPane
+                    .frame(width: 492)
+                    .background(VeilTheme.background)
+                Divider().overlay(VeilTheme.separator)
+                rightPane
+                    .frame(maxWidth: .infinity)
+                    .background(VeilTheme.sidebar)
             }
+            .frame(maxHeight: .infinity)
 
             Divider().overlay(VeilTheme.separator)
             footerBar
         }
-        .frame(width: 540)
-        .frame(minHeight: 480, maxHeight: 680)
-        .background(VeilTheme.surface)
+        .frame(width: 960, height: 660)
+        .background(VeilTheme.background)
         .onAppear { populateIfNeeded() }
     }
 
     // MARK: - Header & Footer
 
     private var headerBar: some View {
-        HStack {
-            HStack(spacing: 8) {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeilTheme.accent)
-                Text(editingTask == nil ? "scheduled.sheet.new_title" : "scheduled.sheet.edit_title")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(VeilTheme.accent.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(VeilTheme.accent.opacity(0.32))
+                )
+                .frame(width: 34, height: 34)
+                .overlay {
+                    Image(systemName: "calendar.badge.clock")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VeilTheme.accent)
+                }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(editingTask == nil ? LocalizedStringKey("scheduled.sheet.new_title") : LocalizedStringKey("scheduled.sheet.edit_title"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .lineLimit(1)
+
+                    if let task = editingTask, task.status == .paused {
+                        Text(verbatim: ScheduleFormatter.pauseReasonLabel(task.pauseReason))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(VeilTheme.warning)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(VeilTheme.warning.opacity(0.14), in: Capsule())
+                            .lineLimit(1)
+                    }
+                }
+
+                Text("scheduled.sheet.subtitle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            Spacer()
+
+            Spacer(minLength: 8)
+
             Button { dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(VeilTheme.secondaryText)
-                    .frame(width: 26, height: 26)
+                    .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(HoverHighlightStyle(cornerRadius: 6))
+            .buttonStyle(HoverHighlightStyle(cornerRadius: 7))
             .accessibilityLabel(Text("action.close"))
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+        .background(VeilTheme.background)
     }
 
     private var footerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             if let task = editingTask {
                 if task.status != .completed {
-                    Button(task.status == .paused ? "scheduled.action.resume" : "scheduled.action.pause") {
+                    Button {
                         Task {
                             saving = true
                             defer { saving = false }
@@ -209,11 +321,15 @@ struct ScheduledTaskSheet: View {
                                 dismiss()
                             }
                         }
+                    } label: {
+                        Text(task.status == .paused ? LocalizedStringKey("scheduled.action.resume") : LocalizedStringKey("scheduled.action.pause"))
+                            .lineLimit(1)
                     }
                     .buttonStyle(SecondaryCapsuleStyle())
                     .disabled(saving)
                 }
-                Button("scheduled.action.delete", role: .destructive) {
+
+                Button(role: .destructive) {
                     Task {
                         saving = true
                         defer { saving = false }
@@ -221,40 +337,150 @@ struct ScheduledTaskSheet: View {
                             dismiss()
                         }
                     }
+                } label: {
+                    Text("scheduled.action.delete")
+                        .lineLimit(1)
                 }
                 .buttonStyle(DestructiveCapsuleStyle())
                 .disabled(saving)
+            } else {
+                footerStatusIndicator
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
-            Button("action.cancel") { dismiss() }
-                .buttonStyle(SecondaryCapsuleStyle())
-                .keyboardShortcut(.cancelAction)
+            Button { dismiss() } label: {
+                Text("action.cancel")
+                    .lineLimit(1)
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+            .keyboardShortcut(.cancelAction)
 
-            Button("scheduled.sheet.save") { save() }
-                .buttonStyle(PrimaryCapsuleStyle())
-                .disabled(!canSave)
-                .keyboardShortcut(.defaultAction)
-                .accessibilityIdentifier("scheduled.sheet.save")
+            Button { save() } label: {
+                Text(editingTask == nil ? LocalizedStringKey("scheduled.sheet.create") : LocalizedStringKey("scheduled.sheet.save"))
+                    .lineLimit(1)
+            }
+            .buttonStyle(PrimaryCapsuleStyle())
+            .disabled(!canSave)
+            .keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("scheduled.sheet.save")
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
+        .padding(.vertical, 13)
+        .background(VeilTheme.background)
     }
 
-    // MARK: - Form Fields (ChatGPT Name / Instructions / Schedule)
+    private var footerStatusIndicator: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(footerDotColor)
+                .frame(width: 8, height: 8)
+            footerStatusText
+                .font(.system(size: 12))
+                .foregroundStyle(onceIsInPast ? VeilTheme.warning : VeilTheme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private var footerDotColor: Color {
+        if onceIsInPast { return VeilTheme.warning }
+        if trimmedName.isEmpty || trimmedInstructions.isEmpty { return VeilTheme.tertiaryText }
+        return VeilTheme.added
+    }
+
+    @ViewBuilder
+    private var footerStatusText: some View {
+        if onceIsInPast {
+            Text("scheduled.validation.past_time")
+        } else if trimmedName.isEmpty {
+            Text("scheduled.sheet.ready_hint")
+        } else if trimmedInstructions.isEmpty {
+            Text("scheduled.sheet.missing_instructions")
+        } else if let next = previewNextRun,
+                  let nextText = ScheduleFormatter.timestampText(millis: Int64((next.timeIntervalSince1970 * 1000).rounded())) {
+            Text("scheduled.preview.next \(nextText)")
+        } else {
+            Text("scheduled.preview.no_upcoming")
+        }
+    }
+
+    // MARK: - Left Pane
+
+    private var leftPane: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if editingTask == nil {
+                quickTemplatesBar
+            }
+            nameField
+            instructionsField
+        }
+        .padding(20)
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var quickTemplatesBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("scheduled.sheet.templates")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("scheduled.sheet.templates.hint")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(quickTemplates) { tpl in
+                    let isSelected = activeTemplateID == tpl.id
+                    Button {
+                        applyTemplate(tpl)
+                    } label: {
+                        Text(tpl.pillTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isSelected ? VeilTheme.accent : VeilTheme.secondaryText)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected ? VeilTheme.accent.opacity(0.12) : VeilTheme.surface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(isSelected ? VeilTheme.accent.opacity(0.45) : VeilTheme.border)
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
 
     private var nameField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("scheduled.field.name")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
+            HStack {
+                Text("scheduled.field.name")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(trimmedName.isEmpty ? LocalizedStringKey("scheduled.field.required") : LocalizedStringKey("scheduled.field.filled"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(trimmedName.isEmpty ? VeilTheme.secondaryText : VeilTheme.added)
+                    .lineLimit(1)
+            }
+
             TextField(String(localized: "scheduled.field.name.placeholder"), text: $name)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
                 .accessibilityIdentifier("scheduled.field.name")
         }
@@ -262,395 +488,82 @@ struct ScheduledTaskSheet: View {
 
     private var instructionsField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("scheduled.field.instructions")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
-            ZStack(alignment: .topLeading) {
-                if instructions.isEmpty {
-                    Text("scheduled.field.instructions.placeholder")
-                        .font(.system(size: 13))
-                        .foregroundStyle(VeilTheme.tertiaryText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .allowsHitTesting(false)
-                }
-                TextEditor(text: $instructions)
-                    .font(.system(size: 13))
+            HStack {
+                Text("scheduled.field.instructions")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(VeilTheme.primaryText)
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 96, maxHeight: 160)
-                    .accessibilityIdentifier("scheduled.field.instructions")
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("scheduled.field.char_count \(instructions.count)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .lineLimit(1)
             }
-            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
-        }
-    }
 
-    private var scheduleSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("scheduled.field.schedule")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Picker("scheduled.field.frequency", selection: $frequency) {
-                        Text("scheduled.freq.once").tag(VPScheduleFrequency.once)
-                        Text("scheduled.freq.daily").tag(VPScheduleFrequency.daily)
-                        Text("scheduled.freq.weekly").tag(VPScheduleFrequency.weekly)
-                        Text("scheduled.freq.monthly").tag(VPScheduleFrequency.monthly)
-                        Text("scheduled.freq.annually").tag(VPScheduleFrequency.annually)
-                        Text("scheduled.freq.custom").tag(VPScheduleFrequency.custom)
+            VStack(spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    if instructions.isEmpty {
+                        Text("scheduled.field.instructions.placeholder")
+                            .font(.system(size: 13))
+                            .foregroundStyle(VeilTheme.tertiaryText)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 12)
+                            .allowsHitTesting(false)
                     }
-                    .labelsHidden()
-                    .frame(maxWidth: 190)
-
-                    if frequency == .once {
-                        DatePicker(
-                            "scheduled.field.date",
-                            selection: $onceDate,
-                            displayedComponents: .date
-                        )
-                        .labelsHidden()
-                    }
-
-                    DatePicker(
-                        "scheduled.field.time",
-                        selection: $timeOfDay,
-                        displayedComponents: .hourAndMinute
-                    )
-                    .labelsHidden()
-
-                    Spacer(minLength: 0)
+                    TextEditor(text: $instructions)
+                        .font(.system(size: 13))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .scrollContentBackground(.hidden)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityIdentifier("scheduled.field.instructions")
                 }
 
-                switch frequency {
-                case .weekly:
-                    weekdayPickerRow
-                case .monthly:
-                    monthDayPickerRow
-                case .annually:
-                    annualDatePickerRow
-                case .custom:
-                    customRepeatPanel
-                default:
-                    EmptyView()
-                }
+                Divider().overlay(VeilTheme.separator.opacity(0.8))
 
-                Divider().overlay(VeilTheme.separator.opacity(0.75))
-
-                HStack(spacing: 7) {
-                    Image(systemName: onceIsInPast ? "exclamationmark.triangle.fill" : "clock")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(onceIsInPast ? VeilTheme.warning : VeilTheme.accent)
-                    if onceIsInPast {
-                        Text("scheduled.validation.past_time")
-                            .font(.system(size: 12))
-                            .foregroundStyle(VeilTheme.warning)
-                    } else {
-                        Text(verbatim: ScheduleFormatter.cadenceSummary(effectiveRule))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(VeilTheme.primaryText)
-                        if let next = previewNextRun,
-                           let nextText = ScheduleFormatter.timestampText(millis: Int64((next.timeIntervalSince1970 * 1000).rounded())) {
-                            Text(verbatim: "·")
-                                .foregroundStyle(VeilTheme.tertiaryText)
-                            Text("scheduled.preview.next \(nextText)")
-                                .font(.system(size: 12))
+                HStack(spacing: 8) {
+                    Text("scheduled.field.instructions.hint")
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    if !instructions.isEmpty {
+                        Button {
+                            instructions = ""
+                            activeTemplateID = ""
+                        } label: {
+                            Text("scheduled.action.clear")
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(VeilTheme.secondaryText)
+                                .lineLimit(1)
                         }
+                        .buttonStyle(.plain)
                     }
-                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(VeilTheme.sidebar.opacity(0.65))
             }
-            .padding(12)
-            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(maxHeight: .infinity)
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        .frame(maxHeight: .infinity)
     }
 
-    private var weekdayPickerRow: some View {
-        HStack(spacing: 6) {
-            ForEach(UInt32(1)...UInt32(7), id: \.self) { iso in
-                let selected = weekdays.contains(iso)
-                Button {
-                    if selected {
-                        if weekdays.count > 1 { weekdays.remove(iso) }
-                    } else {
-                        weekdays.insert(iso)
-                    }
-                } label: {
-                    Text(verbatim: ScheduleFormatter.weekdayNarrowLabel(iso))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(selected ? Color.white : VeilTheme.primaryText)
-                        .frame(width: 30, height: 30)
-                        .background(selected ? VeilTheme.accent : VeilTheme.surface, in: Circle())
-                        .overlay(Circle().strokeBorder(selected ? VeilTheme.accent : VeilTheme.border))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text(verbatim: ScheduleFormatter.weekdayShortLabel(iso)))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            Spacer(minLength: 0)
+    private func applyTemplate(_ tpl: QuickTemplate) {
+        activeTemplateID = tpl.id
+        name = tpl.taskName
+        instructions = tpl.instructions
+        frequency = tpl.frequency
+        timeOfDay = Self.defaultTime(hour: tpl.hour, minute: tpl.minute)
+        weekdays = tpl.weekdays
+        if tpl.frequency == .once {
+            onceDate = Self.defaultTomorrow(hour: tpl.hour, minute: tpl.minute)
         }
-    }
-
-    private var monthDayPickerRow: some View {
-        HStack(spacing: 8) {
-            Text("scheduled.field.day_of_month")
-                .font(.system(size: 12.5))
-                .foregroundStyle(VeilTheme.secondaryText)
-            Picker("scheduled.field.day_of_month", selection: $monthDay) {
-                ForEach(1...31, id: \.self) { day in
-                    Text(verbatim: "\(day)").tag(day)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 76)
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var annualDatePickerRow: some View {
-        HStack(spacing: 10) {
-            Text("scheduled.field.month")
-                .font(.system(size: 12.5))
-                .foregroundStyle(VeilTheme.secondaryText)
-            Picker("scheduled.field.month", selection: $annualMonth) {
-                ForEach(1...12, id: \.self) { m in
-                    Text(verbatim: "\(m)").tag(m)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 76)
-
-            Text("scheduled.field.day_of_month")
-                .font(.system(size: 12.5))
-                .foregroundStyle(VeilTheme.secondaryText)
-            Picker("scheduled.field.day_of_month", selection: $monthDay) {
-                ForEach(1...31, id: \.self) { d in
-                    Text(verbatim: "\(d)").tag(d)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 76)
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var customRepeatPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("scheduled.custom.repeat_every")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-
-                Stepper(value: $customInterval, in: 1...99) {
-                    Text(verbatim: "\(customInterval)")
-                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                        .frame(minWidth: 24, alignment: .trailing)
-                }
-
-                Picker("scheduled.custom.unit", selection: $customUnit) {
-                    Text("scheduled.unit.day").tag(VPScheduleUnit.day)
-                    Text("scheduled.unit.week").tag(VPScheduleUnit.week)
-                    Text("scheduled.unit.month").tag(VPScheduleUnit.month)
-                    Text("scheduled.unit.year").tag(VPScheduleUnit.year)
-                }
-                .labelsHidden()
-                .frame(width: 110)
-
-                Spacer(minLength: 0)
-            }
-
-            if customUnit == .week {
-                weekdayPickerRow
-            } else if customUnit == .month {
-                monthDayPickerRow
-            } else if customUnit == .year {
-                annualDatePickerRow
-            }
-
-            HStack(spacing: 8) {
-                Toggle("scheduled.custom.start_date", isOn: $useStartAnchor)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-                if useStartAnchor {
-                    DatePicker("scheduled.custom.start_date", selection: $startAnchorDate, displayedComponents: .date)
-                        .labelsHidden()
-                }
-                Spacer(minLength: 0)
-            }
-
-            HStack(spacing: 8) {
-                Text("scheduled.custom.ends")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-                Picker("scheduled.custom.ends", selection: $endKind) {
-                    Text("scheduled.end.never").tag(VPScheduleEndKind.never)
-                    Text("scheduled.end.on_date").tag(VPScheduleEndKind.onDate)
-                    Text("scheduled.end.after_count").tag(VPScheduleEndKind.afterCount)
-                }
-                .labelsHidden()
-                .frame(width: 150)
-
-                if endKind == .onDate {
-                    DatePicker("scheduled.end.on_date", selection: $endDate, displayedComponents: .date)
-                        .labelsHidden()
-                } else if endKind == .afterCount {
-                    Stepper(value: $maxOccurrences, in: 1...365) {
-                        Text("scheduled.end.occurrences \(maxOccurrences)")
-                            .font(.system(size: 12.5).monospacedDigit())
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(10)
-        .background(VeilTheme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    // MARK: - Execution Context
-
-    private var executionContextSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("scheduled.field.execution")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
-
-            VStack(alignment: .leading, spacing: 10) {
-                if !linkedThreadID.isEmpty, let threadSummary = host.shell.threads[linkedThreadID] {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 12))
-                            .foregroundStyle(VeilTheme.accent)
-                        Text("scheduled.linked_thread \(VeilLabels.title(threadSummary))")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(VeilTheme.primaryText)
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Toggle("scheduled.keep_in_thread", isOn: $keepLinkedToThread)
-                            .font(.system(size: 12))
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                    }
-                }
-
-                if linkedThreadID.isEmpty || !keepLinkedToThread {
-                    HStack(spacing: 8) {
-                        agentModelMenu
-                        projectPickerMenu
-                        if project?.isGitRepo == true {
-                            workspacePickerMenu
-                        }
-                        permissionModeMenu
-                        Spacer(minLength: 0)
-                    }
-                }
-            }
-            .padding(11)
-            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
-        }
-    }
-
-    private var agentModelMenu: some View {
-        Menu {
-            ForEach(providers, id: \.id) { inst in
-                let visibleModels = inst.models.filter { !$0.hidden }
-                if visibleModels.isEmpty {
-                    Button {
-                        instanceID = inst.id
-                        selection = AgentsDirectory.defaultSelection(for: inst)
-                        clampRuntimeMode()
-                    } label: {
-                        Text(verbatim: VeilLabels.instance(inst))
-                    }
-                } else {
-                    Menu(VeilLabels.instance(inst)) {
-                        ForEach(visibleModels, id: \.id) { m in
-                            Button {
-                                instanceID = inst.id
-                                selection = .with {
-                                    $0.instanceID = inst.id
-                                    $0.model = m.id
-                                }
-                                clampRuntimeMode()
-                            } label: {
-                                HStack {
-                                    Text(verbatim: VeilLabels.model(m))
-                                    if selection.instanceID == inst.id && selection.model == m.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            let instLabel = provider.map(VeilLabels.instance) ?? String(localized: "scheduled.agent.auto")
-            let modelObj = ModelCatalog.model(of: selection, in: provider)
-            let label = modelObj.map { "\(instLabel) · \(VeilLabels.model($0))" } ?? instLabel
-            Chip(icon: "cpu", text: label)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-    }
-
-    private var projectPickerMenu: some View {
-        Menu {
-            Picker(selection: $projectID) {
-                Text("new.project.scratch").tag("")
-                ForEach(projects, id: \.id) { p in
-                    Text(verbatim: p.name).tag(p.id)
-                }
-            } label: { EmptyView() }
-            .pickerStyle(.inline)
-        } label: {
-            Chip(icon: projectID.isEmpty ? "tray" : "folder", text: project?.name ?? String(localized: "new.project.scratch"))
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-    }
-
-    private var workspacePickerMenu: some View {
-        Menu {
-            Picker(selection: $worktree) {
-                Label("new.workspace.main", systemImage: "laptopcomputer").tag(false)
-                Label("new.workspace.worktree", systemImage: "arrow.triangle.branch").tag(true)
-            } label: { EmptyView() }
-            .pickerStyle(.inline)
-        } label: {
-            Chip(
-                icon: worktree ? "arrow.triangle.branch" : "laptopcomputer",
-                text: String(localized: worktree ? "new.workspace.worktree" : "new.workspace.main")
-            )
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-    }
-
-    private var permissionModeMenu: some View {
-        Menu {
-            Picker(selection: $runtimeMode) {
-                ForEach(supportedModes, id: \.self) { m in
-                    Text(verbatim: VeilLabels.mode(m)).tag(m)
-                }
-            } label: { EmptyView() }
-            .pickerStyle(.inline)
-        } label: {
-            Chip(icon: "shield", text: VeilLabels.mode(runtimeMode))
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
     }
 
     // MARK: - Populate & Save
@@ -757,7 +670,7 @@ struct ScheduledTaskSheet: View {
         }
     }
 
-    private func clampRuntimeMode() {
+    func clampRuntimeMode() {
         let modes = supportedModes
         if !modes.contains(runtimeMode) {
             runtimeMode = modes.contains(.autoAcceptEdits) ? .autoAcceptEdits : (modes.first ?? .supervised)
@@ -768,8 +681,8 @@ struct ScheduledTaskSheet: View {
         guard canSave else { return }
         saving = true
         let rule = effectiveRule
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nameToSave = trimmedName
+        let instructionsToSave = trimmedInstructions
         let targetThread = keepLinkedToThread ? linkedThreadID : ""
         let wsMode: VPWorkspaceMode = projectID.isEmpty ? .scratch : (worktree && project?.isGitRepo == true ? .worktree : .main)
         var chosenSelection = selection
@@ -782,8 +695,8 @@ struct ScheduledTaskSheet: View {
             if let existing = editingTask {
                 var req = VPScheduleUpdateRequest()
                 req.taskID = existing.id
-                req.name = trimmedName
-                req.instructions = trimmedInstructions
+                req.name = nameToSave
+                req.instructions = instructionsToSave
                 req.rule = rule
                 req.threadID = targetThread
                 req.projectID = projectID
@@ -800,8 +713,8 @@ struct ScheduledTaskSheet: View {
                 }
             } else {
                 var req = VPScheduleCreateRequest()
-                req.name = trimmedName
-                req.instructions = trimmedInstructions
+                req.name = nameToSave
+                req.instructions = instructionsToSave
                 req.rule = rule
                 req.threadID = targetThread
                 req.projectID = projectID
@@ -817,7 +730,7 @@ struct ScheduledTaskSheet: View {
         }
     }
 
-    private static func defaultTime(hour: Int, minute: Int) -> Date {
+    static func defaultTime(hour: Int, minute: Int) -> Date {
         var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         comps.hour = hour
         comps.minute = minute
@@ -825,7 +738,7 @@ struct ScheduledTaskSheet: View {
         return Calendar.current.date(from: comps) ?? Date()
     }
 
-    private static func defaultTomorrow(hour: Int, minute: Int) -> Date {
+    static func defaultTomorrow(hour: Int, minute: Int) -> Date {
         let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date().addingTimeInterval(86_400)
         var comps = Calendar.current.dateComponents([.year, .month, .day], from: tomorrow)
         comps.hour = hour

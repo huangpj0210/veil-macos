@@ -815,11 +815,8 @@ private struct ThreadPageContent: View, Equatable {
             let routeLabel: String?
             if let current = thread?.selection, entry.turn.selection != current {
                 let targetProvider = host.shell.providers[entry.turn.selection.instanceID]
-                let model = ModelCatalog.model(of: entry.turn.selection, in: targetProvider)
-                routeLabel = model.map(VeilLabels.model)
-                    ?? (entry.turn.selection.model.isEmpty
-                        ? targetProvider.map(VeilLabels.instance)
-                        : entry.turn.selection.model)
+                let formatted = VeilLabels.selectionModel(entry.turn.selection, in: targetProvider)
+                routeLabel = formatted.isEmpty ? targetProvider.map(VeilLabels.instance) : formatted
             } else {
                 routeLabel = nil
             }

@@ -99,9 +99,9 @@ private func ping(_ nonce: UInt64) -> VPFrame { .with { $0.ping = .with { $0.non
         let path = socketPath()
         let listener = try UnixSocketListener(path: path)
         defer { listener.close() }
-        let connecting = Task { try await UnixSocketConnector.connect(path: path) }
+        let connecting = Task { try UnixSocketConnector.connect(path: path) }
         var accepted = listener.connections.makeAsyncIterator()
-        guard let server = try await accepted.next() else { Issue.record("missing server connection"); return }
+        guard let server = await accepted.next() else { Issue.record("missing server connection"); return }
         let client = try await connecting.value
 
         let count = 50
@@ -123,9 +123,9 @@ private func ping(_ nonce: UInt64) -> VPFrame { .with { $0.ping = .with { $0.non
         let path = socketPath()
         let listener = try UnixSocketListener(path: path)
         defer { listener.close() }
-        let connecting = Task { try await UnixSocketConnector.connect(path: path) }
+        let connecting = Task { try UnixSocketConnector.connect(path: path) }
         var accepted = listener.connections.makeAsyncIterator()
-        guard let server = try await accepted.next() else { Issue.record("missing server connection"); return }
+        guard let server = await accepted.next() else { Issue.record("missing server connection"); return }
         do {
             let client = try await connecting.value
             for nonce in 1...25 {

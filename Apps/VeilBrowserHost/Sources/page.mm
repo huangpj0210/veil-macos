@@ -504,13 +504,15 @@ void Page::CaptureScreenshot() {
   CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
   params->SetString("format", "jpeg");
   params->SetInt("quality", 60);
+  params->SetBool("optimizeForSpeed", true);
   int id = SendInternalDevTools("Page.captureScreenshot", params);
   if (id > 0) screenshot_cdp_ids_.insert(id);
 }
 
 void Page::AckScreencast(int session_id) {
   if (!browser_ || !screencast_started_) return;
-  int64_t min_interval_us = stream_fps_ >= 60 ? 0 : (1000000LL / std::max(1, stream_fps_));
+  // Ack slightly early so the next vsync-aligned frame lands on the target rate (120 Hz displays would otherwise double it).
+  int64_t min_interval_us = std::max<int64_t>(0, 1000000LL / std::max(1, stream_fps_) - 1000);
   int64_t now = Now();
   if (min_interval_us <= 0 || last_ack_us_ == 0 || now - last_ack_us_ >= min_interval_us) {
     last_ack_us_ = now;

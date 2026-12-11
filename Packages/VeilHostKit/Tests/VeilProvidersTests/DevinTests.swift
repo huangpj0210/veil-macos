@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import VeilEngine
 import VeilProtocol
@@ -206,5 +207,64 @@ import VeilSystem
         let isolation = try #require(ACPProfile.devin.isolation)
         try await driver.verifyInstallation(ProbeContext(instanceID: instance, environment: env, executablePath: probed.executablePath),
                                             isolation: isolation)
+    }
+
+    @Test func devinHarvestPublishesPreliminaryCatalogBeforeProbingOptions() async throws {
+        let menu: JSONValue = [
+            ["value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6"],
+            ["value": "gpt-5.4", "name": "GPT 5.4"],
+        ]
+        @Sendable func options(_ model: String) -> JSONValue {
+            let levels: [JSONValue] = model == "gpt-5.4"
+                ? [["value": "medium"], ["value": "xhigh"]]
+                : [["value": "low"], ["value": "high"]]
+            let currentLevel = model == "gpt-5.4" ? "xhigh" : "low"
+            return [
+                ["id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": .string(model), "options": menu],
+                ["id": "thought_level", "name": "Thought Level", "category": "thought_level", "type": "select",
+                 "currentValue": .string(currentLevel), "options": .array(levels)],
+            ]
+        }
+        let server = ScriptedACPServer(answers: [
+            "initialize": [
+                "protocolVersion": 1,
+                "agentCapabilities": ["loadSession": true, "sessionCapabilities": ["delete": [:]]],
+            ],
+            "session/new": ["sessionId": "devin-prelim", "configOptions": options("claude-sonnet-4-6")],
+            "session/delete": [:],
+        ]) { change in
+            let selected = change["value"]?.string ?? ""
+            return ["configOptions": options(selected)]
+        }
+
+        let captured = OSAllocatedUnfairLock(initialState: [(result: HarvestResult, methodsAtPublish: [String])]())
+        let rpc = JSONRPCConnection(input: server.toClient, writer: { server.receive($0) }, includeVersion: true)
+        let harvested = try await ACPDriver.harvestResult(
+            rpc: rpc,
+            profile: .devin,
+            workspace: "/tmp/harvest",
+            instance: InstanceID("ins_devin"),
+            commandGrace: .zero,
+            onPreliminary: { result in
+                let methods = server.requests.withLock { $0.compactMap { $0["method"]?.string } }
+                captured.withLock { $0.append((result, methods)) }
+            }
+        )
+
+        let emissions = captured.withLock { $0 }
+        #expect(emissions.count == 1)
+        let first = try #require(emissions.first)
+        #expect(first.methodsAtPublish == ["initialize", "session/new"])
+        #expect(first.result.partialModelOptions == true)
+        #expect(first.result.models.map(\.id) == ["claude-sonnet-4-6", "gpt-5.4"])
+        #expect(first.result.models[0].effortOptionsKnown == true)
+        #expect(first.result.models[0].efforts == ["low", "high"])
+        #expect(first.result.models[1].effortOptionsKnown == false)
+        #expect(first.result.models[1].efforts.isEmpty)
+
+        #expect(harvested.models.map(\.id) == ["claude-sonnet-4-6", "gpt-5.4"])
+        #expect(harvested.models.allSatisfy { $0.effortOptionsKnown })
+        #expect(harvested.models[1].efforts == ["medium", "xhigh"])
+        #expect(harvested.models[1].defaultEffort == "xhigh")
     }
 }

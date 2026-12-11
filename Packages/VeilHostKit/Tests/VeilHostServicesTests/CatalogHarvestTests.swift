@@ -223,6 +223,110 @@ import VeilSystem
         harvester.consider(updated: await fixture.committed() ?? record, previous: record)
         #expect(await fixture.stillHarvests(1))
     }
+
+    @Test func preliminaryCatalogCommitsBeforeOptionProbingFinishes() async throws {
+        var prelimDefault = ModelInfo(id: "m1", displayName: "M1", isDefault: true, efforts: ["low", "high"], defaultEffort: "low")
+        prelimDefault.effortOptionsKnown = true
+        var prelimOther = ModelInfo(id: "m2", displayName: "M2")
+        prelimOther.effortOptionsKnown = false
+        let preliminary = HarvestResult(
+            models: [prelimDefault, prelimOther],
+            slashCommands: [SlashCommandInfo(name: "compact", description: "Compact", kind: .command)],
+            partialModelOptions: true
+        )
+        var finalOther = ModelInfo(id: "m2", displayName: "M2", efforts: ["medium", "max"], defaultEffort: "max")
+        finalOther.effortOptionsKnown = true
+        let final = HarvestResult(
+            models: [prelimDefault, finalOther],
+            slashCommands: [SlashCommandInfo(name: "compact", description: "Compact", kind: .command)],
+            partialModelOptions: false
+        )
+
+        let gated = GatedHarvestingDriver(preliminary: preliminary, final: final)
+        let instances = OSAllocatedUnfairLock(initialState: [InstanceID: InstanceRecord]())
+        let commits = OSAllocatedUnfairLock(initialState: [InstanceRecord]())
+        let record = InstanceRecord(id: InstanceID("pin_devin"), driver: gated.kind, authMode: .vendorCLI, state: .ready,
+                                    capabilities: Capabilities(), models: [], version: "1.0")
+        instances.withLock { $0[record.id] = record }
+        let harvester = CatalogHarvester(
+            hooks: CatalogHarvester.Hooks(
+                instance: { id in instances.withLock { $0[id] } },
+                commit: { updated in
+                    instances.withLock { $0[updated.id] = updated }
+                    commits.withLock { $0.append(updated) }
+                },
+                environment: { _ in [:] },
+                observer: NullCatalogObserver()
+            ),
+            drivers: DriverRegistry([gated]),
+            scratchRoot: NSTemporaryDirectory()
+        )
+
+        harvester.consider(updated: record, previous: nil)
+        #expect(await gated.waitUntilEntered(1))
+        var firstCommit: InstanceRecord?
+        for _ in 0..<200 {
+            if let item = commits.withLock({ $0.first }) { firstCommit = item; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let prelimCommit = try #require(firstCommit)
+        #expect(prelimCommit.models.map(\.id) == ["m1", "m2"])
+        #expect(prelimCommit.models[1].effortOptionsKnown == false)
+        #expect(prelimCommit.slashCommands.map(\.name) == ["compact"])
+        #expect(commits.withLock { $0.count } == 1)
+
+        gated.release()
+        var secondCommit: InstanceRecord?
+        for _ in 0..<200 {
+            if let item = commits.withLock({ $0.count >= 2 ? $0[1] : nil }) { secondCommit = item; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let finalCommit = try #require(secondCommit)
+        #expect(finalCommit.models[1].effortOptionsKnown == true)
+        #expect(finalCommit.models[1].efforts == ["medium", "max"])
+
+        // Manual refresh (`reuseOptions == true`) preserves known options during the preliminary commit.
+        var staleM2 = ModelInfo(id: "m2", displayName: "M2", efforts: ["prior-low"], defaultEffort: "prior-low")
+        staleM2.effortOptionsKnown = true
+        let priorSameVersion = InstanceRecord(id: record.id, driver: gated.kind, authMode: .vendorCLI, state: .ready,
+                                              capabilities: Capabilities(), models: [prelimDefault, staleM2], version: "1.0")
+        instances.withLock { $0[record.id] = priorSameVersion }
+        commits.withLock { $0.removeAll() }
+        let refreshTask = Task { try await harvester.refresh(record.id) }
+        #expect(await gated.waitUntilEntered(2))
+        var refreshPrelim: InstanceRecord?
+        for _ in 0..<200 {
+            if let item = commits.withLock({ $0.first }) { refreshPrelim = item; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try #require(refreshPrelim).models[1].efforts == ["prior-low"])
+        #expect(try #require(refreshPrelim).models[1].effortOptionsKnown == true)
+        gated.release()
+        try await refreshTask.value
+        #expect(commits.withLock { $0.last?.models[1].efforts } == ["medium", "max"])
+
+        // Version change (`reuseOptions == false`) must not copy stale options into the preliminary commit.
+        var next = priorSameVersion
+        next.version = "2.0"
+        let bumped = next
+        instances.withLock { $0[record.id] = bumped }
+        commits.withLock { $0.removeAll() }
+        harvester.consider(updated: bumped, previous: priorSameVersion)
+        #expect(await gated.waitUntilEntered(3))
+        var versionPrelim: InstanceRecord?
+        for _ in 0..<200 {
+            if let item = commits.withLock({ $0.first }) { versionPrelim = item; break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try #require(versionPrelim).models[1].efforts.isEmpty)
+        #expect(try #require(versionPrelim).models[1].effortOptionsKnown == false)
+        gated.release()
+        for _ in 0..<200 {
+            if commits.withLock({ $0.count >= 2 }) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(commits.withLock { $0.last?.models[1].efforts } == ["medium", "max"])
+    }
 }
 
 /// Harness: a fake driver with a scripted harvest result, an in-memory
@@ -322,4 +426,67 @@ final class PlainCatalogDriver: ProviderDriver, @unchecked Sendable {
 final class NullCatalogObserver: ProcessObserver {
     func started(_ stamp: ProcessStamp, kind: String, owner: String) {}
     func exited(_ stamp: ProcessStamp) {}
+}
+
+final class GatedHarvestingDriver: ProviderDriver, @unchecked Sendable {
+    let kind = "gated"
+    var descriptor: DriverDescriptor { DriverDescriptor(supportsCatalogHarvest: true, harvestsSlashCommands: true) }
+    private let preliminary: HarvestResult
+    private let final: HarvestResult
+    private struct GateState {
+        var entered = 0
+        var waiter: CheckedContinuation<Void, Never>?
+        var released = false
+    }
+    private let gate = OSAllocatedUnfairLock(initialState: GateState())
+
+    init(preliminary: HarvestResult, final: HarvestResult) {
+        self.preliminary = preliminary
+        self.final = final
+    }
+
+    func probe(_ context: ProbeContext) async -> ProbeResult {
+        ProbeResult(state: .ready, capabilities: Capabilities())
+    }
+
+    func openSession(_ request: SessionRequest) async throws -> any ProviderSession {
+        throw ProviderFailure(VPErrorCode.providerNotFound, ["driver": kind])
+    }
+
+    func harvestCatalog(_ context: HarvestContext) async -> HarvestResult {
+        await context.onPreliminary?(preliminary)
+        await withCheckedContinuation { continuation in
+            let immediate = gate.withLock { state -> Bool in
+                state.entered += 1
+                if state.released {
+                    state.released = false
+                    return true
+                }
+                state.waiter = continuation
+                return false
+            }
+            if immediate { continuation.resume() }
+        }
+        return final
+    }
+
+    func waitUntilEntered(_ count: Int) async -> Bool {
+        for _ in 0..<200 {
+            if gate.withLock({ $0.entered >= count }) { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
+
+    func release() {
+        let waiter = gate.withLock { state -> CheckedContinuation<Void, Never>? in
+            if let waiter = state.waiter {
+                state.waiter = nil
+                return waiter
+            }
+            state.released = true
+            return nil
+        }
+        waiter?.resume()
+    }
 }

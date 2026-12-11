@@ -636,6 +636,7 @@ struct SettingsRow<Control: View>: View {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(VeilTheme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let description {
                     Text(description)
                         .font(.system(size: 12))

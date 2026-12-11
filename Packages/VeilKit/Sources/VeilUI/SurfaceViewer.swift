@@ -506,6 +506,12 @@ public final class SurfaceSession {
     public func normalized(_ point: CGPoint) -> CGPoint? {
         let rect = displayRect
         guard rect.width > 0, rect.height > 0, rect.insetBy(dx: -1, dy: -1).contains(point) else { return nil }
+        return clampedNormalized(point)
+    }
+
+    public func clampedNormalized(_ point: CGPoint) -> CGPoint? {
+        let rect = displayRect
+        guard rect.width > 0, rect.height > 0 else { return nil }
         return CGPoint(x: min(max((point.x - rect.minX) / rect.width, 0), 1), y: min(max((point.y - rect.minY) / rect.height, 0), 1))
     }
 

@@ -121,6 +121,11 @@ actor AgentLibrary {
             lib.servers[index].excludedInstances.removeAll { $0 == raw }
             changed = true
         }
+        for index in lib.builtinPolicies.indices where lib.builtinPolicies[index].excludedInstances.contains(raw) {
+            lib.builtinPolicies[index].excludedInstances.removeAll { $0 == raw }
+            changed = true
+        }
+        lib.builtinPolicies.removeAll { Self.isDefaultBuiltinPolicy($0) }
         if changed {
             lib.revision += 1
             next.catalog = try lib.serializedData()
@@ -148,6 +153,10 @@ actor AgentLibrary {
         for index in lib.servers.indices where lib.servers[index].projectOverrides.removeValue(forKey: raw) != nil {
             changed = true
         }
+        for index in lib.builtinPolicies.indices where lib.builtinPolicies[index].projectOverrides.removeValue(forKey: raw) != nil {
+            changed = true
+        }
+        lib.builtinPolicies.removeAll { Self.isDefaultBuiltinPolicy($0) }
         guard changed else { return }
         lib.revision += 1
         for instanceID in next.revisions.keys {
@@ -203,6 +212,42 @@ actor AgentLibrary {
     private func isEnabled(_ server: VPMcpServer, forProject projectID: ProjectID?) -> Bool {
         if let pid = projectID?.rawValue, let override = server.projectOverrides[pid] { return override }
         return server.enabled
+    }
+
+    private static func isDefaultBuiltinPolicy(_ policy: VPBuiltinMcpPolicy) -> Bool {
+        policy.enabled && policy.excludedInstances.isEmpty && policy.projectOverrides.isEmpty
+    }
+
+    private func builtinPolicy(for group: VPBuiltinMcpGroup, in data: VPAgentLibrary? = nil) -> VPBuiltinMcpPolicy {
+        let source = data ?? catalog
+        if let existing = source.builtinPolicies.first(where: { $0.groupID == group.rawValue }) {
+            return existing
+        }
+        return .with {
+            $0.groupID = group.rawValue
+            $0.enabled = true
+        }
+    }
+
+    private func isEnabled(_ policy: VPBuiltinMcpPolicy, forProject projectID: ProjectID?) -> Bool {
+        if let pid = projectID?.rawValue, let override = policy.projectOverrides[pid] { return override }
+        return policy.enabled
+    }
+
+    private func isActiveAnywhere(_ policy: VPBuiltinMcpPolicy) -> Bool {
+        policy.enabled || policy.projectOverrides.values.contains(true)
+    }
+
+    func disabledBuiltinGroups(for record: InstanceRecord, projectID: ProjectID? = nil) -> Set<VPBuiltinMcpGroup> {
+        let instanceID = record.id.rawValue
+        var disabled: Set<VPBuiltinMcpGroup> = []
+        for group in VPBuiltinMcpGroup.allCases {
+            let policy = builtinPolicy(for: group)
+            if !isEnabled(policy, forProject: projectID) || policy.excludedInstances.contains(instanceID) {
+                disabled.insert(group)
+            }
+        }
+        return disabled
     }
 
     private func isActiveAnywhere(_ skill: VPSkill) -> Bool {
@@ -473,6 +518,24 @@ actor AgentLibrary {
                 }
                 lib.servers.append(item)
             }
+        case .mcpBuiltinPut:
+            let incoming = r.builtinPolicy
+            guard VPBuiltinMcpGroup(rawValue: incoming.groupID) != nil,
+                  ids.isSuperset(of: incoming.excludedInstances),
+                  validOverrides(incoming.projectOverrides) else {
+                throw DomainError(VPErrorCode.invalidServer)
+            }
+            lib.builtinPolicies.removeAll { $0.groupID == incoming.groupID }
+            let normalized = VPBuiltinMcpPolicy.with {
+                $0.groupID = incoming.groupID
+                $0.enabled = incoming.enabled
+                $0.excludedInstances = Array(Set(incoming.excludedInstances)).sorted()
+                $0.projectOverrides = incoming.projectOverrides
+            }
+            if !Self.isDefaultBuiltinPolicy(normalized) {
+                lib.builtinPolicies.append(normalized)
+            }
+            lib.builtinPolicies.sort { $0.groupID < $1.groupID }
         default: throw DomainError(VPErrorCode.protocolUnknownOp)
         }
         lib.revision += 1
@@ -482,14 +545,19 @@ actor AgentLibrary {
                 let transportSupported = !server.compatID.isEmpty ? (profile.stdio || profile.http) : (server.url.isEmpty ? profile.stdio : profile.http)
                 return isActiveAnywhere(server) && !server.excludedInstances.contains(id) && transportSupported
             }
-            func effective(_ data: VPAgentLibrary) -> ([VPSkill], [VPMcpServer]) {
+            func effective(_ data: VPAgentLibrary) -> ([VPSkill], [VPMcpServer], [VPBuiltinMcpPolicy]) {
                 let skills = data.skills.filter { isActiveAnywhere($0) && !$0.excludedInstances.contains(id) }.map {
                     var v = $0; v.excludedInstances = []; return v
                 }.sorted { $0.id < $1.id }
                 let servers = data.servers.filter(applies).map {
                     var v = $0; v.excludedInstances = []; return v
                 }.sorted { $0.id < $1.id }
-                return (skills, servers)
+                let builtins = VPBuiltinMcpGroup.allCases.compactMap { group -> VPBuiltinMcpPolicy? in
+                    let policy = builtinPolicy(for: group, in: data)
+                    guard isActiveAnywhere(policy), !policy.excludedInstances.contains(id) else { return nil }
+                    var v = policy; v.excludedInstances = []; return v
+                }
+                return (skills, servers, builtins)
             }
             if op == .environmentPut || effective(lib) != effective(catalog) ||
                 (newKey != nil && lib.servers.contains(where: { $0.id == r.id && applies($0) })) {

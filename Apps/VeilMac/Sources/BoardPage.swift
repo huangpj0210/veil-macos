@@ -203,7 +203,8 @@ struct BoardCard: View {
                 if let place { line(icon: thread.workspaceMode == .worktree ? "arrow.triangle.branch" : "folder", text: place) }
                 let selectedProvider = host.shell.providers[thread.selection.instanceID]
                 let agentName = selectedProvider.map(VeilLabels.instance) ?? VeilLabels.driver(thread.driver)
-                line(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, thread.selection.model].filter { !$0.isEmpty }.joined(separator: " · "))
+                let modelName = VeilLabels.selectionModel(thread.selection, in: selectedProvider)
+                line(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, modelName].filter { !$0.isEmpty }.joined(separator: " · "))
             }
             HStack(spacing: 10) {
                 if thread.turnStartedAtMs > 0 {

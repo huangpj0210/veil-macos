@@ -41,6 +41,8 @@ extension HostContext {
                 }
                 if filter == nil { $0.userPages = pages.filter { $0.threadID == nil }.map { BrowserMap.page($0, live: browser?.liveState($0.id)) } }
             }.serializedBytes()
+        case .surfacePrewarm:
+            try browserService().prewarm()
         case .surfaceOpen:
             let request = try VPSurfaceOpenRequest(serializedBytes: payload)
             let thread: ThreadID? = request.threadID.isEmpty ? nil : try Self.threadID(request.threadID)

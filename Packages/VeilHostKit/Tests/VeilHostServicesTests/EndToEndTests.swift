@@ -502,6 +502,9 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "request.respond"])) {
             let _: VPEmpty = try await client.call(.requestRespond)
         }
+        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "surface.prewarm"])) {
+            let _: VPEmpty = try await client.call(.surfacePrewarm)
+        }
         client.close()
     }
 

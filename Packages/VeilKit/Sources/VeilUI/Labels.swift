@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import VeilClientRuntime
 import VeilProtocol
 
 /// Localized labels for host enums and codes. The host sends only codes and
@@ -279,6 +280,34 @@ public enum VeilLabels {
 
     /// The model's agent-published name, or its id.
     public static func model(_ model: VPModelInfo) -> String { model.displayName.isEmpty ? model.id : model.displayName }
+
+    /// Human-readable model label for a turn or thread selection: uses the
+    /// catalog's display name and appends any active effort and service tier
+    /// so raw family-default IDs (such as Devin's `swe-2-1-medium`) never
+    /// contradict the chosen effort.
+    public static func selectionModel(_ selection: VPModelSelection, in provider: VPProviderInstance?, fallbackDriver: String = "") -> String {
+        let catalogModel = ModelCatalog.model(of: selection, in: provider)
+        let rawModel = selection.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName: String
+        if let catalogModel {
+            baseName = model(catalogModel)
+        } else if !rawModel.isEmpty {
+            baseName = rawModel
+        } else if !fallbackDriver.isEmpty {
+            return driver(fallbackDriver)
+        } else {
+            return ""
+        }
+        var parts = [baseName]
+        if let effort = ModelCatalog.effort(of: selection, model: catalogModel), !effort.isEmpty {
+            parts.append(self.effort(effort))
+        }
+        let tierID = ModelCatalog.serviceTier(of: selection, model: catalogModel)
+        if !tierID.isEmpty, let tier = catalogModel?.serviceTiers.first(where: { $0.id == tierID }) {
+            parts.append(serviceTier(tier))
+        }
+        return parts.joined(separator: " ")
+    }
 
     /// The user's name for an agent instance, else the agent's own name.
     public static func instance(_ provider: VPProviderInstance) -> String {

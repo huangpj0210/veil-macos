@@ -69,7 +69,7 @@ struct SettingsWorkflowSection: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(maxWidth: 340)
+                        .fixedSize()
                     }
                 }
             }
@@ -104,7 +104,7 @@ struct SettingsWorkflowSection: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .fixedSize()
                 }
             }
         }

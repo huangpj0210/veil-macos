@@ -63,6 +63,21 @@ import VeilSystem
         #expect(driver.hasReachedLoadState("networkidle"))
     }
 
+    @Test func physicalKeyCodesResolveWindowsVirtualKeyCodes() throws {
+        #expect(Keys.definition(forCode: "KeyA")?.keyCode == 65)
+        #expect(Keys.definition(forCode: "Digit1")?.keyCode == 49)
+        #expect(Keys.definition(forCode: "Minus")?.keyCode == 189)
+        #expect(Keys.definition(forCode: "Enter")?.keyCode == 13)
+        #expect(Keys.definition(forCode: "Numpad1")?.keyCode == 97)
+        #expect(Keys.definition(forCode: "NumpadAdd")?.keyCode == 107)
+        #expect(Keys.definition("!")?.keyCode == 0)
+
+        let keyDefinition = Keys.definition("!")
+        let codeDefinition = Keys.definition(forCode: "Digit1")
+        let definition = (keyDefinition?.keyCode ?? 0) != 0 ? keyDefinition : (codeDefinition ?? keyDefinition)
+        #expect(definition?.keyCode == 49)
+    }
+
     @Test func subframesAndCustomSchemesDoNotTriggerSiteApprovalPrompts() async throws {
         guard let app = Kernel.appPath else { return }
         let html = """

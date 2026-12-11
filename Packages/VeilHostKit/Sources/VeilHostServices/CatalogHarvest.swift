@@ -147,22 +147,58 @@ actor CatalogHarvester {
         return updated
     }
 
-    private func collect(_ record: InstanceRecord, driver: any ProviderDriver) async -> HarvestResult {
+    private func collect(_ record: InstanceRecord, driver: any ProviderDriver,
+                         onPreliminary: (@Sendable (HarvestResult) async -> Void)? = nil) async -> HarvestResult {
         let workspace = (scratchRoot as NSString).appendingPathComponent("catalog-harvest/" + record.id.rawValue)
         do {
             try FileManager.default.createDirectory(atPath: workspace, withIntermediateDirectories: true)
             let env = try await hooks.environment(record)
             let context = HarvestContext(instanceID: record.id, environment: env, executablePath: record.executablePath,
-                                         workspacePath: workspace, processObserver: hooks.observer)
+                                         workspacePath: workspace, processObserver: hooks.observer,
+                                         onPreliminary: onPreliminary)
             return await driver.harvestCatalog(context)
         } catch let error as DomainError { return HarvestResult(models: [], error: error) }
         catch { return HarvestResult(models: [], error: DomainError(VPErrorCode.isolationFailed)) }
     }
 
+    private static func merge(_ result: HarvestResult, into fresh: inout InstanceRecord, reuseOptions: Bool) {
+        if !result.models.isEmpty {
+            let previous = fresh.models
+            fresh.models = result.models
+            if reuseOptions, result.partialModelOptions {
+                let known = Dictionary(previous.filter(\.effortOptionsKnown).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for index in fresh.models.indices where !fresh.models[index].effortOptionsKnown {
+                    guard let prior = known[fresh.models[index].id] else { continue }
+                    fresh.models[index].efforts = prior.efforts
+                    fresh.models[index].defaultEffort = prior.defaultEffort
+                    fresh.models[index].effortOptionsKnown = true
+                }
+            }
+        }
+        if !result.slashCommands.isEmpty {
+            fresh.slashCommands = result.slashCommands
+        }
+    }
+
+    private func commitPreliminary(_ result: HarvestResult, matching record: InstanceRecord, reuseOptions: Bool) async {
+        guard !stopped, !Task.isCancelled, !result.models.isEmpty || !result.slashCommands.isEmpty else { return }
+        guard var fresh = await hooks.instance(record.id), fresh.state.isRunnable, fresh.driver == record.driver,
+              fresh.version == record.version, fresh.executablePath == record.executablePath,
+              fresh.environmentRevision == record.environmentRevision else {
+            return
+        }
+        Self.merge(result, into: &fresh, reuseOptions: reuseOptions)
+        await hooks.commit(fresh)
+        log.info("harvest \(record.id.rawValue, privacy: .public) preliminary: \(result.models.count, privacy: .public) models, \(result.slashCommands.count, privacy: .public) commands")
+    }
+
     private func run(_ id: InstanceID, driver: any ProviderDriver, reuseOptions: Bool) async -> DomainError? {
         defer { inFlight[id] = nil }
         guard let record = await hooks.instance(id), record.state.isRunnable else { return DomainError(VPErrorCode.providerNotFound) }
-        let result = await collect(record, driver: driver)
+        let result = await collect(record, driver: driver, onPreliminary: { [weak self] preliminary in
+            await self?.commitPreliminary(preliminary, matching: record, reuseOptions: reuseOptions)
+        })
+        guard !stopped, !Task.isCancelled else { return nil }
         guard var fresh = await hooks.instance(id), fresh.state.isRunnable, fresh.driver == record.driver,
               fresh.version == record.version, fresh.executablePath == record.executablePath,
               fresh.environmentRevision == record.environmentRevision else {
@@ -179,22 +215,7 @@ actor CatalogHarvester {
             await hooks.commit(fresh)
             log.info("harvest \(id.rawValue, privacy: .public): not logged in")
         } else if !result.models.isEmpty || !result.slashCommands.isEmpty {
-            if !result.models.isEmpty {
-                let previous = fresh.models
-                fresh.models = result.models
-                if reuseOptions, result.partialModelOptions {
-                    let known = Dictionary(previous.filter(\.effortOptionsKnown).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                    for index in fresh.models.indices where !fresh.models[index].effortOptionsKnown {
-                        guard let prior = known[fresh.models[index].id] else { continue }
-                        fresh.models[index].efforts = prior.efforts
-                        fresh.models[index].defaultEffort = prior.defaultEffort
-                        fresh.models[index].effortOptionsKnown = true
-                    }
-                }
-            }
-            if !result.slashCommands.isEmpty {
-                fresh.slashCommands = result.slashCommands
-            }
+            Self.merge(result, into: &fresh, reuseOptions: reuseOptions)
             if !result.models.isEmpty && (!driver.descriptor.harvestsSlashCommands || !result.slashCommands.isEmpty) {
                 attempts[id] = nil
             } else {

@@ -1,4 +1,5 @@
 import Testing
+import VeilClientRuntime
 import VeilProtocol
 @testable import VeilUI
 
@@ -70,5 +71,46 @@ import VeilProtocol
         #expect(subSecond != zero)
         #expect(fiveSec.contains("5"))
         #expect(overMinute.contains("1") && overMinute.contains("15"))
+    }
+
+    @Test func selectionModelUsesDisplayNameAndEffortInsteadOfRawVariantID() {
+        let tier = VPServiceTier.with {
+            $0.id = "priority"
+            $0.displayName = "Fast"
+        }
+        let model = VPModelInfo.with {
+            $0.id = "swe-2-1-medium"
+            $0.displayName = "SWE-2.1"
+            $0.efforts = ["low", "medium", "high", "xhigh", "max"]
+            $0.defaultEffort = "medium"
+            $0.serviceTiers = [tier]
+        }
+        let provider = VPProviderInstance.with {
+            $0.id = "pin_devin"
+            $0.driver = "devin"
+            $0.models = [model]
+        }
+        let selection = VPModelSelection.with {
+            $0.instanceID = "pin_devin"
+            $0.model = "swe-2-1-medium"
+            $0.options = [VPSelectionOption.effort: "max"]
+        }
+        let formatted = VeilLabels.selectionModel(selection, in: provider)
+        #expect(formatted == "SWE-2.1 \(VeilLabels.effort("max"))")
+        #expect(!formatted.contains("medium"))
+
+        let withTier = VPModelSelection.with {
+            $0.instanceID = "pin_devin"
+            $0.model = "swe-2-1-medium"
+            $0.options = [VPSelectionOption.effort: "max", VPSelectionOption.serviceTier: "priority"]
+        }
+        #expect(VeilLabels.selectionModel(withTier, in: provider) == "SWE-2.1 \(VeilLabels.effort("max")) \(VeilLabels.serviceTier(tier))")
+
+        // Missing provider falls back to raw model + effort.
+        #expect(VeilLabels.selectionModel(selection, in: nil) == "swe-2-1-medium \(VeilLabels.effort("max"))")
+
+        // Empty model falls back to driver label when fallbackDriver is provided.
+        let empty = VPModelSelection.with { $0.instanceID = "pin_devin" }
+        #expect(VeilLabels.selectionModel(empty, in: nil, fallbackDriver: "devin") == VeilLabels.driver("devin"))
     }
 }

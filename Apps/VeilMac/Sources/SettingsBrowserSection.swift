@@ -138,7 +138,7 @@ struct SettingsBrowserSection: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 180)
+                        .fixedSize()
                     }
                 }
 

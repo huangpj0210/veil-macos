@@ -141,8 +141,8 @@ enum UsageMetrics {
         if record.loading && record.response == nil && record.failure == nil {
             return .loading
         }
-        if record.failure != nil {
-            return .error
+        if let failure = record.failure {
+            return failure == .notLoggedIn ? .empty : .error
         }
         guard let response = record.response else {
             return .loading

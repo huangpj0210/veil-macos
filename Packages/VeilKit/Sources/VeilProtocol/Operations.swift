@@ -72,6 +72,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     case mcpPut = "mcp.put"
     case mcpDelete = "mcp.delete"
     case mcpTest = "mcp.test"
+    case mcpBuiltinPut = "mcp.builtin.put"
     case mcpInboundGet = "mcp.inbound.get"
     case mcpInboundPut = "mcp.inbound.put"
     case mcpInboundRotate = "mcp.inbound.rotate"
@@ -79,6 +80,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     case settingsPut = "settings.put"
     // Live surfaces: the browser (§11.3, browser design §7.2.13).
     case surfaceList = "surface.list"
+    case surfacePrewarm = "surface.prewarm"
     case surfaceOpen = "surface.open"
     case surfaceClose = "surface.close"
     case surfaceNavigate = "surface.navigate"
@@ -131,14 +133,14 @@ public enum VPOperation: String, CaseIterable, Sendable {
             .readOnly
         case .requestRespond:
             .approve
-        case .environmentList, .skillPreview, .mcpTest, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete,
+        case .environmentList, .skillPreview, .mcpTest, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut,
              .mcpInboundGet, .mcpInboundPut, .mcpInboundRotate,
              .projectAdd, .projectUpdate, .projectDelete, .threadCreate, .threadSetLifecycle, .threadSetSelection, .threadMarkReviewed, .threadFork, .threadRollback, .turnSend,
              .turnInterrupt, .turnCancelQueued, .workspaceCleanup, .gitCommit, .gitPush, .gitPRCreate, .waitCancel, .shareAnswer, .taskCreate, .taskUpdate, .taskSlots, .secretList, .secretPut, .secretDelete,
              .providerRefresh, .providerUsage, .providerCreate, .providerUpdate, .providerDelete,
              .providerAPIKeyPut, .providerAPIKeyDelete,
              .doctorRun, .settingsPut, .threadPromote, .providerSetupStart, .providerSetupCancel,
-             .providerSetupInput, .blobPut, .fileWrite, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt,
+             .providerSetupInput, .blobPut, .fileWrite, .surfacePrewarm, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt,
              .surfaceDialog, .surfaceConfigure, .surfaceCursorAck, .surfaceInput, .surfaceDataClear,
              .terminalOpen, .terminalClose, .terminalResize, .terminalAttach,
              .scheduleCreate, .scheduleUpdate, .scheduleDelete, .scheduleRun:
@@ -149,7 +151,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     /// Mutating calls must carry a `command_id` so retries are idempotent.
     public var requiresCommandID: Bool {
         switch self {
-        case .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete,
+        case .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut,
              .mcpInboundPut, .mcpInboundRotate,
              .projectAdd, .projectUpdate, .projectDelete, .threadCreate, .threadSetLifecycle, .threadSetSelection, .threadMarkReviewed, .threadFork, .threadRollback, .turnSend,
              .turnInterrupt, .turnCancelQueued, .requestRespond, .settingsPut, .threadPromote, .workspaceCleanup, .gitCommit, .gitPush, .gitPRCreate, .waitCancel, .shareAnswer,

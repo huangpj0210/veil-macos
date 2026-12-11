@@ -249,6 +249,11 @@ enum Keys {
         return table
     }()
 
+    static let punctuation: [Character: (String, Int)] = [
+        "-": ("Minus", 189), "=": ("Equal", 187), "[": ("BracketLeft", 219), "]": ("BracketRight", 221), "\\": ("Backslash", 220),
+        ";": ("Semicolon", 186), "'": ("Quote", 222), ",": ("Comma", 188), ".": ("Period", 190), "/": ("Slash", 191), "`": ("Backquote", 192),
+    ]
+
     static func definition(_ name: String) -> Definition? {
         if let named = named[name] { return named }
         guard name.count == 1, let character = name.first else { return nil }
@@ -259,12 +264,33 @@ enum Keys {
         if character.isNumber, character.isASCII {
             return .init(key: String(character), code: "Digit\(character)", keyCode: Int(character.unicodeScalars.first!.value), text: String(character))
         }
-        let punctuation: [Character: (String, Int)] = [
-            "-": ("Minus", 189), "=": ("Equal", 187), "[": ("BracketLeft", 219), "]": ("BracketRight", 221), "\\": ("Backslash", 220),
-            ";": ("Semicolon", 186), "'": ("Quote", 222), ",": ("Comma", 188), ".": ("Period", 190), "/": ("Slash", 191), "`": ("Backquote", 192),
-        ]
         if let (code, keyCode) = punctuation[character] { return .init(key: String(character), code: code, keyCode: keyCode, text: String(character)) }
         return .init(key: String(character), code: "", keyCode: 0, text: String(character))
+    }
+
+    static func definition(forCode code: String) -> Definition? {
+        if let named = named.values.first(where: { $0.code == code }) { return named }
+        if code.hasPrefix("Numpad"), let digit = code.last, digit.isNumber, code.count == 7,
+           let value = Int(String(digit)), (0...9).contains(value) {
+            return .init(key: String(digit), code: code, keyCode: 96 + value, text: String(digit))
+        }
+        let numpadOperators: [String: (String, Int)] = [
+            "NumpadMultiply": ("*", 106), "NumpadAdd": ("+", 107), "NumpadSubtract": ("-", 109),
+            "NumpadDecimal": (".", 110), "NumpadDivide": ("/", 111),
+        ]
+        if let (key, keyCode) = numpadOperators[code] {
+            return .init(key: key, code: code, keyCode: keyCode, text: key)
+        }
+        if code.hasPrefix("Key"), code.count == 4, let letter = code.last, letter.isLetter, letter.isASCII {
+            return definition(String(letter.lowercased()))
+        }
+        if code.hasPrefix("Digit"), code.count == 6, let digit = code.last, digit.isNumber {
+            return definition(String(digit))
+        }
+        if let (character, _) = punctuation.first(where: { $0.value.0 == code }) {
+            return definition(String(character))
+        }
+        return nil
     }
 
     /// macOS editing shortcuts are browser commands, not renderer key handling.

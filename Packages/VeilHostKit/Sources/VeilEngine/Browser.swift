@@ -90,6 +90,31 @@ public struct BrowserPageRecord: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, threadID, label, origin, openedBy, url, title, status
+        case humanTouched, ephemeral, lifecycleMark, markTurnID, createdInTurnID
+        case createdAt, updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(SurfaceID.self, forKey: .id)
+        threadID = try container.decodeIfPresent(ThreadID.self, forKey: .threadID)
+        label = try container.decodeIfPresent(String.self, forKey: .label)
+        origin = try container.decode(PageOrigin.self, forKey: .origin)
+        openedBy = try container.decodeIfPresent(SurfaceID.self, forKey: .openedBy)
+        url = try container.decode(String.self, forKey: .url)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        status = try container.decode(PageStatus.self, forKey: .status)
+        humanTouched = try container.decodeIfPresent(Bool.self, forKey: .humanTouched) ?? false
+        ephemeral = try container.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
+        lifecycleMark = try container.decodeIfPresent(PageLifecycleMark.self, forKey: .lifecycleMark)
+        markTurnID = try container.decodeIfPresent(TurnID.self, forKey: .markTurnID)
+        createdInTurnID = try container.decodeIfPresent(TurnID.self, forKey: .createdInTurnID)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
 }
 
 public enum SpaceLifecycle: String, Codable, Sendable { case active, ended }

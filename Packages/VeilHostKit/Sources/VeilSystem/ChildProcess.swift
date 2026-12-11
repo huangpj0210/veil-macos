@@ -118,6 +118,8 @@ public final class ChildProcess: Sendable {
     }
 
     private let stdinPipe: StdinPipe?
+    private let finishStdout: @Sendable () -> Void
+    private let finishStderr: @Sendable () -> Void
     private let exit: OSAllocatedUnfairLock<ExitState>
     private let exitSource: DispatchSourceProcess
 
@@ -203,8 +205,12 @@ public final class ChildProcess: Sendable {
 
         stamp = ProcessStamp.current(pid: pid) ?? ProcessStamp(pid: pid, startSeconds: 0, startMicros: 0)
         stdinPipe = pipeStdin ? StdinPipe(fd: inPipe[1]) : nil
-        stdout = Self.stream(from: outPipe[0])
-        stderr = Self.stream(from: errPipe[0])
+        let stdoutPipe = Self.stream(from: outPipe[0])
+        let stderrPipe = Self.stream(from: errPipe[0])
+        stdout = stdoutPipe.stream
+        stderr = stderrPipe.stream
+        finishStdout = stdoutPipe.finish
+        finishStderr = stderrPipe.finish
 
         let exit = OSAllocatedUnfairLock(initialState: ExitState())
         self.exit = exit
@@ -249,37 +255,38 @@ public final class ChildProcess: Sendable {
         return signal == 0 ? (status >> 8) & 0xFF : 128 + signal
     }
 
-    private static func stream(from fd: Int32) -> AsyncStream<Data> {
+    private static func stream(from fd: Int32) -> (stream: AsyncStream<Data>, finish: @Sendable () -> Void) {
         let flags = fcntl(fd, F_GETFL)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        return AsyncStream { continuation in
-            let closed = OSAllocatedUnfairLock(initialState: false)
-            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
-            source.setEventHandler { [source] in
-                var buffer = [UInt8](repeating: 0, count: 65_536)
-                while true {
-                    let count = Darwin.read(fd, &buffer, buffer.count)
-                    if count > 0 {
-                        continuation.yield(Data(buffer[0..<count]))
-                        continue
-                    }
-                    if count < 0, errno == EAGAIN || errno == EINTR { return }
-                    source.cancel()
-                    return
+        var continuation: AsyncStream<Data>.Continuation!
+        let stream = AsyncStream<Data> { continuation = $0 }
+        let closed = OSAllocatedUnfairLock(initialState: false)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+        source.setEventHandler { [source] in
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                if count > 0 {
+                    continuation.yield(Data(buffer[0..<count]))
+                    continue
                 }
+                if count < 0, errno == EAGAIN || errno == EINTR { return }
+                source.cancel()
+                return
             }
-            source.setCancelHandler {
-                continuation.finish()
-                let shouldClose = closed.withLock { didClose -> Bool in
-                    guard !didClose else { return false }
-                    didClose = true
-                    return true
-                }
-                if shouldClose { Darwin.close(fd) }
-            }
-            continuation.onTermination = { _ in source.cancel() }
-            source.resume()
         }
+        source.setCancelHandler {
+            continuation.finish()
+            let shouldClose = closed.withLock { didClose -> Bool in
+                guard !didClose else { return false }
+                didClose = true
+                return true
+            }
+            if shouldClose { Darwin.close(fd) }
+        }
+        continuation.onTermination = { _ in source.cancel() }
+        source.resume()
+        return (stream, { source.cancel() })
     }
 
     /// Writes to stdin. Returns false once the pipe is closed.
@@ -290,6 +297,13 @@ public final class ChildProcess: Sendable {
 
     public func closeStdin() {
         stdinPipe?.close()
+    }
+
+    /// Finishes stdout/stderr without discarding chunks already read into their streams.
+    /// Used after a child exits when a grandchild keeps the pipe open.
+    func finishOutput() {
+        finishStdout()
+        finishStderr()
     }
 
     public var exitStatus: Int32? { exit.withLock { $0.status } }

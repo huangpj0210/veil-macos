@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import SQLite3
 import Testing
 import VeilEngine
@@ -17,6 +18,8 @@ import VeilProtocol
         #expect(!ACPProfile.kimi.capabilities.usageReporting)
         #expect(ACPProfile.kiro.capabilities.accountUsage)
         #expect(!ACPProfile.kiro.capabilities.usageReporting)
+        #expect(ACPProfile.devin.capabilities.accountUsage)
+        #expect(!ACPProfile.devin.capabilities.usageReporting)
         #expect(ZCodeDriver.capabilities.accountUsage)
         #expect(!PiDriver.capabilities.accountUsage)
     }
@@ -793,5 +796,214 @@ import VeilProtocol
         let kiroCtx = ProbeContext(instanceID: InstanceID("pin_kiro"), environment: ["HOME": kiroHome.path, "KIRO_API_KEY": "k-api-test"])
         let kiroAccount = try #require(try await KiroAccountUsage.fetch(kiroCtx))
         #expect(kiroAccount.kind == "api_key")
+    }
+
+    @Test func devinMappingSupportsQuotaACUAndCreditsStrategies() throws {
+        // 1. Quota strategy with hideDailyQuota and proto3-omitted 0% weeklyQuotaRemainingPercent.
+        let quotaPayload: JSONValue = [
+            "userStatus": [
+                "email": "dev@example.com",
+                "name": "Dev User",
+                "userId": "user-123",
+                "planStatus": [
+                    "planInfo": [
+                        "planName": "Max",
+                        "isDevin": true,
+                        "teamsTier": "TEAMS_TIER_DEVIN_MAX",
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": true,
+                    ],
+                    "dailyQuotaRemainingPercent": 100,
+                    "dailyQuotaResetAtUnix": "1797062400",
+                    "weeklyQuotaResetAtUnix": "1797148800",
+                    "overageBalanceMicros": "12500000",
+                ],
+            ],
+        ]
+        let quota = try #require(try UsageMapping.devin(quotaPayload))
+        #expect(quota.plan == "Devin Max")
+        #expect(quota.accountName == "dev@example.com")
+        #expect(quota.accountNameKind == .email)
+        #expect(quota.layout == .horizonTracks)
+        #expect(quota.accent == .emerald)
+        #expect(quota.usage.count == 1)
+        #expect(quota.usage[0].windowMinutes == 10080)
+        #expect(quota.usage[0].usedPercent == 100)
+        #expect(quota.usage[0].resetsAt == Date(timeIntervalSince1970: 1_797_148_800))
+        #expect(quota.credits?.amount == "12.5")
+        #expect(quota.credits?.hasCredits == true)
+
+        // 2. Non-hidden daily + weekly quota windows.
+        let bothQuotaPayload: JSONValue = [
+            "userStatus": [
+                "name": "Alice",
+                "planStatus": [
+                    "planInfo": [
+                        "planName": "Pro",
+                        "isDevin": false,
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                    ],
+                    "dailyQuotaRemainingPercent": 75,
+                    "weeklyQuotaRemainingPercent": 40,
+                    "dailyQuotaResetAtUnix": 1_797_062_400,
+                    "weeklyQuotaResetAtUnix": 1_797_148_800,
+                ],
+            ],
+        ]
+        let bothQuota = try #require(try UsageMapping.devin(bothQuotaPayload))
+        #expect(bothQuota.plan == "Pro")
+        #expect(bothQuota.accountName == "Alice")
+        #expect(bothQuota.accountNameKind == .username)
+        #expect(bothQuota.usage.count == 2)
+        #expect(bothQuota.usage[0].windowMinutes == 1440 && bothQuota.usage[0].usedPercent == 25)
+        #expect(bothQuota.usage[1].windowMinutes == 10080 && bothQuota.usage[1].usedPercent == 60)
+
+        // 3. ACU strategy.
+        let acuPayload: JSONValue = [
+            "userStatus": [
+                "userId": "user-acu",
+                "planStatus": [
+                    "planInfo": [
+                        "teamsTier": "TEAMS_TIER_DEVIN_TEAM",
+                        "billingStrategy": "BILLING_STRATEGY_ACU",
+                    ],
+                    "planEnd": "2026-12-31T00:00:00Z",
+                    "acuConsumed": .double(25.5),
+                    "acuLimit": .double(100.0),
+                ],
+            ],
+        ]
+        let acu = try #require(try UsageMapping.devin(acuPayload))
+        #expect(acu.plan == "Devin Team")
+        #expect(acu.accountName == "user-acu")
+        #expect(acu.accountNameKind == .id)
+        #expect(acu.usage.count == 1)
+        #expect(acu.usage[0].kind == .monthly)
+        #expect(acu.usage[0].usedPercent == 25.5)
+        #expect(acu.usage[0].usedAmount == "25.5 ACU")
+        #expect(acu.usage[0].limitAmount == "100 ACU")
+        #expect(acu.usage[0].remainingAmount == "74.5 ACU")
+
+        // 4. Credits strategy.
+        let creditsPayload: JSONValue = [
+            "userStatus": [
+                "planStatus": [
+                    "planInfo": [
+                        "planName": "Devin Pro",
+                        "isDevin": true,
+                        "billingStrategy": "BILLING_STRATEGY_CREDITS",
+                    ],
+                    "planEnd": "2026-12-31T00:00:00Z",
+                    "availablePromptCredits": 50_000,
+                    "usedPromptCredits": 12_500,
+                    "availableFlexCredits": 10_000,
+                    "usedFlexCredits": 2_500,
+                ],
+            ],
+        ]
+        let credits = try #require(try UsageMapping.devin(creditsPayload))
+        #expect(credits.plan == "Devin Pro")
+        #expect(credits.usage.count == 1)
+        #expect(credits.usage[0].kind == .monthly)
+        #expect(credits.usage[0].usedPercent == 25)
+        #expect(credits.usage[0].usedAmount == "125")
+        #expect(credits.usage[0].limitAmount == "500")
+        #expect(credits.usage[0].remainingAmount == "375")
+        #expect(credits.credits?.amount == "75")
+        #expect(credits.credits?.hasCredits == true)
+    }
+
+    @Test func devinFetchReadsIsolatedCredentialsEnforcesSecurityAndHandlesAuthErrors() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let data = root.appendingPathComponent("data", isDirectory: true)
+        let devinDir = data.appendingPathComponent("devin", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: devinDir, withIntermediateDirectories: true)
+
+        let credsURL = devinDir.appendingPathComponent("credentials.toml")
+        try """
+        windsurf_api_key = "sk-ws-secret-token"
+        api_server_url = "https://server.codeium.com"
+        """.write(to: credsURL, atomically: true, encoding: .utf8)
+
+        let env: [String: String] = [
+            "HOME": home.path,
+            "XDG_DATA_HOME": data.path,
+            "VEIL_AGENT_INSTANCE": "pin_devin_test",
+        ]
+        let ctx = ProbeContext(instanceID: InstanceID("pin_devin_test"), environment: env)
+
+        let seenRequests = OSAllocatedUnfairLock(initialState: [(url: String, body: Data)]())
+        let responseBody = try JSONValue.object([
+            "userStatus": [
+                "email": "veildawo@gmail.com",
+                "planStatus": [
+                    "planInfo": [
+                        "planName": "Max",
+                        "isDevin": true,
+                        "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                        "hideDailyQuota": true,
+                    ],
+                    "weeklyQuotaRemainingPercent": 80,
+                    "weeklyQuotaResetAtUnix": "1797148800",
+                ],
+            ],
+        ]).serialized()
+
+        let fetched = try #require(try await DevinAccountUsage.fetch(ctx) { request in
+            seenRequests.withLock { $0.append((request.url?.absoluteString ?? "", request.httpBody ?? Data())) }
+            return (200, responseBody)
+        })
+        #expect(fetched.plan == "Devin Max")
+        #expect(fetched.accountName == "veildawo@gmail.com")
+        #expect(fetched.usage.first?.usedPercent == 20)
+        let firstRequest = seenRequests.withLock { $0.first }
+        let sent = try #require(firstRequest)
+        #expect(sent.url == "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus")
+        let sentJSON = try JSONValue.parse(sent.body)
+        #expect(sentJSON["metadata"]?["apiKey"]?.string == "sk-ws-secret-token")
+
+        // WINDSURF_API_KEY authenticates even without credentials.toml.
+        try FileManager.default.removeItem(at: credsURL)
+        let envKeyCtx = ProbeContext(
+            instanceID: InstanceID("pin_devin_test"),
+            environment: env.merging(["WINDSURF_API_KEY": "sk-ws-env-token"]) { _, new in new }
+        )
+        let envFetched = try #require(try await DevinAccountUsage.fetch(envKeyCtx) { request in
+            let bodyJSON = try JSONValue.parse(request.httpBody ?? Data())
+            #expect(bodyJSON["metadata"]?["apiKey"]?.string == "sk-ws-env-token")
+            return (200, responseBody)
+        })
+        #expect(envFetched.plan == "Devin Max")
+
+        // HTTP 401 maps to provider.not_logged_in.
+        await #expect(throws: ProviderFailure(VPErrorCode.providerNotLoggedIn)) {
+            _ = try await DevinAccountUsage.fetch(envKeyCtx) { _ in (401, Data()) }
+        }
+
+        // Untrusted api_server_url is rejected.
+        try """
+        windsurf_api_key = "sk-ws-secret-token"
+        api_server_url = "https://evil.example"
+        """.write(to: credsURL, atomically: true, encoding: .utf8)
+        await #expect(throws: UsageMapping.Failure.unavailable) {
+            _ = try await DevinAccountUsage.fetch(ctx) { _ in (200, responseBody) }
+        }
+
+        // Symlinked XDG_DATA_HOME escaping the isolated boundary is rejected.
+        let outside = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let symlinkData = root.appendingPathComponent("data-link")
+        try FileManager.default.createSymbolicLink(at: symlinkData, withDestinationURL: outside)
+        let escapeCtx = ProbeContext(
+            instanceID: InstanceID("pin_devin_test"),
+            environment: ["HOME": home.path, "XDG_DATA_HOME": symlinkData.path, "VEIL_AGENT_INSTANCE": "pin_devin_test"]
+        )
+        await #expect(throws: ProviderFailure(VPErrorCode.isolationFailed)) {
+            _ = try await DevinAccountUsage.fetch(escapeCtx) { _ in (200, responseBody) }
+        }
     }
 }

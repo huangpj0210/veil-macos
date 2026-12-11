@@ -36,6 +36,14 @@ import Testing
         #expect(!output.succeeded)
     }
 
+    @Test func inheritedOutputPipeDoesNotDropBufferedCommandOutput() async throws {
+        let script = #"awk 'BEGIN{for(i=0;i<100000;i++)printf "0123456789"}'; sleep 1 &"#
+        let output = try await CommandRunner.run("/bin/sh", ["-c", script], environment: [:], timeout: .seconds(5))
+        #expect(output.succeeded)
+        #expect(output.stdout.count == 1_000_000)
+        #expect(output.stdout.hasSuffix("0123456789"))
+    }
+
     @Test func workingDirectoryAndEnvironment() async throws {
         let output = try await CommandRunner.run("/bin/sh", ["-c", "pwd; echo $VEIL_X"], environment: ["VEIL_X": "42"], directory: "/private/tmp")
         #expect(output.stdout == "/private/tmp\n42\n")

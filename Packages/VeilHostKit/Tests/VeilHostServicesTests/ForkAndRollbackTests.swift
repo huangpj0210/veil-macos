@@ -189,7 +189,7 @@ private final class RollbackRecordingDriver: ProviderDriver, @unchecked Sendable
             $0.initialMessage = .with { $0.text = "Turn 1" }
         })
         let sub = client1.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID })
-        var model = try await follow(sub.items, into: ThreadModel(), timeout: .seconds(10), apply: { model, item in
+        _ = try await follow(sub.items, into: ThreadModel(), timeout: .seconds(10), apply: { model, item in
             model.apply(try VPThreadUpdate(serializedBytes: item.payload), seq: item.seq)
         }, until: { $0.turns[created.turnID]?.status == .completed && $0.turns[created.turnID]?.hasChangeStats == true })
 

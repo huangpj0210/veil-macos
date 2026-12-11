@@ -306,7 +306,7 @@ extension HostContext {
                 try Self.encode(try await fileWrite(try VPFileWriteRequest(serializedBytes: payload)))
             }
 
-        case .environmentList, .environmentPut, .skillPut, .skillDelete, .skillPreview, .mcpPut, .mcpDelete, .mcpTest:
+        case .environmentList, .environmentPut, .skillPut, .skillDelete, .skillPreview, .mcpPut, .mcpDelete, .mcpBuiltinPut, .mcpTest:
             guard case .local = origin else { throw DomainError(VPErrorCode.notAuthorized) }
             let request = try VPLibraryRequest(serializedBytes: payload)
             let records = Array(await instanceMap().values)
@@ -495,7 +495,7 @@ extension HostContext {
         case .doctorRun:
             return try Self.encode(VPDoctorRunResponse.with { $0.checks = [] }.with(checks: await Doctor(host: self).run()))
 
-        case .surfaceList, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt, .surfaceDialog, .surfaceConfigure, .surfaceSnapshot, .surfaceCursorAck, .surfaceInspectPoint:
+        case .surfaceList, .surfacePrewarm, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt, .surfaceDialog, .surfaceConfigure, .surfaceSnapshot, .surfaceCursorAck, .surfaceInspectPoint:
             return try await surfaceCall(op, payload: payload, origin: origin)
 
         case .surfaceDataList:

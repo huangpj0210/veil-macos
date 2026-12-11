@@ -29,14 +29,16 @@ final class HostMCPServer: Sendable {
         let inlineVideoResource: Bool
         let target: Target
         let workspacePath: String?
+        let disabledGroups: Set<VPBuiltinMcpGroup>
 
         init(thread: ThreadID?, videoInput: Bool = false, inlineVideoResource: Bool = false,
-             target: Target = .veil, workspacePath: String? = nil) {
+             target: Target = .veil, workspacePath: String? = nil, disabledGroups: Set<VPBuiltinMcpGroup> = []) {
             self.thread = thread
             self.videoInput = videoInput
             self.inlineVideoResource = inlineVideoResource
             self.target = target
             self.workspacePath = workspacePath
+            self.disabledGroups = disabledGroups
         }
     }
     private let http: LoopbackHTTPServer
@@ -65,12 +67,13 @@ final class HostMCPServer: Sendable {
     var url: String { "http://127.0.0.1:\(http.port)/mcp" }
     var inboundURL: String { "http://127.0.0.1:\(http.port)/inbound/mcp" }
 
-    private static func catalog(_ browser: BrowserService?, hostTools: HostToolDispatcher?) -> [HostToolCatalog.Tool] {
+    private static func catalog(_ browser: BrowserService?, hostTools: HostToolDispatcher?,
+                                disabledGroups: Set<VPBuiltinMcpGroup> = []) -> [HostToolCatalog.Tool] {
         var tools: [HostToolCatalog.Tool] = []
         if hostTools != nil {
-            tools.append(contentsOf: HostToolCatalog.tools)
+            tools.append(contentsOf: HostToolCatalog.tools.filter { !disabledGroups.contains(VPBuiltinMcpGroup.group(forToolName: $0.name)) })
         }
-        if browser?.isAvailable == true {
+        if browser?.isAvailable == true && !disabledGroups.contains(.browser) {
             tools.append(contentsOf: BrowserCatalog.tools.map {
                 HostToolCatalog.Tool(name: $0.name, description: $0.description, schema: $0.schema, readOnly: $0.readOnly)
             })
@@ -90,9 +93,13 @@ final class HostMCPServer: Sendable {
     }
 
     /// A credential for one agent session on one thread, or discovery only.
-    func issue(for thread: ThreadID?, videoInput: Bool = false, inlineVideoResource: Bool = false) -> McpEndpoint {
+    func issue(for thread: ThreadID?, videoInput: Bool = false, inlineVideoResource: Bool = false,
+               disabledGroups: Set<VPBuiltinMcpGroup> = []) -> McpEndpoint {
         let token = Self.randomToken()
-        tokens.withLock { $0[token] = Client(thread: thread, videoInput: videoInput, inlineVideoResource: inlineVideoResource) }
+        tokens.withLock {
+            $0[token] = Client(thread: thread, videoInput: videoInput, inlineVideoResource: inlineVideoResource,
+                               disabledGroups: disabledGroups)
+        }
         return McpEndpoint(url: url, token: token, bridgeExecutable: bridgeExecutable)
     }
 
@@ -277,13 +284,15 @@ final class HostMCPServer: Sendable {
         guard let method = message["method"]?.string else { return nil }
         guard let id = message["id"], !id.isNull else { return nil }
         let thread = client.thread
-        let tools = catalog(browser, hostTools: hostTools)
+        let tools = catalog(browser, hostTools: hostTools, disabledGroups: client.disabledGroups)
+        let browserEnabled = browser?.isAvailable == true && !client.disabledGroups.contains(.browser)
+        let hasHostTools = hostTools != nil && HostToolCatalog.tools.contains { !client.disabledGroups.contains(VPBuiltinMcpGroup.group(forToolName: $0.name)) }
         switch method {
         case "initialize":
             let requested = message["params"]?["protocolVersion"]?.string ?? protocolVersions[0]
             var guides: [String] = []
-            if hostTools != nil { guides.append(HostToolCatalog.guide) }
-            if browser?.isAvailable == true {
+            if hasHostTools { guides.append(HostToolCatalog.guide) }
+            if browserEnabled {
                 guides.append(BrowserCatalog.guide)
                 if client.videoInput {
                     if client.inlineVideoResource {
@@ -294,7 +303,7 @@ final class HostMCPServer: Sendable {
                 }
             }
             var caps: [String: JSON] = ["tools": ["listChanged": false]]
-            if browser?.isAvailable == true {
+            if browserEnabled {
                 caps["resources"] = ["listChanged": false]
             }
             return result(id, [
@@ -324,7 +333,7 @@ final class HostMCPServer: Sendable {
             let outcome = await browser.callTool(name, arguments: args, thread: thread, inlineVideoResource: client.inlineVideoResource)
             return result(id, content(outcome))
         case "resources/list":
-            guard let thread, let browser, browser.isAvailable else {
+            guard let thread, let browser, browserEnabled else {
                 return result(id, ["resources": .array([])])
             }
             do {
@@ -343,7 +352,7 @@ final class HostMCPServer: Sendable {
                 return Self.error(id, -32000, BrowserCatalog.guidance("control_taken"))
             }
         case "resources/read":
-            guard let thread, let browser, browser.isAvailable else {
+            guard let thread, let browser, browserEnabled else {
                 return error(id, -32601, "method not found")
             }
             guard let uri = message["params"]?["uri"]?.string, !uri.isEmpty else {

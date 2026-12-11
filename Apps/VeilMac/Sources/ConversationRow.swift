@@ -337,12 +337,10 @@ struct ConversationRow: View, Equatable {
 
     private func meta(for item: VPItem) -> AssistantMessageMeta? {
         let turn = store.turns[item.turnID]
-        let model = turn?.selection.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let modelLabel: String
-        if !model.isEmpty {
-            modelLabel = model
-        } else if let driver = turn?.driver, !driver.isEmpty {
-            modelLabel = VeilLabels.driver(driver)
+        if let turn {
+            let provider = host.shell.providers[turn.selection.instanceID]
+            modelLabel = VeilLabels.selectionModel(turn.selection, in: provider, fallbackDriver: turn.driver)
         } else {
             modelLabel = ""
         }

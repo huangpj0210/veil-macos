@@ -19,6 +19,7 @@ final class ThreadBrowserStore {
     var focusAddressSurfaceID: String?
     private(set) var openingCount = 0
     @ObservationIgnored var lastViewportSize: CGSize = .zero
+    @ObservationIgnored private var prewarmRequested = false
 
     func beginOpening() {
         openingCount += 1
@@ -75,8 +76,14 @@ final class ThreadBrowserStore {
     }
 
     func refresh(threadID: String, host: HostStore, onSync: @MainActor ([VPBrowserPage]) -> Void) async {
-        guard let client = host.surfaceClient,
-              let list = try? await client.call(.surfaceList, VPSurfaceListRequest.with { $0.threadID = threadID }, as: VPSurfaceListResponse.self) else {
+        guard let client = host.surfaceClient else { return }
+        if !prewarmRequested {
+            prewarmRequested = true
+            _ = try? await client.call(.surfacePrewarm, VPEmpty(), as: VPEmpty.self)
+        }
+        guard let list = try? await client.call(.surfaceList, VPSurfaceListRequest.with {
+            $0.threadID = threadID
+        }, as: VPSurfaceListResponse.self) else {
             return
         }
         if available != list.kernelAvailable {

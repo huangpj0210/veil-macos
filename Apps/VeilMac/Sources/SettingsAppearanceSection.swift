@@ -49,7 +49,7 @@ struct SettingsAppearanceSection: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 224)
+                    .fixedSize()
                 }
 
                 densityPreview(selectedDensity)
@@ -66,7 +66,7 @@ struct SettingsAppearanceSection: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 196)
+                    .fixedSize()
                 }
             }
         }

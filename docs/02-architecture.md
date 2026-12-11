@@ -1348,7 +1348,7 @@ message Frame {
 | 宿主协同与机密 | `wait.list`、`wait.cancel`、`window.status`、`share.list`、`share.answer`、`task.list`、`task.create`、`task.update`、`task.slots`、`secret.list`、`secret.put`、`secret.delete` |
 | 智能体与资源库 | `provider.list`、`provider.create`、`provider.update`、`provider.delete`、`provider.apiKey.put`、`provider.apiKey.delete`、`provider.usage`、`provider.refresh`、`provider.setup.*`、`provider.environment.*`、`skill.*`、`mcp.*`、`mcp.inbound.*` |
 | 设定与诊断 | `settings.get`、`settings.put`、`doctor.run` |
-| 实时画面 | `surface.list`、`surface.open`、`surface.close`、`surface.navigate`、`surface.control`、`surface.adopt`、`surface.dialog`、`surface.configure`、`surface.snapshot`、`surface.cursor_ack`、`surface.inspect_point`、`surface.data.list`、`surface.data.clear`、`surface.watch`（媒体流）、`surface.input`（有序输入流） |
+| 实时画面 | `surface.list`、`surface.prewarm`、`surface.open`、`surface.close`、`surface.navigate`、`surface.control`、`surface.adopt`、`surface.dialog`、`surface.configure`、`surface.snapshot`、`surface.cursor_ack`、`surface.inspect_point`、`surface.data.list`、`surface.data.clear`、`surface.watch`（媒体流）、`surface.input`（有序输入流） |
 | 终端与定时任务 | `terminal.list`、`terminal.open`、`terminal.close`、`terminal.resize`、`terminal.attach`（字节流）；`schedule.list`、`schedule.create`、`schedule.update`、`schedule.delete`、`schedule.run`、`schedule.subscribe` |
 | 编排与流水线（M2 规划） | `orchestrator.get`、`orchestrator.put`、`orchestrator.preset.*`、`role.test`、`pipeline.list`、`pipeline.start`、`pipeline.subscribe`、`pipeline.cancel`、`pipeline.resume` |
 

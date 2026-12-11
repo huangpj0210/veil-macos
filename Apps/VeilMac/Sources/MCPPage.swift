@@ -5,7 +5,7 @@ import VeilProtocol
 import VeilUI
 
 enum MCPFilter: String, CaseIterable, Identifiable {
-    case all, enabled, stdio, http
+    case all, enabled, error, builtin, stdio, http
 
     var id: String { rawValue }
 
@@ -13,6 +13,8 @@ enum MCPFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: "mcp.filter.all"
         case .enabled: "mcp.filter.enabled"
+        case .error: "mcp.filter.error"
+        case .builtin: "mcp.filter.builtin"
         case .stdio: "mcp.filter.stdio"
         case .http: "mcp.filter.http"
         }
@@ -20,21 +22,18 @@ enum MCPFilter: String, CaseIterable, Identifiable {
 }
 
 enum MCPSelection: Hashable {
-    case builtin
-    case catalog
-    case inbound
+    case builtin(VPBuiltinMcpGroup)
     case server(String)
 }
 
 enum MCPInspectorTab: String, CaseIterable, Identifiable {
-    case agents, projects, tools, config
+    case scope, tools, config
 
     var id: String { rawValue }
 
     var title: LocalizedStringKey {
         switch self {
-        case .agents: "mcp.tab.agents"
-        case .projects: "mcp.tab.projects"
+        case .scope: "mcp.tab.scope"
         case .tools: "mcp.tab.tools"
         case .config: "mcp.tab.config"
         }
@@ -113,29 +112,44 @@ extension VPMcpServer {
     }
 }
 
-/// Master-detail MCP management workbench aligned with AgentsPage (PRV-15).
+/// Flat master-detail MCP workbench uniting functional built-in MCPs and external servers.
 struct MCPPage: View {
     @Environment(HostStore.self) private var host
     @State private var search = ""
     @State private var filter: MCPFilter = .all
-    @State private var selection: MCPSelection = .builtin
-    @State private var activeTab: MCPInspectorTab = .agents
+    @State private var selection: MCPSelection = .builtin(.browser)
+    @State private var activeTab: MCPInspectorTab = .scope
     @State private var editorTarget: EditorTarget?
     @State private var compatSetupTarget: CompatSetupTarget?
-    @State private var showImportSheet = false
+    @State private var showAddSheet = false
+    @State private var showInboundSheet = false
+    @State private var inboundLevel: VPInboundMcpAccessLevel = .disabled
     @State private var removalServer: VPMcpServer?
 
     private var library: AgentLibraryModel { host.agentLibrary }
     private var catalog: VPAgentLibrary { library.catalog }
 
-    private var enabledServerCount: Int {
-        catalog.servers.filter(\.enabled).count
+    private var totalItemCount: Int {
+        (catalog.hasBuiltinMcp ? VPBuiltinMcpGroup.allCases.count : 0) + catalog.servers.count
+    }
+
+    private var enabledItemCount: Int {
+        let builtinEnabled = catalog.hasBuiltinMcp
+            ? VPBuiltinMcpGroup.allCases.filter { builtinPolicy(for: $0).isActiveAnywhere }.count
+            : 0
+        return builtinEnabled + catalog.servers.filter(\.isActiveAnywhere).count
     }
 
     private var discoveredToolCount: Int {
-        let builtinCount = (catalog.hasBuiltinMcp && catalog.builtinMcp.available) ? catalog.builtinMcp.tools.count : 0
+        let builtinCount: Int = {
+            guard catalog.hasBuiltinMcp, catalog.builtinMcp.available else { return 0 }
+            return VPBuiltinMcpGroup.allCases.reduce(0) { sum, group in
+                guard builtinPolicy(for: group).isActiveAnywhere else { return sum }
+                return sum + VPBuiltinMcpGroup.tools(in: group, from: catalog.builtinMcp.tools).count
+            }
+        }()
         let externalCount = catalog.servers.reduce(0) { sum, server in
-            guard server.enabled, case let .success(tools) = library.results[server.id] else { return sum }
+            guard server.isActiveAnywhere, case let .success(tools) = library.results[server.id] else { return sum }
             return sum + tools.count
         }
         return builtinCount + externalCount
@@ -150,15 +164,32 @@ struct MCPPage: View {
         return builtinDown + serverErrors
     }
 
-    private var showBuiltinInList: Bool {
-        guard catalog.hasBuiltinMcp, filter != .http else { return false }
+    private var filteredBuiltinGroups: [VPBuiltinMcpGroup] {
+        guard catalog.hasBuiltinMcp else { return [] }
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return true }
         let builtin = catalog.builtinMcp
         let providerNames = builtin.instanceIds.compactMap { host.shell.providers[$0] }.map { VeilLabels.instance($0) }
-        let fields = [builtin.name, String(localized: "library.builtin"), String(localized: "library.builtin.detail")]
-            + builtin.tools + providerNames
-        return fields.contains { $0.localizedCaseInsensitiveContains(q) }
+        return VPBuiltinMcpGroup.allCases.filter { group in
+            let policy = builtinPolicy(for: group)
+            let tools = VPBuiltinMcpGroup.tools(in: group, from: builtin.tools)
+            let available = builtin.available && !tools.isEmpty
+            switch filter {
+            case .all, .builtin, .stdio, .http: break
+            case .enabled: guard policy.isActiveAnywhere else { return false }
+            case .error:
+                let failed: Bool = {
+                    if !available { return true }
+                    if case .failure = library.results[builtin.name] { return true }
+                    return false
+                }()
+                guard failed else { return false }
+            }
+            guard !q.isEmpty else { return true }
+            let toolDescs = tools.compactMap { MCPBuiltinGroupWorkspace.toolDescription($0) }
+            let fields = [group.localizedTitle, group.localizedSummary, String(localized: "mcp.transport.builtin_tag")]
+                + tools + toolDescs + providerNames
+            return fields.contains { $0.localizedCaseInsensitiveContains(q) }
+        }
     }
 
     private var filteredServers: [VPMcpServer] {
@@ -166,7 +197,10 @@ struct MCPPage: View {
         return catalog.servers.filter { server in
             switch filter {
             case .all: break
-            case .enabled: guard server.enabled else { return false }
+            case .enabled: guard server.isActiveAnywhere else { return false }
+            case .error:
+                guard case .failure = library.results[server.id] else { return false }
+            case .builtin: return false
             case .stdio: guard server.isCompat || !server.isRemote else { return false }
             case .http: guard server.isCompat || server.isRemote else { return false }
             }
@@ -193,11 +227,10 @@ struct MCPPage: View {
                         search: $search,
                         filter: $filter,
                         selection: $selection,
-                        showBuiltin: showBuiltinInList,
+                        builtinGroups: filteredBuiltinGroups,
                         servers: filteredServers,
-                        onAddServer: { openAddEditor() },
-                        onOpenImport: { showImportSheet = true },
-                        onOpenCatalog: { selection = .catalog }
+                        policyForGroup: builtinPolicy(for:),
+                        onAddServer: { showAddSheet = true }
                     )
                     .zIndex(1)
                     detailWorkspace
@@ -208,14 +241,35 @@ struct MCPPage: View {
             }
         }
         .loadAgentLibrary(from: host)
+        .task(id: host.connection == .connected) {
+            if host.connection == .connected,
+               let status = try? await host.inboundMCPStatus(includeToken: false) {
+                inboundLevel = status.accessLevel
+            }
+        }
         .onAppear { syncSelection() }
         .onChange(of: catalog.servers.map(\.id)) { syncSelection() }
         .onChange(of: catalog.hasBuiltinMcp) { syncSelection() }
+        .sheet(isPresented: $showAddSheet) {
+            MCPAddServerSheet { savedID in
+                if let savedID {
+                    selection = .server(savedID)
+                    activeTab = .scope
+                }
+            }
+            .environment(host)
+        }
+        .sheet(isPresented: $showInboundSheet) {
+            MCPInboundSheet { level in
+                inboundLevel = level
+            }
+            .environment(host)
+        }
         .sheet(item: $editorTarget) { target in
             MCPServerEditor(server: target.server) { savedID in
                 if let savedID {
                     selection = .server(savedID)
-                    activeTab = .agents
+                    activeTab = .scope
                 }
             }
             .environment(host)
@@ -226,15 +280,6 @@ struct MCPPage: View {
                     selection = .server(savedID)
                     activeTab = .tools
                     Task { await library.test(host, id: savedID) }
-                }
-            }
-            .environment(host)
-        }
-        .sheet(isPresented: $showImportSheet) {
-            MCPJSONImportSheet { createdIDs in
-                if let first = createdIDs.first {
-                    selection = .server(first)
-                    activeTab = .agents
                 }
             }
             .environment(host)
@@ -258,39 +303,41 @@ struct MCPPage: View {
                 GlobalPageTitle(image: Image(systemName: AgentLibrarySection.mcp.icon), title: "library.mcp")
                 if library.loaded {
                     HStack(spacing: 6) {
-                        summaryPill(String(localized: "mcp.summary.enabled \(enabledServerCount) \(catalog.servers.count)"))
+                        summaryPill(String(localized: "mcp.summary.enabled \(enabledItemCount) \(totalItemCount)"))
                         summaryPill(String(localized: "mcp.summary.tools \(discoveredToolCount)"))
                         if errorCount > 0 {
-                            summaryPill(String(localized: "mcp.summary.errors \(errorCount)"), tint: VeilTheme.danger)
+                            Button {
+                                jumpToFirstError()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle().fill(VeilTheme.danger).frame(width: 6, height: 6)
+                                    Text(verbatim: String(localized: "mcp.summary.errors \(errorCount)"))
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(VeilTheme.danger)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(VeilTheme.danger.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
         } trailing: {
             HStack(spacing: 8) {
-                if !catalog.mcpCatalog.isEmpty {
-                    Button {
-                        selection = .catalog
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "sparkles.rectangle.stack")
-                            Text("mcp.catalog.browse")
-                        }
-                    }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(!library.loaded || host.connection != .connected)
-                }
-
                 Button {
-                    showImportSheet = true
+                    showInboundSheet = true
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.on.clipboard")
-                        Text("library.paste")
+                    HStack(spacing: 6) {
+                        Circle().fill(inboundDotTint).frame(width: 6, height: 6)
+                        Text("mcp.inbound.open_button")
                     }
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(!library.loaded || library.saving || host.connection != .connected)
+                .disabled(host.connection != .connected)
+                .accessibilityIdentifier("mcp.inbound.open")
 
                 Button {
                     Task { await library.testAll(host) }
@@ -305,12 +352,12 @@ struct MCPPage: View {
                     }
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(!library.loaded || library.batchTesting || host.connection != .connected || (!catalog.hasBuiltinMcp && enabledServerCount == 0))
+                .disabled(!library.loaded || library.batchTesting || host.connection != .connected || (!catalog.hasBuiltinMcp && enabledItemCount == 0))
 
                 Button {
-                    openAddEditor()
+                    showAddSheet = true
                 } label: {
-                    Label { Text("library.add") } icon: { Image(systemName: "plus") }
+                    Label { Text("mcp.add_short") } icon: { Image(systemName: "plus") }
                 }
                 .buttonStyle(PrimaryCapsuleStyle())
                 .disabled(!library.loaded || library.saving || host.connection != .connected)
@@ -320,6 +367,14 @@ struct MCPPage: View {
                 }
                 .disabled(host.connection != .connected || library.saving)
             }
+        }
+    }
+
+    private var inboundDotTint: Color {
+        switch inboundLevel {
+        case .readOnly: VeilTheme.accent
+        case .supervised: VeilTheme.added
+        default: VeilTheme.tertiaryText
         }
     }
 
@@ -350,14 +405,13 @@ struct MCPPage: View {
 
     @ViewBuilder private var detailWorkspace: some View {
         switch selection {
-        case .builtin:
+        case .builtin(let group):
             if catalog.hasBuiltinMcp {
-                MCPBuiltinWorkspace(
-                    server: catalog.builtinMcp,
-                    hasExternalServers: !catalog.servers.isEmpty,
-                    onAddServer: { openAddEditor() },
-                    onOpenImport: { showImportSheet = true },
-                    onOpenCatalog: { selection = .catalog }
+                MCPBuiltinGroupWorkspace(
+                    group: group,
+                    builtin: catalog.builtinMcp,
+                    policy: builtinPolicy(for: group),
+                    activeTab: $activeTab
                 )
             } else if let first = catalog.servers.first {
                 MCPExternalServerWorkspace(
@@ -369,18 +423,6 @@ struct MCPPage: View {
             } else {
                 emptyPlaceholder
             }
-        case .catalog:
-            MCPCatalogWorkspace(
-                onConfigure: { entry, existing in
-                    compatSetupTarget = CompatSetupTarget(entry: entry, existing: existing)
-                },
-                onInspectServer: { id in
-                    selection = .server(id)
-                    activeTab = .tools
-                }
-            )
-        case .inbound:
-            MCPInboundWorkspace()
         case .server(let id):
             if let server = catalog.servers.first(where: { $0.id == id }) {
                 MCPExternalServerWorkspace(
@@ -390,12 +432,11 @@ struct MCPPage: View {
                     onRemove: { removalServer = $0 }
                 )
             } else if catalog.hasBuiltinMcp {
-                MCPBuiltinWorkspace(
-                    server: catalog.builtinMcp,
-                    hasExternalServers: !catalog.servers.isEmpty,
-                    onAddServer: { openAddEditor() },
-                    onOpenImport: { showImportSheet = true },
-                    onOpenCatalog: { selection = .catalog }
+                MCPBuiltinGroupWorkspace(
+                    group: .browser,
+                    builtin: catalog.builtinMcp,
+                    policy: builtinPolicy(for: .browser),
+                    activeTab: $activeTab
                 )
             } else {
                 emptyPlaceholder
@@ -409,32 +450,42 @@ struct MCPPage: View {
         } description: {
             Text("library.mcp.hint")
         } actions: {
-            HStack(spacing: 10) {
-                if !catalog.mcpCatalog.isEmpty {
-                    Button("mcp.catalog.browse") { selection = .catalog }
-                        .buttonStyle(PrimaryCapsuleStyle())
-                }
-                Button("library.paste") { showImportSheet = true }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                Button("library.add") { openAddEditor() }
-                    .buttonStyle(SecondaryCapsuleStyle())
-            }
+            Button("library.add") { showAddSheet = true }
+                .buttonStyle(PrimaryCapsuleStyle())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func summaryPill(_ text: String, tint: Color? = nil) -> some View {
+    private func summaryPill(_ text: String) -> some View {
         Text(verbatim: text)
-            .font(.system(size: 11.5, weight: tint != nil ? .semibold : .medium))
+            .font(.system(size: 11.5, weight: .medium))
             .monospacedDigit()
-            .foregroundStyle(tint ?? VeilTheme.secondaryText)
+            .foregroundStyle(VeilTheme.secondaryText)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background((tint ?? VeilTheme.surface).opacity(tint != nil ? 0.12 : 1), in: Capsule())
+            .background(VeilTheme.surface, in: Capsule())
     }
 
-    private func openAddEditor() {
-        editorTarget = EditorTarget(server: .with { $0.enabled = true })
+    private func builtinPolicy(for group: VPBuiltinMcpGroup) -> VPBuiltinMcpPolicy {
+        if let existing = catalog.builtinPolicies.first(where: { $0.groupID == group.rawValue }) {
+            return existing
+        }
+        return .with {
+            $0.groupID = group.rawValue
+            $0.enabled = true
+        }
+    }
+
+    private func jumpToFirstError() {
+        filter = .error
+        if let failing = catalog.servers.first(where: {
+            if case .failure = library.results[$0.id] { return true }
+            return false
+        }) {
+            selection = .server(failing.id)
+        } else if catalog.hasBuiltinMcp {
+            selection = .builtin(.browser)
+        }
     }
 
     private func openEdit(_ server: VPMcpServer) {
@@ -451,20 +502,10 @@ struct MCPPage: View {
             if !catalog.hasBuiltinMcp, let first = catalog.servers.first {
                 selection = .server(first.id)
             }
-        case .catalog:
-            if catalog.mcpCatalog.isEmpty {
-                if catalog.hasBuiltinMcp {
-                    selection = .builtin
-                } else if let first = catalog.servers.first {
-                    selection = .server(first.id)
-                }
-            }
-        case .inbound:
-            break
         case .server(let id):
             if !catalog.servers.contains(where: { $0.id == id }) {
                 if catalog.hasBuiltinMcp {
-                    selection = .builtin
+                    selection = .builtin(.browser)
                 } else if let first = catalog.servers.first {
                     selection = .server(first.id)
                 }

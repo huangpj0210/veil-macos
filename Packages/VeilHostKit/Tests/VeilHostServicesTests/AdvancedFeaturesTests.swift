@@ -150,8 +150,16 @@ private struct NoopPowerBackend: PowerAssertionBackend {
             wakeThread: { id, msg in wakes.append(thread: id, message: msg) }
         )
 
-        // Fast-path inline return (< 150ms).
-        let fast = try await manager.startExec(threadID: ownerID, command: "echo fast", cwd: "/tmp", environment: ProcessInfo.processInfo.environment)
+        // Fast-path inline return.
+        let fastManager = WaitManager(
+            processor: host.context.processor,
+            taskBoard: host.context.taskBoard,
+            observer: host.context.observer,
+            armingWindow: .seconds(5),
+            wakeThread: { id, msg in wakes.append(thread: id, message: msg) }
+        )
+        let fast = try await fastManager.startExec(threadID: ownerID, command: "echo fast", cwd: "/tmp", environment: ProcessInfo.processInfo.environment)
+        await fastManager.stop()
         guard case let .finishedImmediately(code, out) = fast else {
             Issue.record("expected fast-path inline completion")
             client.close()

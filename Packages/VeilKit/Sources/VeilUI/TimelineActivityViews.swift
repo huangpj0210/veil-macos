@@ -90,7 +90,8 @@ public struct TurnFold: Identifiable, Equatable, Sendable {
 public struct TurnFoldRowView: View, Equatable {
     let fold: TurnFold
     let expanded: Bool
-    var onOpenTurnDiff: ((String) -> Void)? = nil
+    let onOpenTurnDiff: ((String) -> Void)?
+    let hasOpenTurnDiff: Bool
     let toggle: () -> Void
 
     public init(_ fold: TurnFold, expanded: Bool,
@@ -99,12 +100,13 @@ public struct TurnFoldRowView: View, Equatable {
         self.fold = fold
         self.expanded = expanded
         self.onOpenTurnDiff = onOpenTurnDiff
+        hasOpenTurnDiff = onOpenTurnDiff != nil
         self.toggle = toggle
     }
 
     public nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.fold == rhs.fold && lhs.expanded == rhs.expanded
-            && (lhs.onOpenTurnDiff != nil) == (rhs.onOpenTurnDiff != nil)
+            && lhs.hasOpenTurnDiff == rhs.hasOpenTurnDiff
     }
 
     public var body: some View {

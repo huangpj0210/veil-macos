@@ -455,6 +455,79 @@ import VeilProtocol
         #expect(emptyOverview.lowestRemaining == nil)
     }
 
+    @Test func accountUsageOverviewExcludesNotLoggedInFailureFromActiveAndErrorCounts() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let pHealthy = makeProvider(id: "p_ok", driver: "codex")
+        let pNotLoggedIn = makeProvider(id: "p_unauth", driver: "claude")
+        let pFailed = makeProvider(id: "p_fail", driver: "grok")
+
+        let records: [String: UsageRecord] = [
+            "p_ok": UsageRecord(
+                authMode: .vendorCli,
+                fetchedAt: now,
+                response: makeResponse(usedPercent: 20),
+                failure: nil,
+                loading: false
+            ),
+            "p_unauth": UsageRecord(
+                authMode: .vendorCli,
+                fetchedAt: now,
+                response: nil,
+                failure: .notLoggedIn,
+                loading: false
+            ),
+            "p_fail": UsageRecord(
+                authMode: .vendorCli,
+                fetchedAt: now,
+                response: nil,
+                failure: .failed,
+                loading: false
+            ),
+        ]
+
+        let overview = AccountUsageOverview.build(
+            providers: [pHealthy, pNotLoggedIn, pFailed],
+            records: records,
+            now: now
+        )
+
+        #expect(overview.activeCount == 2)
+        #expect(overview.errorCount == 1)
+    }
+
+    @Test func refreshingNotLoggedInRecordPreservesFailureUntilSuccess() async {
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+        let sleeper = TestSleeper()
+        let fetcher = TestFetcher()
+
+        let store = UsageStore(
+            refreshInterval: 300,
+            now: { clock.now },
+            sleep: { try await sleeper.sleep($0) }
+        )
+        defer { store.detach() }
+
+        let provider = makeProvider(id: "pin_unauth", driver: "codex")
+        fetcher.errorsByID["pin_unauth"] = VPRemoteError(code: VPErrorCode.providerNotLoggedIn)
+
+        store.sync(providers: [provider], fetcher: fetcher.fetch)
+        await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
+        #expect(store.records["pin_unauth"]?.failure == .notLoggedIn)
+
+        fetcher.errorsByID.removeAll()
+        fetcher.holdNext = true
+        clock.advance(by: 60)
+        store.refreshAll([provider])
+
+        await waitUntil { fetcher.callCount == 2 && store.records["pin_unauth"]?.loading == true }
+        #expect(store.records["pin_unauth"]?.failure == .notLoggedIn)
+
+        fetcher.completeHeld(with: makeResponse(usedPercent: 25, checkedAtMs: 2_000_000))
+        await waitUntil { store.records["pin_unauth"]?.loading == false }
+        #expect(store.records["pin_unauth"]?.failure == nil)
+        #expect(store.records["pin_unauth"]?.response?.account.usage.first?.usedPercent == 25)
+    }
+
     // MARK: - Helpers
 
     private func makeProvider(

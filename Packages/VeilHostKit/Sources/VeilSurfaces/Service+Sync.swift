@@ -239,8 +239,9 @@ extension BrowserService {
         (bits & 1 != 0 ? 8 : 0) | (bits & 2 != 0 ? 2 : 0) | (bits & 4 != 0 ? 1 : 0) | (bits & 8 != 0 ? 4 : 0)
     }
 
-    /// Routes pointer, wheel, and text input through ordered CDP `Input` commands
-    /// so freshly loaded pages never drop clicks before Viz hit-test registration.
+    /// Routes pointer, wheel, key, and text input through ordered CDP `Input` commands
+    /// so freshly loaded pages never drop clicks before Viz hit-test registration
+    /// and offscreen windowed pages never drop key events.
     func dispatchHumanInput(_ page: LivePage, _ events: [HumanInput]) async {
         let kernel = state.withLock { $0.kernel }
         let size = page.size
@@ -303,14 +304,26 @@ extension BrowserService {
                     "modifiers": JSON(Self.cdpModifiers(modifiers)),
                 ], timeout: .seconds(2))
             case let .key(down, key, code, native, text, modifiers):
-                let windows = Keys.definition(key)?.keyCode ?? Keys.definition(String(code.dropFirst(3)))?.keyCode ?? 0
-                let flags = Self.cefModifiers(modifiers)
-                kernel?.control(["op": "key", "page": JSON(page.kernelPage), "kind": JSON(down ? "rawdown" : "up"), "windowsKeyCode": JSON(windows),
-                                 "nativeKeyCode": JSON(native), "modifiers": JSON(flags)])
-                if down, let scalar = text.utf16.first, modifiers & (2 | 8) == 0, scalar >= 0x20 || scalar == 0x0D {
-                    kernel?.control(["op": "key", "page": JSON(page.kernelPage), "kind": "char", "windowsKeyCode": JSON(Int(scalar)),
-                                     "nativeKeyCode": JSON(native), "character": JSON(Int(scalar)), "modifiers": JSON(flags)])
+                let keyDefinition = Keys.definition(key)
+                let codeDefinition = Keys.definition(forCode: code)
+                let definition = (keyDefinition?.keyCode ?? 0) != 0 ? keyDefinition : (codeDefinition ?? keyDefinition)
+                let cdp = Self.cdpModifiers(modifiers)
+                var params: [String: JSON] = [
+                    "key": JSON(key), "code": JSON(code),
+                    "windowsVirtualKeyCode": JSON(definition?.keyCode ?? 0),
+                    "nativeVirtualKeyCode": JSON(native),
+                    "modifiers": JSON(cdp),
+                ]
+                if down {
+                    let printable = modifiers & (2 | 8) == 0 && (text.utf16.first.map { $0 >= 0x20 || $0 == 0x0D } ?? false)
+                    params["type"] = JSON(printable ? "keyDown" : "rawKeyDown")
+                    if printable { params["text"] = JSON(text); params["unmodifiedText"] = JSON(text) }
+                    let commands = Keys.commands(key: key, modifiers: cdp)
+                    if !commands.isEmpty { params["commands"] = .array(commands.map { JSON.string($0) }) }
+                } else {
+                    params["type"] = "keyUp"
                 }
+                _ = try? await page.driver.call("Input.dispatchKeyEvent", .object(params), timeout: .seconds(2))
             case let .text(text):
                 guard !text.isEmpty else { continue }
                 _ = try? await page.driver.call("Input.insertText", ["text": JSON(text)], timeout: .seconds(2))

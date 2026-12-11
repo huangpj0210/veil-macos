@@ -362,14 +362,17 @@ public struct HarvestContext: Sendable {
     public var executablePath: String?
     public var workspacePath: String
     public var processObserver: (any ProcessObserver)?
+    public var onPreliminary: (@Sendable (HarvestResult) async -> Void)?
 
     public init(instanceID: InstanceID, environment: [String: String], executablePath: String? = nil,
-                workspacePath: String, processObserver: (any ProcessObserver)? = nil) {
+                workspacePath: String, processObserver: (any ProcessObserver)? = nil,
+                onPreliminary: (@Sendable (HarvestResult) async -> Void)? = nil) {
         self.instanceID = instanceID
         self.environment = environment
         self.executablePath = executablePath
         self.workspacePath = workspacePath
         self.processObserver = processObserver
+        self.onPreliminary = onPreliminary
     }
 }
 

@@ -86,6 +86,12 @@ import Testing
         #expect(approveOnly == [.requestRespond])
     }
 
+    @Test func surfacePrewarmIsAFullScopeActionWhileListStaysReadOnly() {
+        #expect(VPOperation.surfaceList.requiredScope == .readOnly)
+        #expect(VPOperation.surfacePrewarm.requiredScope == .full)
+        #expect(VPOperation.surfacePrewarm.shape == .call)
+    }
+
     @Test func opNamesAreUnique() {
         let names = VPOperation.allCases.map(\.rawValue)
         #expect(Set(names).count == names.count)

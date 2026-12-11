@@ -80,7 +80,8 @@ struct RightPanel: View {
             }
             let selectedProvider = host.shell.providers[thread.selection.instanceID]
             let agentName = selectedProvider.map(VeilLabels.instance) ?? VeilLabels.driver(thread.driver)
-            Row(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, thread.selection.model].filter { !$0.isEmpty }.joined(separator: " · "))
+            let modelName = VeilLabels.selectionModel(thread.selection, in: selectedProvider)
+            Row(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, modelName].filter { !$0.isEmpty }.joined(separator: " · "))
             Row(icon: ModeMenu.icon(thread.runtimeMode), text: VeilLabels.mode(thread.runtimeMode))
             Row(icon: thread.workspaceMode == .worktree ? "arrow.triangle.branch" : "laptopcomputer", text: workspaceKind)
             if !thread.workspacePath.isEmpty {

@@ -29,6 +29,19 @@ extension VPMcpServer {
     }
 }
 
+extension VPBuiltinMcpPolicy {
+    var isActiveAnywhere: Bool {
+        enabled || projectOverrides.values.contains(true)
+    }
+
+    func isEnabled(forProject projectID: String?) -> Bool {
+        if let projectID, !projectID.isEmpty, let override = projectOverrides[projectID] {
+            return override
+        }
+        return enabled
+    }
+}
+
 private enum ProjectOverrideChoice: Int, Hashable {
     case inherit = 0
     case forceEnable = 1

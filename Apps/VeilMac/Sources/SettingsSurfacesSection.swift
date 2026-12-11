@@ -86,7 +86,7 @@ struct SettingsSurfacesSection: View {
         }
         .labelsHidden()
         .pickerStyle(.segmented)
-        .frame(width: 232)
+        .fixedSize()
     }
 
     private func grantRow(_ grant: VPSurfaceAccessGrant) -> some View {

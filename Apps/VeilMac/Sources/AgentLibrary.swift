@@ -84,7 +84,7 @@ final class AgentLibraryModel {
         if catalog.hasBuiltinMcp, catalog.builtinMcp.available {
             ids.append(catalog.builtinMcp.name)
         }
-        ids.append(contentsOf: catalog.servers.filter(\.enabled).map(\.id))
+        ids.append(contentsOf: catalog.servers.filter(\.isActiveAnywhere).map(\.id))
         for id in ids {
             await test(host, id: id)
         }

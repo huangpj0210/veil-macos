@@ -7818,6 +7818,102 @@
         }
       }
     },
+    "mcp.add.sheet_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use a recommended zero-runtime service, import JSON, or configure a server manually."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用推荐的免运行环境服务、批量导入 JSON，或手动配置服务。"
+          }
+        }
+      }
+    },
+    "mcp.add.sheet_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add MCP Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加 MCP 服务"
+          }
+        }
+      }
+    },
+    "mcp.add.tab.json": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON Import"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 导入"
+          }
+        }
+      }
+    },
+    "mcp.add.tab.manual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动配置"
+          }
+        }
+      }
+    },
+    "mcp.add.tab.recommended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐"
+          }
+        }
+      }
+    },
+    "mcp.add_short": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加"
+          }
+        }
+      }
+    },
     "mcp.agent.excluded": {
       "localizations": {
         "en": {
@@ -7882,6 +7978,38 @@
         }
       }
     },
+    "mcp.builtin.channel_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hosted inside veild and injected only into compatible isolated agents."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 veild 宿主托管，仅注入兼容的隔离智能体。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.channel_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in Channel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置通道"
+          }
+        }
+      }
+    },
     "mcp.builtin.excluded_label": {
       "localizations": {
         "en": {
@@ -7894,6 +8022,262 @@
           "stringUnit": {
             "state": "translated",
             "value": "未接入实例："
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.browser.policy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Controls browser pages and can read page content. Disable it for agents that should not access browser sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可控制浏览器页面并读取页面内容；不应访问浏览器会话的智能体请停用。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.browser.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open, inspect, read, and control browser pages with screenshots, assets, console errors, and handoff."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开、读取、检查并控制浏览器页面，支持截图、资源、控制台错误与人工接管。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.browser.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.collab.policy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can read related thread context, request user review, use approved secrets, or run host window commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可读取相关线程上下文、请求用户审阅、使用已批准密钥或运行宿主窗口命令。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.collab.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read related threads, share review cards, run approved secret-backed commands, and use host execution windows."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读取相关线程、发送审阅卡片、在批准后执行密钥命令，并使用宿主执行窗口。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.collab.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collaboration & Host"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "协作与宿主"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.schedules.policy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can create or change future automatic work. Keep disabled unless the agent is trusted to schedule work."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可创建或修改未来的自动工作；除非信任该智能体调度任务，否则保持停用。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.schedules.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create, inspect, update, pause, resume, or delete scheduled tasks."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建、查看、修改、暂停、恢复或删除定时任务。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.schedules.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scheduled Tasks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定时任务"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.tasks.policy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can create or modify shared task-board state used by other agents."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可创建或修改其他智能体共用的任务看板状态。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.tasks.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create, claim, update, and coordinate shared task-board work across threads."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跨线程创建、认领、更新并协调共享任务看板工作。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.tasks.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.wait.policy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can coordinate long-running asynchronous waits and transfer them between threads."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可协调长时间运行的异步等待，并在线程之间转交。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.wait.summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start, inspect, transfer, or cancel asynchronous waits without polling."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动、查看、转交或取消异步等待，无需轮询。"
+          }
+        }
+      }
+    },
+    "mcp.builtin.group.wait.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Async Waits"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "异步等待"
+          }
+        }
+      }
+    },
+    "mcp.builtin.hosted_badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hosted by Veil"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 宿主托管"
           }
         }
       }
@@ -7926,6 +8310,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "按能力矩阵自动注入"
+          }
+        }
+      }
+    },
+    "mcp.builtin.policy_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Security Policy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全策略"
+          }
+        }
+      }
+    },
+    "mcp.builtin.spec.group": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分组"
+          }
+        }
+      }
+    },
+    "mcp.builtin.spec.matrix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compatibility"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "兼容矩阵"
+          }
+        }
+      }
+    },
+    "mcp.builtin.spec.matrix_value %lld %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld HTTP · %2$lld stdio"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 个 HTTP · %2$lld 个 stdio"
+          }
+        }
+      }
+    },
+    "mcp.builtin.spec.tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工具"
           }
         }
       }
@@ -8522,6 +8986,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "浏览器工具（%lld）"
+          }
+        }
+      }
+    },
+    "mcp.builtin.verify_channel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Channel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证通道"
           }
         }
       }
@@ -9406,6 +9886,22 @@
         }
       }
     },
+    "mcp.filter.builtin": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置"
+          }
+        }
+      }
+    },
     "mcp.filter.empty": {
       "localizations": {
         "en": {
@@ -9438,6 +9934,22 @@
         }
       }
     },
+    "mcp.filter.error": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Errors"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "错误"
+          }
+        }
+      }
+    },
     "mcp.filter.http": {
       "localizations": {
         "en": {
@@ -9450,6 +9962,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "HTTP"
+          }
+        }
+      }
+    },
+    "mcp.filter.reset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置"
           }
         }
       }
@@ -9482,6 +10010,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "不扫描本机配置；改动从下一回合生效，项目仍加载自身配置。"
+          }
+        }
+      }
+    },
+    "mcp.footer.less": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起"
+          }
+        }
+      }
+    },
+    "mcp.footer.more": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "详情"
           }
         }
       }
@@ -9530,6 +10090,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "已全局停用；重新开启后将恢复原有实例勾选"
+          }
+        }
+      }
+    },
+    "mcp.hero.project_only_summary": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Globally disabled, but enabled for selected projects."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已全局停用，仅在所选项目中启用。"
           }
         }
       }
@@ -9765,6 +10341,86 @@
         }
       }
     },
+    "mcp.inbound.disabled_placeholder.body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Read-only or Supervised above to issue a token and expose the loopback endpoint."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在上方选择“只读”或“受监督”后才会签发令牌并开放回环端点。"
+          }
+        }
+      }
+    },
+    "mcp.inbound.disabled_placeholder.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External access is disabled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部接入已关闭"
+          }
+        }
+      }
+    },
+    "mcp.inbound.flow.clients": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External clients"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部客户端"
+          }
+        }
+      }
+    },
+    "mcp.inbound.flow.transport": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streamable HTTP / stdio bridge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streamable HTTP / stdio 桥接"
+          }
+        }
+      }
+    },
+    "mcp.inbound.flow.veil %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil · %lld tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil · %lld 个工具"
+          }
+        }
+      }
+    },
     "mcp.inbound.level.disabled": {
       "extractionState": "manual",
       "localizations": {
@@ -9867,6 +10523,22 @@
         }
       }
     },
+    "mcp.inbound.open_button": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部接入"
+          }
+        }
+      }
+    },
     "mcp.inbound.rotate.detail": {
       "extractionState": "manual",
       "localizations": {
@@ -9897,6 +10569,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "轮换本机控制面 MCP 令牌？"
+          }
+        }
+      }
+    },
+    "mcp.inbound.sheet_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow trusted local tools to inspect or supervise Veil through MCP."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许可信的本机工具通过 MCP 查看或受监督地调度 Veil。"
+          }
+        }
+      }
+    },
+    "mcp.inbound.sheet_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External Control"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部接入"
           }
         }
       }
@@ -10168,6 +10872,22 @@
         }
       }
     },
+    "mcp.row.diagnose": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diagnose"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "诊断"
+          }
+        }
+      }
+    },
     "mcp.row.instances %lld %lld": {
       "localizations": {
         "en": {
@@ -10184,6 +10904,22 @@
         }
       }
     },
+    "mcp.row.projects_only %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Projects: %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目：%lld"
+          }
+        }
+      }
+    },
     "mcp.row.tools %lld": {
       "localizations": {
         "en": {
@@ -10196,6 +10932,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 工具"
+          }
+        }
+      }
+    },
+    "mcp.row.untested": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Untested"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未测试"
           }
         }
       }
@@ -10276,6 +11028,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "失败"
+          }
+        }
+      }
+    },
+    "mcp.status.ready_tools %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld tools ready"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 个工具就绪"
           }
         }
       }
@@ -10376,6 +11144,22 @@
         }
       }
     },
+    "mcp.tab.builtin_config": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Channel"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通道"
+          }
+        }
+      }
+    },
     "mcp.tab.config": {
       "localizations": {
         "en": {
@@ -10405,6 +11189,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "项目"
+          }
+        }
+      }
+    },
+    "mcp.tab.scope": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scope"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适用范围"
           }
         }
       }
@@ -10489,6 +11289,38 @@
         }
       }
     },
+    "mcp.tools.failed_placeholder_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review the connection configuration, then run the test again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查连接配置，然后重新运行测试。"
+          }
+        }
+      }
+    },
+    "mcp.tools.failed_placeholder_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to load tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载工具列表"
+          }
+        }
+      }
+    },
     "mcp.tools.search": {
       "localizations": {
         "en": {
@@ -10553,6 +11385,38 @@
         }
       }
     },
+    "mcp.transport.builtin_full": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in Host MCP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宿主内置 MCP"
+          }
+        }
+      }
+    },
+    "mcp.transport.builtin_tag": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置"
+          }
+        }
+      }
+    },
     "mcp.transport.compat_full": {
       "localizations": {
         "en": {
@@ -10581,6 +11445,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "内置兼容"
+          }
+        }
+      }
+    },
+    "mcp.transport.http_direct": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direct HTTP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTTP 直连"
           }
         }
       }
@@ -10629,6 +11509,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "STDIO 桥接"
+          }
+        }
+      }
+    },
+    "mcp.transport.stdio_direct": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Direct stdio"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "stdio 直连"
           }
         }
       }
@@ -14051,6 +14947,23 @@
         }
       }
     },
+    "scheduled.action.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
     "scheduled.action.delete": {
       "extractionState": "manual",
       "localizations": {
@@ -14408,6 +15321,40 @@
         }
       }
     },
+    "scheduled.field.agent_model": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent & Model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能体与模型"
+          }
+        }
+      }
+    },
+    "scheduled.field.char_count %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld chars"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 字"
+          }
+        }
+      }
+    },
     "scheduled.field.date": {
       "extractionState": "manual",
       "localizations": {
@@ -14459,6 +15406,23 @@
         }
       }
     },
+    "scheduled.field.filled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已填写"
+          }
+        }
+      }
+    },
     "scheduled.field.frequency": {
       "extractionState": "manual",
       "localizations": {
@@ -14489,6 +15453,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "指令"
+          }
+        }
+      }
+    },
+    "scheduled.field.instructions.hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sent automatically to the agent on each run"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次触发时将作为提示词自动发送给智能体执行"
           }
         }
       }
@@ -14561,6 +15542,57 @@
         }
       }
     },
+    "scheduled.field.project": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Project"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联项目"
+          }
+        }
+      }
+    },
+    "scheduled.field.required": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Required"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必填"
+          }
+        }
+      }
+    },
+    "scheduled.field.runtime_mode": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runtime Mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行模式"
+          }
+        }
+      }
+    },
     "scheduled.field.schedule": {
       "extractionState": "manual",
       "localizations": {
@@ -14591,6 +15623,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "时间"
+          }
+        }
+      }
+    },
+    "scheduled.field.weekdays": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekdays"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重复星期"
+          }
+        }
+      }
+    },
+    "scheduled.field.workspace": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区"
           }
         }
       }
@@ -14833,6 +15899,57 @@
         }
       }
     },
+    "scheduled.preview.no_upcoming": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No upcoming runs within the current end condition."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前结束条件内没有可触发的时间点。"
+          }
+        }
+      }
+    },
+    "scheduled.preview.run_index %lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %lld 次"
+          }
+        }
+      }
+    },
+    "scheduled.preview.upcoming": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upcoming"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未来触发"
+          }
+        }
+      }
+    },
     "scheduled.search.no_match": {
       "extractionState": "manual",
       "localizations": {
@@ -14969,6 +16086,23 @@
         }
       }
     },
+    "scheduled.sheet.create": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create task"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建任务"
+          }
+        }
+      }
+    },
     "scheduled.sheet.edit_title": {
       "extractionState": "manual",
       "localizations": {
@@ -14982,6 +16116,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "编辑定时任务"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.missing_instructions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add instructions to create this task"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请填写执行指令"
           }
         }
       }
@@ -15003,6 +16154,23 @@
         }
       }
     },
+    "scheduled.sheet.ready_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a name and instructions to create"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "填写名称与指令后即可创建"
+          }
+        }
+      }
+    },
     "scheduled.sheet.save": {
       "extractionState": "manual",
       "localizations": {
@@ -15016,6 +16184,125 @@
           "stringUnit": {
             "state": "translated",
             "value": "保存"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Runs automatically in the background via local veild even when closed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由本地 veild 守护进程在后台准时执行，关闭窗口也不中断"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.template.health": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Health Check"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每日健康巡检"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.template.once": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One-time Check"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单次跟进"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.template.todo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TODO Audit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TODO 技术债"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.template.weekly": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekly Digest"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每周进展周报"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.templates": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quick Templates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快捷模板"
+          }
+        }
+      }
+    },
+    "scheduled.sheet.templates.hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One-click preset"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击一键填入预设"
           }
         }
       }
@@ -15356,6 +16643,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "单次任务的时间必须晚于当前时间。"
+          }
+        }
+      }
+    },
+    "scheduled.weekdays.weekends": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekends"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "周末"
+          }
+        }
+      }
+    },
+    "scheduled.weekdays.workdays": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weekdays"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作日"
           }
         }
       }
@@ -20938,23 +22259,6 @@
         }
       }
     },
-    "usage.action.go_login": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sign in"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "前往登录"
-          }
-        }
-      }
-    },
     "usage.action.refresh": {
       "extractionState": "manual",
       "localizations": {
@@ -21499,19 +22803,19 @@
         }
       }
     },
-    "usage.kpi.issues.sub %lld %lld": {
+    "usage.kpi.issues.sub": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld error · %2$lld not signed in"
+            "value": "Query failed or past reset"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "含 %1$lld 项异常 · %2$lld 项未登录"
+            "value": "查询失败或已过重置时间"
           }
         }
       }
@@ -21777,13 +23081,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Manual check or not signed in"
+            "value": "Manual check only"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂不支持自动查询或尚未登录"
+            "value": "暂不支持自动查询"
           }
         }
       }

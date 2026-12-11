@@ -13,7 +13,7 @@ struct MCPExternalServerWorkspace: View {
     @State var toolQuery = ""
     @State private var copiedEndpoint = false
     @State var copiedTool: String?
-    @State var showIncompatible = true
+    @State var showIncompatible = false
 
     var library: AgentLibraryModel { host.agentLibrary }
 
@@ -43,17 +43,17 @@ struct MCPExternalServerWorkspace: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
                 heroHeader
-                    .padding(18)
-                Divider()
-                tabBar
-                Divider()
+                mcpInspectorTabBar(
+                    activeTab: $activeTab,
+                    scopeBadge: scopeBadge,
+                    toolsBadge: toolsBadge,
+                    configLabel: "mcp.tab.config",
+                    configBadge: server.secretKeys.isEmpty ? nil : "\(server.secretKeys.count)"
+                )
                 tabBody
-                    .padding(18)
             }
-            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
             .frame(maxWidth: 960, alignment: .leading)
             .padding(20)
             .frame(maxWidth: .infinity)
@@ -65,15 +65,28 @@ struct MCPExternalServerWorkspace: View {
         }
     }
 
+    private var scopeBadge: String {
+        let base = "\(enabledCompatibleCount)/\(compatibleEnvs.count)"
+        return server.projectOverrides.isEmpty ? base : "\(base) · +\(server.projectOverrides.count)"
+    }
+
+    private var toolsBadge: String? {
+        switch library.results[server.id] {
+        case .success(let tools): return "\(tools.count)"
+        case .failure: return "!"
+        case nil: return nil
+        }
+    }
+
     private var heroHeader: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 14) {
                 Image(systemName: server.isCompat ? "bolt.shield" : (server.isRemote ? "cloud" : "terminal"))
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(server.isCompat ? VeilTheme.accent : VeilTheme.primaryText)
                     .frame(width: 44, height: 44)
-                    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(VeilTheme.border))
+                    .background(server.isCompat ? VeilTheme.accent.opacity(0.12) : VeilTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(server.isCompat ? VeilTheme.accent.opacity(0.28) : VeilTheme.border))
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
@@ -88,19 +101,18 @@ struct MCPExternalServerWorkspace: View {
                         if !server.enabled {
                             mcpBadge("mcp.status.disabled", tint: VeilTheme.warning)
                         }
-                        if !server.projectOverrides.isEmpty {
-                            mcpBadge("library.project_overrides.badge \(server.projectOverrides.count)", tint: VeilTheme.accent)
+                    }
+                    Group {
+                        if server.enabled {
+                            Text("mcp.hero.active_summary \(enabledCompatibleCount) \(compatibleEnvs.count)")
+                        } else if !server.projectOverrides.isEmpty {
+                            Text("mcp.hero.project_only_summary")
+                        } else {
+                            Text("mcp.hero.disabled_summary")
                         }
                     }
-                    if server.enabled {
-                        Text("mcp.hero.active_summary \(enabledCompatibleCount) \(compatibleEnvs.count)")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                    } else {
-                        Text("mcp.hero.disabled_summary")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                    }
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
                 }
 
                 Spacer(minLength: 10)
@@ -118,7 +130,6 @@ struct MCPExternalServerWorkspace: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Button("library.test") {
-                            activeTab = .tools
                             Task { await library.test(host, id: server.id) }
                         }
                         .buttonStyle(SecondaryCapsuleStyle())
@@ -158,9 +169,53 @@ struct MCPExternalServerWorkspace: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(VeilTheme.border))
+
+            if case let .failure(failure) = library.results[server.id] {
+                persistentErrorCallout(failure)
+            }
         }
+    }
+
+    private func persistentErrorCallout(_ failure: VPRemoteError) -> some View {
+        let isTesting = library.testing.contains(server.id)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "xmark.octagon.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(VeilTheme.danger)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("mcp.test.failed_title")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(VeilTheme.danger)
+                    Text(verbatim: VeilLabels.error(failure.error))
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(VeilTheme.danger)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button("mcp.retest") {
+                        Task { await library.test(host, id: server.id) }
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .controlSize(.small)
+                    .disabled(isTesting || host.connection != .connected)
+
+                    Button("mcp.config.edit") { onEdit(server) }
+                        .buttonStyle(SecondaryCapsuleStyle())
+                        .controlSize(.small)
+                        .disabled(library.saving || host.connection != .connected)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(VeilTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.danger.opacity(0.28)))
     }
 
     @ViewBuilder private var statusBadge: some View {
@@ -174,62 +229,10 @@ struct MCPExternalServerWorkspace: View {
         }
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(MCPInspectorTab.allCases) { tab in
-                let selected = activeTab == tab
-                Button {
-                    activeTab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(tab.title)
-                        if let badge = tabCount(tab) {
-                            Text(verbatim: badge)
-                                .font(.system(size: 11))
-                                .monospacedDigit()
-                                .foregroundStyle(selected ? VeilTheme.primaryText : VeilTheme.tertiaryText)
-                        }
-                    }
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? VeilTheme.primaryText : VeilTheme.secondaryText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .overlay(alignment: .bottom) {
-                        if selected {
-                            Rectangle().fill(VeilTheme.accent).frame(height: 2)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-    }
-
-    private func tabCount(_ tab: MCPInspectorTab) -> String? {
-        switch tab {
-        case .agents:
-            return "\(enabledCompatibleCount)/\(compatibleEnvs.count)"
-        case .projects:
-            return server.projectOverrides.isEmpty ? nil : "\(server.projectOverrides.count)"
-        case .tools:
-            if case let .success(tools) = library.results[server.id] {
-                return "\(tools.count)"
-            }
-            return nil
-        case .config:
-            return server.secretKeys.isEmpty ? nil : "\(server.secretKeys.count)"
-        }
-    }
-
     @ViewBuilder private var tabBody: some View {
         switch activeTab {
-        case .agents:
-            agentsTab
-        case .projects:
-            projectsTab
+        case .scope:
+            scopeTab
         case .tools:
             toolsTab
         case .config:

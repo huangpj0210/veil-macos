@@ -32,6 +32,19 @@ TERNARY_TEXT = re.compile(
 HARDCODED = re.compile(r'(?:Text\(verbatim:|print\(|write\()\s*"((?:[^"\\]|\\.)*)"')
 FALLBACK_LITERAL = re.compile(r'\?\?\s*"((?:[^"\\]|\\.)*)"')
 LETTERS = re.compile(r"[A-Za-z\u4e00-\u9fff]")
+# Supplemental scan for key-shaped literals passed through key-typed helper APIs
+# (`mcpBadge`, `LocalizedStringKey` enum properties, transport labels, …), where
+# the constructor-oriented KEY_CALL scan cannot see the localization use.
+KEY_SCAN_IGNORE_CONTEXT = re.compile(
+    r"accessibilityIdentifier|@AppStorage|\.code\s*==|static let \w+Key\b|ChromeButton\(|VeilLabels\.dynamic"
+)
+KEY_SCAN_DYNAMIC_TEMPLATES = {
+    # Settings navigation keys are intentionally composed from the enum rawValue;
+    # every concrete case has its own catalog entry.
+    "settings.nav.%@",
+    "settings.nav.%@.desc",
+    "settings.nav.%@.keywords",
+}
 errors = []
 
 
@@ -121,16 +134,25 @@ for catalog, _ in CATALOGS.items():
     catalog_keys[catalog] = keys
 
 for catalog, folders in CATALOGS.items():
+    key_literal_scan = None
+    if catalog == "Apps/VeilMac/Resources/Localizable.xcstrings":
+        prefixes = sorted({key.split(".", 1)[0] for key in catalog_keys[catalog] if "." in key}, key=len, reverse=True)
+        if prefixes:
+            key_literal_scan = re.compile(
+                r'"((?:' + "|".join(map(re.escape, prefixes)) + r')\.[A-Za-z0-9_.]+(?:[^"\\]|\\.)*)"'
+            )
     for folder in folders:
         for path in sorted((ROOT / folder).rglob("*.swift")):
             source = path.read_text()
+            checked_keys = set()
             for match in KEY_CALL.finditer(source):
                 literal = match.group(1) if match.group(1) is not None else match.group(2)
                 if not literal or not LETTERS.search(strip_interpolations(literal).replace("%@", "")):
                     continue
                 key = normalize(strip_interpolations(literal))
+                line = source[: match.start()].count("\n") + 1
+                checked_keys.add((line, key))
                 if key not in catalog_keys[catalog]:
-                    line = source[: match.start()].count("\n") + 1
                     errors.append(f"{path.relative_to(ROOT)}:{line}: '{key}' is not in {catalog}")
             for match in TERNARY_TEXT.finditer(source):
                 for idx in (1, 2):
@@ -138,8 +160,27 @@ for catalog, folders in CATALOGS.items():
                     if not literal or not LETTERS.search(strip_interpolations(literal).replace("%@", "")):
                         continue
                     key = normalize(strip_interpolations(literal))
+                    line = source[: match.start()].count("\n") + 1
+                    checked_keys.add((line, key))
                     if key not in catalog_keys[catalog]:
-                        line = source[: match.start()].count("\n") + 1
+                        errors.append(f"{path.relative_to(ROOT)}:{line}: '{key}' is not in {catalog}")
+            if key_literal_scan:
+                source_lines = source.splitlines()
+                for match in key_literal_scan.finditer(source):
+                    literal = match.group(1)
+                    if "/" in literal:
+                        continue
+                    stripped = strip_interpolations(literal)
+                    if not LETTERS.search(stripped.replace("%@", "")):
+                        continue
+                    key = normalize(stripped)
+                    line = source[: match.start()].count("\n") + 1
+                    if (line, key) in checked_keys:
+                        continue
+                    source_line = source_lines[line - 1]
+                    if KEY_SCAN_IGNORE_CONTEXT.search(source_line) or key in KEY_SCAN_DYNAMIC_TEMPLATES:
+                        continue
+                    if key not in catalog_keys[catalog]:
                         errors.append(f"{path.relative_to(ROOT)}:{line}: '{key}' is not in {catalog}")
             for match in HARDCODED.finditer(source):
                 text = strip_interpolations(match.group(1)).replace("%@", "")

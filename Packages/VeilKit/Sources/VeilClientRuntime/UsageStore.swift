@@ -75,7 +75,7 @@ public struct AccountUsageOverview: Equatable, Sendable {
         records: [String: UsageRecord],
         now: Date = Date()
     ) -> AccountUsageOverview {
-        let active = providers.filter(\.canQueryUsage)
+        let active = providers.filter { $0.canQueryUsage && records[$0.id]?.failure != .notLoggedIn }
         let otherAccountCount = providers.filter(\.isMenuBarOtherAccount).count
 
         var exhaustedCount = 0
@@ -287,11 +287,12 @@ public final class UsageStore {
         let existing = records[instanceID]
         let previousResponse = clearExisting ? nil : existing?.response
         let previousFetchedAt = clearExisting ? nil : existing?.fetchedAt
+        let previousFailure: UsageFailure? = (!clearExisting && existing?.failure == .notLoggedIn) ? .notLoggedIn : nil
         records[instanceID] = UsageRecord(
             authMode: authMode,
             fetchedAt: previousFetchedAt,
             response: previousResponse,
-            failure: nil,
+            failure: previousFailure,
             loading: true
         )
 

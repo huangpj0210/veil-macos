@@ -29,9 +29,11 @@ struct BuiltinMCPTests {
         let instances = await host.context.processor.read { $0.instances }
         #expect(builtin.instanceIds == instances.keys.map(\.rawValue).sorted())
         #expect(builtin.instanceIds.count == 11)
-        let wire = try list.serializedData()
+        var runtimeOnly = list
+        runtimeOnly.mcpCatalog = []
+        let wire = try runtimeOnly.serializedData()
         #expect(wire.range(of: Data("127.0.0.1".utf8)) == nil)
-        #expect(wire.range(of: Data("Bearer".utf8)) == nil)
+        #expect(try list.serializedData().range(of: Data("Bearer".utf8)) == nil)
         let test: VPMcpTestResult = try await client.call(.mcpTest, VPLibraryRequest.with { $0.id = builtin.name })
         #expect(test.tools == builtin.tools.sorted())
         #expect(await host.context.processor.read { $0.browserPages.isEmpty && $0.threads.isEmpty })
@@ -200,6 +202,108 @@ struct BuiltinMCPTests {
         #expect(readOther["error"]?["code"]?.int == -32602)
 
         _ = mcp
+        await host.shutdown()
+    }
+
+    @Test func builtinGroupPoliciesPersistValidateCleanUpAndEnforceDisabledTools() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var config = fixture.configuration(others: DriverRegistry.builtInDrivers())
+        let bundle = URL(fileURLWithPath: fixture.directory).appendingPathComponent("test.app")
+        let executable = bundle.appendingPathComponent("Contents/MacOS/veil-browser")
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: executable.path, withDestinationPath: "/usr/bin/false")
+        config.browserApp = bundle.path
+
+        let host = try await VeilHost.start(config)
+        let client = try await fixture.client()
+        let instances = await host.context.processor.read { Array($0.instances.values) }
+        let firstInstance = try #require(instances.first(where: { $0.driver == "codex" }))
+        let repo = fixture.directory + "/demo-repo"
+        try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        let addedProject: VPProjectAddResponse = try await client.call(.projectAdd, VPProjectAddRequest.with {
+            $0.path = repo
+            $0.name = "Demo"
+        })
+        let projectID = ProjectID(addedProject.projectID)
+
+        let initial: VPAgentLibrary = try await client.call(.environmentList, VPLibraryRequest())
+        #expect(initial.builtinPolicies.isEmpty)
+
+        // Reject invalid group_id, unknown instance, and unknown project.
+        for badPolicy in [
+            VPBuiltinMcpPolicy.with { $0.groupID = "bogus"; $0.enabled = true },
+            VPBuiltinMcpPolicy.with { $0.groupID = "browser"; $0.enabled = true; $0.excludedInstances = ["missing-instance"] },
+            VPBuiltinMcpPolicy.with { $0.groupID = "browser"; $0.enabled = true; $0.projectOverrides = ["missing-project": true] },
+        ] {
+            do {
+                let _: VPAgentLibrary = try await client.call(.mcpBuiltinPut, VPLibraryRequest.with {
+                    $0.revision = initial.revision
+                    $0.builtinPolicy = badPolicy
+                })
+                Issue.record("expected invalidServer for \(badPolicy.groupID)")
+            } catch let error as VPRemoteError {
+                #expect(error.error.code == VPErrorCode.invalidServer)
+            }
+        }
+
+        // Disable schedules globally with a project override, and exclude browser on firstInstance.
+        let afterSchedules: VPAgentLibrary = try await client.call(.mcpBuiltinPut, VPLibraryRequest.with {
+            $0.revision = initial.revision
+            $0.builtinPolicy = .with {
+                $0.groupID = VPBuiltinMcpGroup.schedules.rawValue
+                $0.enabled = false
+                $0.projectOverrides = [projectID.rawValue: true]
+            }
+        })
+        let afterBrowser: VPAgentLibrary = try await client.call(.mcpBuiltinPut, VPLibraryRequest.with {
+            $0.revision = afterSchedules.revision
+            $0.builtinPolicy = .with {
+                $0.groupID = VPBuiltinMcpGroup.browser.rawValue
+                $0.enabled = true
+                $0.excludedInstances = [firstInstance.id.rawValue]
+            }
+        })
+        #expect(afterBrowser.builtinPolicies.count == 2)
+
+        let disabledDefault = await host.context.library.disabledBuiltinGroups(for: firstInstance, projectID: nil)
+        #expect(disabledDefault == Set([VPBuiltinMcpGroup.browser, .schedules]))
+        let disabledInProject = await host.context.library.disabledBuiltinGroups(for: firstInstance, projectID: projectID)
+        #expect(disabledInProject == Set([VPBuiltinMcpGroup.browser]))
+
+        // HostMCPServer enforces disabledGroups on initialize, tools/list, and tools/call.
+        let mcp = try #require(host.context.mcp)
+        let thread = ThreadID.make()
+        let endpoint = mcp.issue(for: thread, videoInput: true, inlineVideoResource: true, disabledGroups: [.browser, .schedules])
+        defer { mcp.revoke(endpoint.token) }
+        let bridgePayload = """
+        {"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18"}}
+        {"jsonrpc":"2.0","method":"tools/list","id":2}
+        {"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"veil_schedule_list","arguments":{}}}
+
+        """
+        let input = Pipe(), output = Pipe()
+        try input.fileHandleForWriting.write(contentsOf: Data(bridgePayload.utf8))
+        try input.fileHandleForWriting.close()
+        try await MCPStdioBridge.forward(address: endpoint.url, token: endpoint.token, input: input.fileHandleForReading,
+                                        output: output.fileHandleForWriting)
+        try output.fileHandleForWriting.close()
+        let responses = try output.fileHandleForReading.readDataToEndOfFile().split(separator: 10).map { try JSONValue.parse(Data($0)) }
+        #expect(responses.count == 3)
+        #expect(responses[0]["result"]?["capabilities"]?["resources"] == nil)
+        let listedNames = (responses[1]["result"]?["tools"]?.array ?? []).compactMap { $0["name"]?.string }
+        #expect(!listedNames.contains(where: { $0.hasPrefix("veil_browser_") || $0.hasPrefix("veil_schedule_") }))
+        #expect(listedNames.contains("veil_task_list"))
+        #expect(responses[2]["error"]?["code"]?.int == -32602)
+
+        // Removing instance and project cleans up policy references and prunes default-equivalent rows.
+        try await host.context.library.removeInstance(firstInstance.id)
+        try await host.context.library.removeProject(projectID)
+        let cleaned = await host.context.library.list(instances.filter { $0.id != firstInstance.id })
+        #expect(cleaned.builtinPolicies.map(\.groupID) == [VPBuiltinMcpGroup.schedules.rawValue])
+        #expect(cleaned.builtinPolicies.first?.projectOverrides.isEmpty == true)
+
+        client.close()
         await host.shutdown()
     }
 }

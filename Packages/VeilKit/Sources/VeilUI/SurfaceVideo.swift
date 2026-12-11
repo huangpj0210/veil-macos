@@ -37,8 +37,7 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
 
     var session: SurfaceSession
     private var marked = NSAttributedString()
-    private var pendingKey: NSEvent?
-    private var sentDown: Set<UInt16> = []
+    private var sentDown: [UInt16: (key: String, code: String, modifiers: UInt32)] = [:]
     nonisolated(unsafe) private var windowObservers: [NSObjectProtocol] = []
 
     init(session: SurfaceSession) {
@@ -112,11 +111,18 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
     override var acceptsFirstResponder: Bool { !isHidden }
     override var isFlipped: Bool { true }
 
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { releasePressedKeys() }
+        return resigned
+    }
+
     func setActive(_ active: Bool) {
         let shouldHide = !active
         guard isHidden != shouldHide else { return }
         isHidden = shouldHide
         if shouldHide {
+            releasePressedKeys()
             if window?.firstResponder === self {
                 window?.makeFirstResponder(nil)
             }
@@ -151,6 +157,7 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { releasePressedKeys() }
         removeWindowObservers()
     }
 
@@ -168,13 +175,22 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
                     self.reportContainer()
                 }
             }
+            let resignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.releasePressedKeys()
+                }
+            }
             let resyncNames: [Notification.Name] = [
                 NSWindow.didBecomeKeyNotification,
                 NSWindow.didEndLiveResizeNotification,
                 NSWindow.didEnterFullScreenNotification,
                 NSWindow.didExitFullScreenNotification,
             ]
-            windowObservers = [resizeObserver] + resyncNames.map { name in
+            windowObservers = [resizeObserver, resignObserver] + resyncNames.map { name in
                 NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, !self.isHidden else { return }
@@ -203,10 +219,14 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
         (flags.contains(.shift) ? 1 : 0) | (flags.contains(.control) ? 2 : 0) | (flags.contains(.option) ? 4 : 0) | (flags.contains(.command) ? 8 : 0)
     }
 
-    private func point(_ event: NSEvent) -> CGPoint? { session.normalized(convert(event.locationInWindow, from: nil)) }
+    private func point(_ event: NSEvent, clamping: Bool = false) -> CGPoint? {
+        let location = convert(event.locationInWindow, from: nil)
+        return clamping ? session.clampedNormalized(location) : session.normalized(location)
+    }
 
     private func pointer(_ event: NSEvent, _ phase: VPPointerPhase, button: UInt32) {
-        guard let p = point(event) ?? (phase == .leave || phase == .up ? CGPoint(x: 0, y: 0) : nil) else { return }
+        let dragging = event.type == .leftMouseDragged || event.type == .rightMouseDragged || event.type == .otherMouseDragged
+        guard let p = point(event, clamping: dragging || phase == .leave || phase == .up) else { return }
         session.send(.with {
             $0.pointer = .with {
                 $0.phase = phase
@@ -247,33 +267,112 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
         36: ("Enter", "Enter"), 76: ("Enter", "NumpadEnter"), 48: ("Tab", "Tab"), 51: ("Backspace", "Backspace"), 53: ("Escape", "Escape"),
         117: ("Delete", "Delete"), 123: ("ArrowLeft", "ArrowLeft"), 124: ("ArrowRight", "ArrowRight"), 125: ("ArrowDown", "ArrowDown"),
         126: ("ArrowUp", "ArrowUp"), 115: ("Home", "Home"), 119: ("End", "End"), 116: ("PageUp", "PageUp"), 121: ("PageDown", "PageDown"), 49: (" ", "Space"),
+        55: ("Meta", "MetaLeft"), 54: ("Meta", "MetaRight"), 56: ("Shift", "ShiftLeft"), 60: ("Shift", "ShiftRight"),
+        59: ("Control", "ControlLeft"), 62: ("Control", "ControlRight"), 58: ("Alt", "AltLeft"), 61: ("Alt", "AltRight"),
+        122: ("F1", "F1"), 120: ("F2", "F2"), 99: ("F3", "F3"), 118: ("F4", "F4"), 96: ("F5", "F5"), 97: ("F6", "F6"),
+        98: ("F7", "F7"), 100: ("F8", "F8"), 101: ("F9", "F9"), 109: ("F10", "F10"), 103: ("F11", "F11"), 111: ("F12", "F12"),
+    ]
+
+    static let physicalCodes: [UInt16: String] = [
+        0: "KeyA", 1: "KeyS", 2: "KeyD", 3: "KeyF", 4: "KeyH", 5: "KeyG", 6: "KeyZ", 7: "KeyX", 8: "KeyC", 9: "KeyV",
+        11: "KeyB", 12: "KeyQ", 13: "KeyW", 14: "KeyE", 15: "KeyR", 16: "KeyY", 17: "KeyT", 31: "KeyO", 32: "KeyU",
+        34: "KeyI", 35: "KeyP", 37: "KeyL", 38: "KeyJ", 40: "KeyK", 45: "KeyN", 46: "KeyM",
+        18: "Digit1", 19: "Digit2", 20: "Digit3", 21: "Digit4", 23: "Digit5", 22: "Digit6", 26: "Digit7", 28: "Digit8",
+        25: "Digit9", 29: "Digit0", 24: "Equal", 27: "Minus", 30: "BracketRight", 33: "BracketLeft", 39: "Quote",
+        41: "Semicolon", 42: "Backslash", 43: "Comma", 44: "Slash", 47: "Period", 50: "Backquote",
+        65: "NumpadDecimal", 67: "NumpadMultiply", 69: "NumpadAdd", 75: "NumpadDivide", 78: "NumpadSubtract", 81: "NumpadEqual",
+        82: "Numpad0", 83: "Numpad1", 84: "Numpad2", 85: "Numpad3", 86: "Numpad4", 87: "Numpad5", 88: "Numpad6",
+        89: "Numpad7", 91: "Numpad8", 92: "Numpad9",
     ]
 
     private func key(_ event: NSEvent, down: Bool) {
-        let characters = event.charactersIgnoringModifiers ?? ""
+        let textualEvent = event.type == .keyDown || event.type == .keyUp
+        let characters = textualEvent ? event.charactersIgnoringModifiers ?? "" : ""
+        let produced = textualEvent ? event.characters ?? "" : ""
+        let producedIsPrintable = produced.count == 1 && produced.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
+        let keyCharacters = producedIsPrintable ? produced : characters
         let firstChar = characters.first
-        let (key, code) = Self.named[event.keyCode] ?? (characters, characters.count == 1 && firstChar?.isASCII == true && firstChar?.isLetter == true ? "Key" + characters.uppercased() : "")
+        let fallbackCode = characters.count == 1 && firstChar?.isASCII == true && firstChar?.isLetter == true ? "Key" + characters.uppercased() : ""
+        let (key, code) = Self.named[event.keyCode] ?? (keyCharacters, Self.physicalCodes[event.keyCode] ?? fallbackCode)
         session.send(.with {
             $0.key = .with {
                 $0.phase = down ? .down : .up
                 $0.key = key
                 $0.code = code
                 $0.nativeKeyCode = UInt32(event.keyCode)
-                $0.text = down && Self.named[event.keyCode] == nil ? "" : (event.keyCode == 36 ? "\r" : "")
+                $0.text = down && (event.keyCode == 36 || event.keyCode == 76) ? "\r" : ""
                 $0.modifiers = Self.modifiers(event.modifierFlags)
             }
         })
-        if down { sentDown.insert(event.keyCode) } else { sentDown.remove(event.keyCode) }
+        if down {
+            sentDown[event.keyCode] = (key, code, Self.modifiers(event.modifierFlags))
+        } else {
+            sentDown.removeValue(forKey: event.keyCode)
+        }
+    }
+
+    private func releasePressedKeys() {
+        let pressed = sentDown
+        sentDown.removeAll()
+        for (keyCode, info) in pressed.sorted(by: { $0.key < $1.key }) {
+            session.send(.with {
+                $0.key = .with {
+                    $0.phase = .up
+                    $0.key = info.key
+                    $0.code = info.code
+                    $0.nativeKeyCode = UInt32(keyCode)
+                    $0.modifiers = info.modifiers
+                }
+            })
+        }
     }
 
     override func keyDown(with event: NSEvent) {
-        pendingKey = event
+        key(event, down: true)
         interpretKeyEvents([event])
-        pendingKey = nil
     }
 
     override func keyUp(with event: NSEvent) {
-        if sentDown.contains(event.keyCode) { key(event, down: false) }
+        if sentDown[event.keyCode] != nil { key(event, down: false) }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let flag: NSEvent.ModifierFlags?
+        switch event.keyCode {
+        case 54, 55: flag = .command
+        case 56, 60: flag = .shift
+        case 58, 61: flag = .option
+        case 59, 62: flag = .control
+        default: flag = nil
+        }
+        guard let flag else { return }
+        let down = event.modifierFlags.contains(flag) ? sentDown[event.keyCode] == nil : false
+        key(event, down: down)
+    }
+
+    static func applicationShortcut(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command) else { return false }
+        let lower = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if ["q", "w", "h", "m", ","].contains(lower) { return true }
+        let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        let command: NSEvent.ModifierFlags = [.command]
+        let shiftCommand: NSEvent.ModifierFlags = [.shift, .command]
+        let controlCommand: NSEvent.ModifierFlags = [.control, .command]
+        let optionCommand: NSEvent.ModifierFlags = [.option, .command]
+        switch lower {
+        case "n":
+            return flags == command || flags == shiftCommand
+        case "b", "t":
+            return flags == shiftCommand
+        case "f", "\\":
+            return flags == command
+        case "s":
+            return flags == controlCommand
+        case "i":
+            return flags == optionCommand
+        default:
+            return false
+        }
     }
 
     /// Shortcuts such as Command-A go to the page while it has focus (except app-level shortcuts).
@@ -282,8 +381,7 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
               event.modifierFlags.contains(.command), event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
-        let lower = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if ["q", "w", "h", "m", ","].contains(lower) {
+        if Self.applicationShortcut(event) {
             return super.performKeyEquivalent(with: event)
         }
         key(event, down: true)
@@ -299,10 +397,7 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
         session.send(.with { $0.text = .with { $0.text = text } })
     }
 
-    override func doCommand(by selector: Selector) {
-        guard let event = pendingKey else { return }
-        key(event, down: true)
-    }
+    override func doCommand(by selector: Selector) {}
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         marked = (string as? NSAttributedString) ?? NSAttributedString(string: (string as? String) ?? "")

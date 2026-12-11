@@ -34,10 +34,11 @@ public enum CommandRunner {
         }
         let code = await process.wait()
         // If a grandchild inherited stdout/stderr pipes, bound the drain after process exit/termination.
+        // Finish the streams rather than cancelling their consumers: cancellation drops chunks that
+        // are already buffered in the AsyncStream, which can truncate large fast command output under load.
         let drainGrace = Task {
             try? await Task.sleep(for: .milliseconds(200))
-            outTask.cancel()
-            errTask.cancel()
+            process.finishOutput()
         }
         let out = await outTask.value
         let err = await errTask.value

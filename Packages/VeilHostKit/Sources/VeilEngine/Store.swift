@@ -106,8 +106,6 @@ public final class EngineStore: Sendable {
         try pool.write { db in
             var stored: [StoredEvent] = []
             stored.reserveCapacity(decision.events.count)
-            var settledItemIDs: Set<String> = []
-            var appendedItemIDs: Set<String> = []
             let createdAt = envelope.issuedAt.timeIntervalSince1970
             for payload in decision.events {
                 try db.execute(sql: "INSERT INTO event (kind, payload, created_at) VALUES (?, ?, ?)",
@@ -117,23 +115,7 @@ public final class EngineStore: Sendable {
                     try db.execute(sql: "INSERT OR IGNORE INTO event_thread (thread_id, seq) VALUES (?, ?)", arguments: [threadID.rawValue, seq])
                 }
                 try Self.project(payload, into: db)
-                switch payload {
-                case let .item(record) where record.status != .inProgress:
-                    settledItemIDs.insert(record.id.rawValue)
-                case let .text(op) where !op.replace && !op.text.isEmpty:
-                    appendedItemIDs.insert(op.itemID.rawValue)
-                default:
-                    break
-                }
                 stored.append(StoredEvent(seq: seq, payload: payload))
-            }
-            for itemID in settledItemIDs {
-                try Self.consolidateItemTextChunks(itemID: itemID, into: db)
-            }
-            for itemID in appendedItemIDs where !settledItemIDs.contains(itemID) {
-                if try String.fetchOne(db, sql: "SELECT status FROM item WHERE id = ?", arguments: [itemID]) != ItemStatus.inProgress.rawValue {
-                    try Self.consolidateItemTextChunks(itemID: itemID, into: db)
-                }
             }
             let seq = try stored.last?.seq ?? Self.maxSeq(db)
             let receipt = CommandReceipt(commandID: envelope.id, seq: seq, result: decision.result)
@@ -196,6 +178,9 @@ public final class EngineStore: Sendable {
                 ON CONFLICT(id) DO UPDATE SET status = excluded.status, data = excluded.data
                 """, arguments: [record.id.rawValue, record.threadID.rawValue, record.turnID?.rawValue, record.ordinal, record.status.rawValue,
                                  try encode(record)])
+            if record.status != .inProgress {
+                try consolidateItemTextChunks(itemID: record.id.rawValue, into: db)
+            }
         case let .subagentContext(item, content, date):
             // Task and delivery occupy fixed slots outside the numbered steps.
             let ordinal: Int64 = switch content.kind {
@@ -220,10 +205,15 @@ public final class EngineStore: Sendable {
                     try db.execute(sql: "UPDATE item SET text = ? WHERE id = ?", arguments: [op.text, op.itemID.rawValue])
                 }
             } else if !op.text.isEmpty {
-                try db.execute(sql: """
-                    INSERT INTO item_text_chunk (item_id, seq, chunk)
-                    VALUES (?, COALESCE((SELECT MAX(seq) FROM item_text_chunk WHERE item_id = ?), 0) + 1, ?)
-                    """, arguments: [op.itemID.rawValue, op.itemID.rawValue, op.text])
+                let status = try String.fetchOne(db, sql: "SELECT status FROM item WHERE id = ?", arguments: [op.itemID.rawValue])
+                if status == ItemStatus.inProgress.rawValue || status == nil {
+                    try db.execute(sql: """
+                        INSERT INTO item_text_chunk (item_id, seq, chunk)
+                        VALUES (?, COALESCE((SELECT MAX(seq) FROM item_text_chunk WHERE item_id = ?), 0) + 1, ?)
+                        """, arguments: [op.itemID.rawValue, op.itemID.rawValue, op.text])
+                } else {
+                    try db.execute(sql: "UPDATE item SET text = text || ? WHERE id = ?", arguments: [op.text, op.itemID.rawValue])
+                }
             }
         case let .request(record):
             try db.execute(sql: "INSERT OR REPLACE INTO request (id, thread_id, present_thread_id, turn_id, status, data) VALUES (?, ?, ?, ?, ?, ?)",

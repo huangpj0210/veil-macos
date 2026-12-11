@@ -747,7 +747,7 @@ extension UsageMapping {
         return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), Double(cents) / 100.0)
     }
 
-    private static func formatDecimal(_ value: Double) -> String {
+    static func formatDecimal(_ value: Double) -> String {
         guard value.isFinite else { return "0" }
         let rounded = (value * 100).rounded() / 100
         guard rounded.isFinite else { return "0" }
