@@ -1,0 +1,63 @@
+import Foundation
+import VeilProtocol
+
+/// Client-side attention decisions shared by the Mac and iPhone apps
+/// (requirements §5.1, §5.2): what a notification may offer and which
+/// sidebar changes are news. Pure functions; presentation lives in the apps.
+public enum AttentionRules {
+    public enum QuickAction: Equatable, Sendable {
+        /// Approve, decline, or decline with a note.
+        case approve
+        /// A one-line free-text answer.
+        case reply
+        /// Only opening the app: high risk, or too complex for a notification.
+        case open
+    }
+
+    /// High risk never gets a one-tap approval outside the full card (§5.2).
+    public static func quickAction(for request: VPRuntimeRequest) -> QuickAction {
+        switch request.kind {
+        case .commandApproval, .fileChangeApproval, .permissionApproval, .mcpElicitation:
+            guard request.risk == .low || request.risk == .medium else { return .open }
+            return request.options.isEmpty || request.options.contains { $0.kind == .accept } ? .approve : .open
+        case .question:
+            guard request.questions.count == 1, let question = request.questions.first,
+                  !question.secret, !question.multiSelect, !question.multiline,
+                  question.allowOther || question.options.isEmpty else { return .open }
+            return .reply
+        default:
+            return .open
+        }
+    }
+
+    /// The native options to send for "approve" and "decline", so a
+    /// notification answers exactly like the card would.
+    public static func decisions(for request: VPRuntimeRequest) -> (accept: VPDecision, decline: VPDecision) {
+        let accept = request.options.first { $0.kind == .accept }
+        let decline = request.options.first { $0.kind == .decline }
+            ?? request.options.first { $0.kind == .declineForSession }
+            ?? request.options.first { $0.kind == .cancel }
+        return (.with { $0.kind = .accept; $0.optionID = accept?.id ?? "" },
+                .with { $0.kind = decline?.kind ?? .decline; $0.optionID = decline?.id ?? "" })
+    }
+
+    /// One line describing what is asked.
+    public static func summary(_ request: VPRuntimeRequest) -> String {
+        if request.kind == .browserHandoff {
+            return request.reason.isEmpty ? (request.paths.first ?? "") : request.reason
+        }
+        if !request.command.isEmpty { return request.command }
+        if let question = request.questions.first { return question.text }
+        if !request.paths.isEmpty { return request.paths.joined(separator: "\n") }
+        return request.reason
+    }
+
+    /// Threads whose turn finished between two sidebar states.
+    public static func finishedTurns(from old: ShellModel, to new: ShellModel) -> [VPThreadSummary] {
+        new.threads.values.filter { thread in
+            guard let before = old.threads[thread.id] else { return false }
+            return thread.turnCompletedAtMs > 0 && thread.turnCompletedAtMs != before.turnCompletedAtMs
+        }
+        .sorted { $0.id < $1.id }
+    }
+}

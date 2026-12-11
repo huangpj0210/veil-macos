@@ -1,0 +1,393 @@
+// Veil Protocol (VP) v1 — live surfaces: the browser (architecture §10, §11.3;
+// browser design doc §4.5, §5.2.2, §7.2.13). Coordinates on the wire are 0–1
+// fractions of the surface, independent of any viewer's size (§10.1).
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/frame.proto";
+
+option swift_prefix = "VP";
+
+enum Controller {
+  CONTROLLER_UNSPECIFIED = 0;
+  CONTROLLER_NONE = 1;
+  CONTROLLER_AGENT = 2;
+  CONTROLLER_HUMAN = 3;
+}
+
+enum BrowserHold {
+  BROWSER_HOLD_UNSPECIFIED = 0;
+  // A person's input while no one held the space; released after 2 s of quiet.
+  BROWSER_HOLD_IMPLICIT = 1;
+  BROWSER_HOLD_TAKEOVER = 2;
+  BROWSER_HOLD_HANDOFF = 3;
+}
+
+enum PageOrigin {
+  PAGE_ORIGIN_UNSPECIFIED = 0;
+  PAGE_ORIGIN_AGENT = 1;
+  PAGE_ORIGIN_USER = 2;
+}
+
+message BrowserDialog {
+  int32 id = 1;
+  // "alert", "confirm", "prompt", "beforeunload".
+  string type = 2;
+  // Page-authored; shown as plain text.
+  string message = 3;
+  string default_prompt = 4;
+}
+
+message BrowserPage {
+  string surface_id = 1;
+  // Empty for a person's own page outside any task space.
+  string thread_id = 2;
+  string label = 3;
+  PageOrigin origin = 4;
+  string url = 5;
+  // Page-authored.
+  string title = 6;
+  bool loading = 7;
+  bool can_go_back = 8;
+  bool can_go_forward = 9;
+  BrowserDialog dialog = 10;
+  string lifecycle_mark = 11;
+  uint32 viewport_override_width = 12;
+  uint32 viewport_override_height = 13;
+  double viewport_override_scale = 14;
+  bool recording = 15;
+  int64 recording_started_at_ms = 16;
+}
+
+message BrowserSpace {
+  string thread_id = 1;
+  Controller controller = 2;
+  // Set when a person holds it.
+  string device_id = 3;
+  BrowserHold hold = 4;
+  uint64 epoch = 5;
+  int64 since_ms = 6;
+  bool ended = 7;
+  // "agent", "user" or "host".
+  string ended_by = 8;
+  bool waiting_handback = 9;
+  string handoff_request_id = 10;
+  repeated BrowserPage pages = 11;
+  bool present_requested = 12;
+  uint64 present_seq = 13;
+  string present_surface_id = 14;
+}
+
+// surface.list
+message SurfaceListRequest {
+  // Empty: every space and the person's own pages.
+  string thread_id = 1;
+}
+
+message SurfaceListResponse {
+  // The kernel component is installed (BRW-08).
+  bool kernel_available = 1;
+  VeilError kernel_error = 2;
+  repeated BrowserSpace spaces = 3;
+  repeated BrowserPage user_pages = 4;
+}
+
+// surface.open: a person opens a page; in a thread's task space when set (origin user).
+message SurfaceOpenRequest {
+  string thread_id = 1;
+  string url = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  double scale = 5;
+}
+
+message SurfaceOpenResponse {
+  string surface_id = 1;
+}
+
+// surface.close
+message SurfaceCloseRequest {
+  string surface_id = 1;
+}
+
+enum NavigateAction {
+  NAVIGATE_ACTION_UNSPECIFIED = 0;
+  NAVIGATE_ACTION_URL = 1;
+  NAVIGATE_ACTION_BACK = 2;
+  NAVIGATE_ACTION_FORWARD = 3;
+  NAVIGATE_ACTION_RELOAD = 4;
+  NAVIGATE_ACTION_STOP = 5;
+}
+
+// surface.navigate: the person's address bar and buttons (never restricted, BRW-07).
+message SurfaceNavigateRequest {
+  string surface_id = 1;
+  NavigateAction action = 2;
+  string url = 3;
+}
+
+enum ControlAction {
+  CONTROL_ACTION_UNSPECIFIED = 0;
+  CONTROL_ACTION_TAKEOVER = 1;
+  CONTROL_ACTION_RETURN = 2;
+  CONTROL_ACTION_END = 3;
+}
+
+// surface.control: take over, hand back, end the task (BRW-16, BRW-17).
+message SurfaceControlRequest {
+  string thread_id = 1;
+  ControlAction action = 2;
+  // The page that was in front when handing back.
+  string surface_id = 3;
+}
+
+// surface.adopt: a person gives their own page to a thread (BRW-10).
+message SurfaceAdoptRequest {
+  string surface_id = 1;
+  string thread_id = 2;
+}
+
+// surface.dialog: a person answers a JavaScript dialog.
+message SurfaceDialogRequest {
+  string surface_id = 1;
+  int32 dialog_id = 2;
+  bool accept = 3;
+  string text = 4;
+}
+
+// surface.configure: viewport size in CSS pixels, device scale, zoom level.
+message SurfaceConfigureRequest {
+  string surface_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  double scale = 4;
+  double zoom = 5;
+}
+
+// surface.snapshot: a screenshot for people (SRF-07). Never shows the overlay.
+message SurfaceSnapshotRequest {
+  string surface_id = 1;
+}
+
+message SurfaceSnapshotResponse {
+  bytes png = 1;
+}
+
+// surface.watch: a media stream. The host sends MediaFrame (H.264, AVCC; flag
+// bit 1 marks the SPS/PPS configuration) and MediaMeta ("overlay": SurfaceOverlay;
+// "layer": SurfaceLayer)
+// on the stream's sid, plus StreamItems carrying SurfaceWatchUpdate.
+message SurfaceWatchRequest {
+  string surface_id = 1;
+  // The viewer can host a Core Animation context of another process on this
+  // Mac (CALayerHost). The host then presents frames that way instead of
+  // streaming video, and sends SurfaceLayer metadata ("layer"). Ignored for
+  // paired devices; video is the fallback whenever the layer is unavailable.
+  bool layer = 2;
+}
+
+// Metadata of kind "layer" on a surface.watch stream: the context to host and
+// the page size it currently shows. Sent when either changes; context_id 0
+// means the layer is unavailable and video frames follow instead.
+message SurfaceLayer {
+  uint32 context_id = 1;
+  // Page size in device pixels, and the device scale it was rendered at.
+  uint32 width = 2;
+  uint32 height = 3;
+  double scale = 4;
+}
+
+message SurfaceWatchUpdate {
+  BrowserPage page = 1;
+  BrowserSpace space = 2;
+  // CSS cursor name for people's pointers ("pointer", "text", …).
+  string cursor = 3;
+}
+
+enum OverlayPhase {
+  OVERLAY_PHASE_UNSPECIFIED = 0;
+  OVERLAY_PHASE_ACTING = 1;
+  OVERLAY_PHASE_IDLE = 2;
+  OVERLAY_PHASE_WAITING_HUMAN = 3;
+  OVERLAY_PHASE_ENDED = 4;
+}
+
+message OverlayPoint {
+  float x = 1;
+  float y = 2;
+  // Action kind: "click", "fill", "scroll", … Clients localize their default captions.
+  string kind = 3;
+  uint64 move_seq = 4;
+}
+
+// Agent-authored caption, untrusted: plain text, one line, at most 40 characters shown.
+message OverlayLabel {
+  string kind = 1;
+  string text = 2;
+}
+
+// Viewer overlay metadata (design §5.2.2). State fields are sent when they change;
+// a new viewer first gets the current state.
+message SurfaceOverlay {
+  uint64 epoch = 1;
+  Controller controller = 2;
+  string agent_ref = 3;
+  string device_ref = 4;
+  BrowserHold hold = 5;
+  OverlayPhase phase = 6;
+  oneof update {
+    OverlayPoint cursor = 10;
+    OverlayPoint pulse = 11;
+  }
+  // Travels with a cursor update.
+  OverlayLabel caption = 12;
+  uint64 move_seq = 13;
+  bool recording = 14;
+  int64 recording_started_at_ms = 15;
+}
+
+// surface.cursor_ack: viewer reports that the animated cursor reached move_seq.
+message SurfaceCursorAckRequest {
+  string surface_id = 1;
+  uint64 move_seq = 2;
+}
+
+// surface.inspect_point: viewer inspects element at normalized (0-1) surface coordinates.
+message SurfaceInspectPointRequest {
+  string surface_id = 1;
+  float x = 2;
+  float y = 3;
+  bool include_crop = 4;
+}
+
+message SurfaceInspectPointResponse {
+  string role = 1;
+  string name = 2;
+  string tag_name = 3;
+  string selector = 4;
+  repeated string candidates = 5;
+  string visible_text = 6;
+  string image_url = 7;
+  bytes crop_png = 8;
+  float box_x = 9;
+  float box_y = 10;
+  float box_width = 11;
+  float box_height = 12;
+}
+
+// surface.input: an ordered input stream. The client opens it with
+// SurfaceInputOpen and sends StreamItems carrying SurfaceInputBatch.
+message SurfaceInputOpen {
+  string surface_id = 1;
+}
+
+enum PointerPhase {
+  POINTER_PHASE_UNSPECIFIED = 0;
+  POINTER_PHASE_MOVE = 1;
+  POINTER_PHASE_DOWN = 2;
+  POINTER_PHASE_UP = 3;
+  POINTER_PHASE_LEAVE = 4;
+}
+
+enum KeyPhase {
+  KEY_PHASE_UNSPECIFIED = 0;
+  KEY_PHASE_DOWN = 1;
+  KEY_PHASE_UP = 2;
+}
+
+// Modifier bits: 1 shift, 2 control, 4 option, 8 command.
+message PointerInput {
+  PointerPhase phase = 1;
+  float x = 2;
+  float y = 3;
+  // 0 primary, 1 middle, 2 secondary.
+  uint32 button = 4;
+  uint32 clicks = 5;
+  uint32 modifiers = 6;
+}
+
+message WheelInput {
+  float x = 1;
+  float y = 2;
+  // CSS pixels.
+  float dx = 3;
+  float dy = 4;
+  uint32 modifiers = 5;
+}
+
+// A physical key. Text from an input method arrives as TextInput instead (I18N-07).
+message KeyInput {
+  KeyPhase phase = 1;
+  // DOM `key` and `code` values.
+  string key = 2;
+  string code = 3;
+  // The macOS virtual key code when the client has one.
+  uint32 native_key_code = 4;
+  // The characters the key produces, if any.
+  string text = 5;
+  uint32 modifiers = 6;
+}
+
+message TextInput {
+  string text = 1;
+}
+
+message SurfaceInputEvent {
+  oneof kind {
+    PointerInput pointer = 1;
+    WheelInput wheel = 2;
+    KeyInput key = 3;
+    TextInput text = 4;
+  }
+}
+
+message SurfaceInputBatch {
+  repeated SurfaceInputEvent events = 1;
+}
+
+message BrowserHistoryEntry {
+  string id = 1;
+  string url = 2;
+  string title = 3;
+  int64 visited_at_ms = 4;
+  uint32 visit_count = 5;
+}
+
+message BrowserDownloadEntry {
+  string id = 1;
+  string name = 2;
+  string path = 3;
+  string url = 4;
+  string state = 5;
+  int64 received_bytes = 6;
+  int64 total_bytes = 7;
+  int64 created_at_ms = 8;
+}
+
+// surface.data.list
+message SurfaceDataListRequest {
+  string query = 1;
+  uint32 limit = 2;
+}
+
+message SurfaceDataListResponse {
+  repeated BrowserHistoryEntry history = 1;
+  repeated BrowserDownloadEntry downloads = 2;
+  bool kernel_available = 3;
+}
+
+// surface.data.clear
+message SurfaceDataClearRequest {
+  bool clear_history = 1;
+  bool clear_downloads = 2;
+  bool clear_site_data = 3;
+  repeated string delete_history_ids = 4;
+  repeated string delete_download_ids = 5;
+}
+
+message SurfaceDataClearResponse {
+  uint32 removed_history = 1;
+  uint32 removed_downloads = 2;
+  bool cleared_site_data = 3;
+}

@@ -1,0 +1,119 @@
+// PRV-14/15. Local Mac management. Secret values travel only on mcp.put.
+syntax = "proto3";
+package veil.vp.v1;
+option swift_prefix = "VP";
+
+message Skill {
+  string id = 1;
+  string name = 2;
+  string summary = 3;
+  string source = 4;
+  bool enabled = 5;
+  repeated string excluded_instances = 6;
+  map<string, bool> project_overrides = 7;
+  string source_path = 8;
+}
+message McpServer {
+  string id = 1;
+  string name = 2;
+  // Exactly one of command (stdio), url (Streamable HTTP), or compat_id (host compatibility service).
+  string command = 3;
+  repeated string arguments = 4;
+  string url = 5;
+  repeated string secret_keys = 6; // environment or HTTP header names
+  bool enabled = 7;
+  repeated string excluded_instances = 8;
+  string compat_id = 9;
+  map<string, string> compat_options = 10;
+  map<string, bool> project_overrides = 11;
+}
+message AgentEnvironment {
+  string instance_id = 1;
+  bool git_config = 2;
+  bool ssh_agent = 3;
+  bool npm_config = 4;
+  // Read-only capabilities for this CLI build.
+  bool isolated = 5;
+  bool skills = 6;
+  bool stdio = 7;
+  bool http = 8;
+  string reason = 9;
+  string home = 10;
+}
+message McpCatalogField {
+  string key = 1;
+  bool is_secret = 2;
+  bool required = 3;
+  string default_value = 4;
+  repeated string choices = 5;
+  string visible_when_key = 6;
+  string visible_when_value = 7;
+}
+message McpCatalogEntry {
+  string compat_id = 1;
+  string default_name = 2;
+  repeated McpCatalogField fields = 3;
+  repeated string expected_tools = 4;
+}
+message AgentLibrary {
+  uint64 revision = 1;
+  repeated Skill skills = 2;
+  repeated McpServer servers = 3;
+  repeated AgentEnvironment environments = 4;
+  // Read-only host projection, never a user server or a session credential.
+  BuiltinMcpServer builtin_mcp = 5;
+  repeated McpCatalogEntry mcp_catalog = 6;
+}
+message BuiltinMcpServer {
+  string name = 1;
+  bool available = 2;
+  repeated string tools = 3;
+  // Instances whose adapter receives the server on session open and resume.
+  repeated string instance_ids = 4;
+}
+// Only the fields for the selected operation apply. Writes use optimistic concurrency.
+message LibraryRequest {
+  uint64 revision = 1;
+  string id = 2;
+  string import_path = 3;
+  Skill skill = 4;
+  McpServer server = 5;
+  map<string, string> secrets = 6; // omitted keys named by secret_keys keep their previous values
+  AgentEnvironment environment = 7;
+  bool refresh_from_source = 8;
+}
+message SkillPreview { string markdown = 1; }
+message McpTestResult { repeated string tools = 1; }
+
+message WorkspaceSkill {
+  string name = 1;
+  string summary = 2;
+  string relative_path = 3;
+}
+message WorkspaceSkillListRequest {
+  string thread_id = 1;
+  string project_id = 2;
+}
+message WorkspaceSkillListResponse {
+  repeated WorkspaceSkill skills = 1;
+}
+
+enum InboundMcpAccessLevel {
+  INBOUND_MCP_ACCESS_LEVEL_DISABLED = 0;
+  INBOUND_MCP_ACCESS_LEVEL_READ_ONLY = 1;
+  INBOUND_MCP_ACCESS_LEVEL_SUPERVISED = 2;
+}
+message InboundMcpRequest {
+  InboundMcpAccessLevel access_level = 1;
+  bool include_token = 2;
+}
+message InboundMcpStatus {
+  InboundMcpAccessLevel access_level = 1;
+  bool available = 2;
+  string endpoint_url = 3;
+  string bridge_command = 4;
+  repeated string bridge_arguments = 5;
+  bool has_token = 6;
+  string token = 7;
+  repeated string tools = 8;
+}

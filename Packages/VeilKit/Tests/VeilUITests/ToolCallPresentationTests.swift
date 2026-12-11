@@ -1,0 +1,385 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+#endif
+import Testing
+import VeilProtocol
+@testable import VeilUI
+
+@Suite struct ToolCallPresentationTests {
+    private func tool(_ name: String, server: String = "veil", args: String = "", result: String = "") -> VPToolCallInfo {
+        .with {
+            $0.server = server
+            $0.tool = name
+            $0.argumentsSummary = args
+            $0.resultSummary = result
+        }
+    }
+
+    private func toolItem(_ id: String, _ name: String, server: String = "veil",
+                          status: VPItemStatus = .completed, args: String = "", result: String = "") -> VPItem {
+        .with {
+            $0.id = id
+            $0.turnID = "t1"
+            $0.kind = .toolCall
+            $0.status = status
+            $0.toolCall = tool(name, server: server, args: args, result: result)
+        }
+    }
+
+    @Test func recognizesBuiltInToolsAcrossProviderPrefixes() {
+        #expect(ToolCallPresentation.category(for: tool("veil_browser_snapshot", server: "veil")) == .browser)
+        #expect(ToolCallPresentation.category(for: tool("mcp__veil__veil_browser_act", server: "")) == .browser)
+        #expect(ToolCallPresentation.category(for: tool("veil.veil_browser_open", server: "")) == .browser)
+        #expect(ToolCallPresentation.category(for: tool("veil_share", server: "")) == .host)
+        #expect(ToolCallPresentation.category(for: tool("mcp__github__list_issues", server: "")) == .external)
+        #expect(ToolCallPresentation.category(for: tool("search", server: "linear")) == .external)
+    }
+
+    @Test func browserActParsesFullAndTruncatedStepsWithoutLeakingFilledText() {
+        let filled = tool("veil_browser_act", args: #"{"epoch":11,"page":"p1","steps":[{"fill":{"target":"@1","text":"SuperSecretPassword123!"}}]}"#)
+        let filledLabel = ToolCallPresentation.label(for: filled, status: .completed)
+        #expect(filledLabel == VeilLabels.string("tool.browser.act.fill"))
+        #expect(!filledLabel.contains("SuperSecretPassword123!"))
+
+        let truncatedFill = tool("veil_browser_act", args: #"{"epoch":11,"page":"p1","steps":[{"fill":{"target":"@33","text":"mira"#)
+        let truncatedLabel = ToolCallPresentation.label(for: truncatedFill, status: .inProgress)
+        #expect(truncatedLabel == VeilLabels.string("tool.browser.act.fill.running"))
+        #expect(!truncatedLabel.contains("mira"))
+
+        let clicked = tool("veil_browser_act", args: #"{"epoch":11,"page":"p1","steps":[{"click":{"target":"@30"}}]}"#)
+        #expect(ToolCallPresentation.label(for: clicked, status: .completed) == VeilLabels.string("tool.browser.act.click"))
+        #expect(ToolCallPresentation.label(for: clicked, status: .failed) == VeilLabels.string("tool.browser.act.click.failed"))
+
+        let multiStep = tool("veil_browser_act", args: #"{"epoch":11,"steps":[{"fill":{"target":"@1","text":"a"}},{"click":{"target":"@2"}}]}"#)
+        #expect(ToolCallPresentation.label(for: multiStep, status: .completed) == VeilLabels.string("tool.browser.act.steps \(2)"))
+
+        let failedAtStep2 = tool(
+            "mcp__veil__veil_browser_act",
+            server: "",
+            args: #"{"epoch":5,"steps":[{"pointer":{"action":"click","x":631,"y":69}},{"wait":{"expr":"v.currentTime > 25","timeoutMs":30000}}]}"#,
+            result: #"{"epoch":5,"failed":{"code":"timeout","step":1,"title":"Demo","url":"https://www.douyin.com/?recommend=1"},"ok":false,"receipts":[{"ms":179,"ok":true,"step":0}]}"# + "\n\nThe wait condition did not hold in time. Look at the page again."
+        )
+        #expect(ToolCallPresentation.label(for: failedAtStep2, status: .failed)
+                == VeilLabels.string("tool.browser.act.steps.failed_at \(2) \(2)"))
+        #expect(ToolCallPresentation.label(for: failedAtStep2, status: .completed)
+                == VeilLabels.string("tool.browser.act.steps.failed_at \(2) \(2)"))
+
+        let staleMulti = tool(
+            "veil_browser_act",
+            args: #"{"epoch":1,"steps":[{"pointer":{"action":"click","x":10,"y":10}},{"wait":{"url":"**/ok"}}]}"#,
+            result: #"{"error":{"code":"stale_snapshot","epoch":5},"ok":false}"#
+        )
+        #expect(ToolCallPresentation.label(for: staleMulti, status: .failed)
+                == VeilLabels.string("tool.browser.act.steps.failed \(2)"))
+
+        let truncatedMulti = tool("veil_browser_act", args: #"{"epoch":11,"page":"p1","steps":[{"click":{"target":"@17"}},{"fill":{"target":"@18","tex"#)
+        #expect(ToolCallPresentation.label(for: truncatedMulti, status: .completed) == VeilLabels.string("tool.browser.act.steps \(2)"))
+    }
+
+    @Test func browserOpenNavigateAndSnapshotExtractMeaningfulDetails() {
+        let opened = tool("veil_browser_open", args: #"{"url":"https://accounts.google.com/signup?hl=en"}"#)
+        #expect(ToolCallPresentation.label(for: opened, status: .completed) == VeilLabels.string("tool.browser.open.host \("accounts.google.com")"))
+
+        let back = tool("veil_browser_navigate", args: #"{"page":"p1","action":"back"}"#)
+        #expect(ToolCallPresentation.label(for: back, status: .inProgress) == VeilLabels.string("tool.browser.navigate.back.running"))
+
+        let diff = tool("veil_browser_snapshot", args: #"{"page":"p1","diff":true}"#)
+        #expect(ToolCallPresentation.label(for: diff, status: .completed) == VeilLabels.string("tool.browser.snapshot.diff"))
+
+        let full = tool("veil_browser_snapshot", args: #"{"page":"p1"}"#)
+        #expect(ToolCallPresentation.label(for: full, status: .completed) == VeilLabels.string("tool.browser.snapshot"))
+
+        let share = tool("veil_share", args: #"{"title":"Review"}"#)
+        #expect(ToolCallPresentation.label(for: share, status: .completed) == VeilLabels.string("tool.host.share"))
+        #expect(ToolCallPresentation.icon(for: share) == "square.and.arrow.up")
+    }
+
+    @Test func externalToolsFormatServerAndToolCleanly() {
+        let external = tool("search_issues", server: "linear")
+        #expect(ToolCallPresentation.label(for: external, status: .completed) == "linear · search_issues")
+        #expect(ToolCallPresentation.label(for: external, status: .inProgress) == VeilLabels.string("activity.running.tool \("linear · search_issues")"))
+
+        let prefixed = tool("mcp__context7__query_docs", server: "")
+        #expect(ToolCallPresentation.label(for: prefixed, status: .completed) == "context7 · query_docs")
+    }
+
+    @Test @MainActor func activityGroupCountsBrowserToolsAndUsesLatestToolFailure() {
+        let snap1 = toolItem("t1", "veil_browser_snapshot", status: .completed)
+        let failedClick = toolItem("t2", "veil_browser_act", status: .failed)
+        let recoveredClick = toolItem("t3", "veil_browser_act", status: .completed)
+        let thought = VPItem.with {
+            $0.id = "r1"
+            $0.turnID = "t1"
+            $0.kind = .reasoning
+            $0.status = .completed
+            $0.text = "Retried click"
+        }
+
+        let recoveredGroup = ActivityGroup(items: [snap1, failedClick, recoveredClick, thought])
+        #expect(recoveredGroup.browserActionCount == 3)
+        #expect(recoveredGroup.otherToolCount == 0)
+        #expect(recoveredGroup.summaryIcon == "globe")
+        #expect(recoveredGroup.hasFailure)
+        #expect(!recoveredGroup.latestToolFailed)
+        #expect(ActivityGroupView.summary(recoveredGroup).lowercased() == VeilLabels.string("activity.browser \(3)").lowercased())
+
+        let trailingFailGroup = ActivityGroup(items: [snap1, failedClick, thought])
+        #expect(trailingFailGroup.latestToolFailed)
+
+        let ext = toolItem("t4", "fetch", server: "github", status: .completed)
+        let mixedGroup = ActivityGroup(items: [snap1, ext])
+        #expect(mixedGroup.browserActionCount == 1)
+        #expect(mixedGroup.otherToolCount == 1)
+        #expect(mixedGroup.summaryIcon == "hammer")
+    }
+
+    @Test func formattedPayloadPrettyPrintsValidJSONAndKeepsTruncatedText() {
+        let pretty = ToolCallPresentation.formattedPayload(#"{"b":2,"a":1}"#)
+        #expect(pretty.contains("\n"))
+        #expect(pretty.contains("\"a\" : 1"))
+
+        let mixed = #"{"epoch":5,"failed":{"code":"timeout","step":1},"ok":false}"# + "\n\nThe wait condition did not hold in time. Look at the page again."
+        let formattedMixed = ToolCallPresentation.formattedPayload(mixed)
+        #expect(formattedMixed.contains("\"failed\" : {\n"))
+        #expect(formattedMixed.contains("\"code\" : \"timeout\""))
+        #expect(formattedMixed.hasSuffix("\n\nThe wait condition did not hold in time. Look at the page again."))
+
+        let truncated = #"{"epoch":11,"steps":[{"fill":"#
+        #expect(ToolCallPresentation.formattedPayload(truncated) == truncated)
+    }
+
+    @Test func classifiesReadSearchAndWebFetchToolsAndShortensPaths() {
+        let root = "/Users/demo/project"
+        let read = tool("Read", server: "", args: #"{"file_path":"/private/Users/demo/project/Sources/App.swift"}"#)
+        #expect(ToolCallPresentation.category(for: read) == .read)
+        #expect(ToolCallPresentation.icon(for: read) == "eye")
+        #expect(ToolCallPresentation.label(for: read, status: .completed, workspaceRoot: root)
+                == VeilLabels.string("tool.read.file \("Sources/App.swift")"))
+
+        let glob = tool("Glob", server: "", args: #"{"pattern":"**/*.swift"}"#)
+        #expect(ToolCallPresentation.category(for: glob) == .fileSearch)
+        #expect(ToolCallPresentation.icon(for: glob) == "magnifyingglass")
+        #expect(ToolCallPresentation.label(for: glob, status: .inProgress, workspaceRoot: root)
+                == VeilLabels.string("tool.search.files.query.running \("**/*.swift")"))
+
+        let grep = tool("Grep", server: "", args: #"{"pattern":"TurnFold"}"#)
+        #expect(ToolCallPresentation.category(for: grep) == .codeSearch)
+        #expect(ToolCallPresentation.label(for: grep, status: .completed, workspaceRoot: root)
+                == VeilLabels.string("tool.search.code.query \("TurnFold")"))
+
+        let fetch = tool("WebFetch", server: "", args: #"{"url":"https://docs.swift.org/guide"}"#)
+        #expect(ToolCallPresentation.category(for: fetch) == .webFetch)
+        #expect(ToolCallPresentation.icon(for: fetch) == "globe")
+        #expect(ToolCallPresentation.label(for: fetch, status: .completed, workspaceRoot: root)
+                == VeilLabels.string("tool.webfetch.host \("docs.swift.org")"))
+    }
+
+    @Test @MainActor func activityGroupDeduplicatesReadsAndSummarizesSearchTools() {
+        let r1 = toolItem("r1", "Read", server: "", args: #"{"file_path":"/w/a.swift"}"#)
+        let r2 = toolItem("r2", "Read", server: "", args: #"{"file_path":"/w/a.swift"}"#)
+        let r3 = toolItem("r3", "read_file", server: "", args: #"{"path":"/w/b.swift"}"#)
+        let readsOnly = ActivityGroup(items: [r1, r2, r3])
+        #expect(readsOnly.readCount == 2)
+        #expect(readsOnly.otherToolCount == 0)
+        #expect(readsOnly.summaryIcon == "eye")
+        #expect(ActivityGroupView.summary(readsOnly).lowercased() == VeilLabels.string("activity.reads \(2)").lowercased())
+
+        let g1 = toolItem("g1", "Glob", server: "", args: #"{"pattern":"*.swift"}"#)
+        let g2 = toolItem("g2", "Grep", server: "", args: #"{"pattern":"foo"}"#)
+        let searchOnly = ActivityGroup(items: [g1, g2])
+        #expect(searchOnly.fileSearchCount == 1)
+        #expect(searchOnly.codeSearchCount == 1)
+        #expect(searchOnly.summaryIcon == "magnifyingglass")
+    }
+
+    @Test func activityPathFormatterAndCommandPresentationSimplifyShellAndPaths() {
+        let root = "/Users/demo/repo"
+        #expect(ActivityPathFormatter.relative("/Users/demo/repo", workspaceRoot: root) == ".")
+        #expect(ActivityPathFormatter.relative("/private/Users/demo/repo/Sources/Foo.swift", workspaceRoot: root) == "Sources/Foo.swift")
+        #expect(ActivityPathFormatter.relative("/opt/homebrew/bin/rg", workspaceRoot: root) == "/opt/homebrew/bin/rg")
+
+        let zshWrapped = #"/bin/zsh -lc "cd /Users/demo/repo && swift test --filter ToolCallPresentationTests""#
+        #expect(CommandPresentation.displayText(zshWrapped, workspaceRoot: root) == "swift test --filter ToolCallPresentationTests")
+
+        let bashWrapped = #"/bin/bash -c 'cat /Users/demo/repo/README.md'"#
+        #expect(CommandPresentation.displayText(bashWrapped, workspaceRoot: root) == "cat README.md")
+
+        #expect(CommandPresentation.displayText("git status --short", workspaceRoot: root) == "git status --short")
+    }
+
+    @Test func detectsBusinessLevelErrorsInToolResults() {
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"{"isError":true,"content":[{"type":"text","text":"bad"}]}"#))
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"{"ok":false,"error":"no_match"}"#))
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"{"structuredContent":{"success":false}}"#))
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"[{"type":"text","text":"{\"is_error\":true}"}]"#))
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"[{"type":"text","text":"{\"ok\":false,\"failed\":{\"code\":\"timeout\"}}\n\nThe wait condition did not hold in time."}]"#))
+        #expect(ToolCallPresentation.resultIndicatesFailure(#"{"ok":false,"detail":"trunc"#))
+        #expect(!ToolCallPresentation.resultIndicatesFailure(#"{"ok":true,"epoch":12}"#))
+        #expect(!ToolCallPresentation.resultIndicatesFailure("plain text output"))
+
+        let falseSuccess = toolItem("m1", "veil_browser_act", status: .completed, result: #"{"ok":false,"error":"no_match"}"#)
+        #expect(falseSuccess.isEffectivelyFailed)
+        let group = ActivityGroup(items: [falseSuccess])
+        #expect(group.hasFailure)
+        #expect(group.latestToolFailed)
+    }
+
+    @Test @MainActor func terminalAssistantIDsFoldLookupAndTimelineSearchWorkTogether() {
+        func turn(_ id: String, ordinal: UInt32) -> VPTurn {
+            .with { $0.id = id; $0.ordinal = ordinal; $0.status = .completed }
+        }
+        func msg(_ id: String, _ kind: VPItemKind, turn: String, text: String) -> VPItem {
+            .with { $0.id = id; $0.turnID = turn; $0.kind = kind; $0.status = .completed; $0.text = text }
+        }
+        let items = [
+            msg("u1", .userMessage, turn: "t1", text: "Check build"),
+            toolItem("tc1", "veil_browser_open", status: .completed, args: #"{"url":"https://example.com"}"#),
+            msg("a1", .assistantMessage, turn: "t1", text: "Retrying now"),
+            msg("a2", .assistantMessage, turn: "t1", text: "Build succeeded"),
+        ]
+        let view = TimelinePresentation(items, turns: ["t1": turn("t1", ordinal: 1)], activeTurnID: nil)
+        #expect(view.terminalAssistantItemIDs == ["a2"])
+        #expect(view.foldTurnID(for: "tc1") == "t1")
+        #expect(view.foldTurnID(for: "a1") == "t1")
+        #expect(view.foldTurnID(for: "a2") == nil)
+
+        let rawRows = view.rows.map(\.value)
+        #expect(TimelineSearch.matchingRowIDs(in: rawRows, query: "example.com") == ["tc1"])
+        #expect(TimelineSearch.matchingRowIDs(in: rawRows, query: "succeeded") == ["a2"])
+        #expect(TimelineSearch.matchingRowIDs(in: rawRows, query: "  ").isEmpty)
+    }
+
+    @Test @MainActor func browserGroupSummarizesUniqueDomainsAndRetryCatalogBuildsModelChoices() {
+        let openGoogle = toolItem("b1", "veil_browser_open", args: #"{"url":"https://accounts.google.com/signup"}"#)
+        let navGithub = toolItem("b2", "veil_browser_navigate", args: #"{"url":"https://github.com/login"}"#)
+        let openGoogleAgain = toolItem("b3", "veil_browser_open", args: #"{"url":"https://accounts.google.com/signin"}"#)
+        let navTruncated = toolItem("b4", "veil_browser_open", args: #"{"url":"https://docs.swift.org/guide"#)
+
+        #expect(ToolCallPresentation.browserHost(for: openGoogle.toolCall) == "accounts.google.com")
+        #expect(ToolCallPresentation.browserHost(for: navTruncated.toolCall) == "docs.swift.org")
+
+        let oneHost = ActivityGroup(items: [openGoogle, openGoogleAgain])
+        #expect(oneHost.browserHosts == ["accounts.google.com"])
+        #expect(ActivityGroupView.summary(oneHost).contains("accounts.google.com"))
+
+        let twoHosts = ActivityGroup(items: [openGoogle, navGithub])
+        #expect(twoHosts.browserHosts == ["accounts.google.com", "github.com"])
+        #expect(ActivityGroupView.summary(twoHosts).contains("accounts.google.com, github.com"))
+
+        let threeHosts = ActivityGroup(items: [openGoogle, navGithub, navTruncated])
+        #expect(threeHosts.browserHosts == ["accounts.google.com", "github.com", "docs.swift.org"])
+        #expect(ActivityGroupView.summary(threeHosts).contains("+2"))
+
+        let codex = VPProviderInstance.with {
+            $0.id = "codex-1"
+            $0.driver = "codex"
+            $0.displayName = "Codex"
+            $0.state = .ready
+            $0.models = [
+                .with { $0.id = "gpt-5.6-luna"; $0.displayName = "GPT-5.6 Luna"; $0.isDefault = true },
+                .with { $0.id = "hidden-m"; $0.hidden = true },
+            ]
+        }
+        let replay = VPProviderInstance.with {
+            $0.id = "replay-1"
+            $0.driver = "replay"
+            $0.displayName = "Replay"
+            $0.state = .ready
+            $0.capabilities = .with { $0.isSynthetic = true }
+        }
+        let selection = VPModelSelection.with { $0.instanceID = "codex-1"; $0.model = "gpt-5.6-luna" }
+        let groups = RetryModelCatalog.groups(providers: [replay, codex], currentSelection: selection)
+        #expect(groups.map(\.id) == ["codex-1"])
+        #expect(groups[0].choices.map(\.id) == ["codex-1:gpt-5.6-luna"])
+        #expect(groups[0].choices[0].isCurrent)
+    }
+
+    @Test func acpToolTitlesAndUppercasePathKeysClassifyCleanly() {
+        let root = "/Users/demo/repo"
+        let kiroWindow = toolItem("kw", "@veil/veil_window_run", server: "", args: #"{"seconds":5}"#)
+        #expect(ToolCallPresentation.category(for: kiroWindow.toolCall) == .host)
+        #expect(ToolCallPresentation.icon(for: kiroWindow.toolCall) == "gauge.with.needle")
+
+        let agyBrowser = toolItem("ab", "MCP Tool veil_browser_open", server: "", args: #"{"url":"https://swift.org"}"#)
+        #expect(ToolCallPresentation.category(for: agyBrowser.toolCall) == .browser)
+        #expect(ToolCallPresentation.browserHost(for: agyBrowser.toolCall) == "swift.org")
+
+        let agyReadUpper = toolItem("ar1", "File Packages/VeilKit/Package.swift", server: "",
+                                    args: #"{"Path":"/Users/demo/repo/Packages/VeilKit/Package.swift"}"#)
+        #expect(ToolCallPresentation.category(for: agyReadUpper.toolCall) == .read)
+        #expect(ToolCallPresentation.readFilePath(for: agyReadUpper.toolCall) == "/Users/demo/repo/Packages/VeilKit/Package.swift")
+
+        let kimiReadTitleOnly = toolItem("kr1", "Reading Apps/VeilMac/Sources/MainView.swift", server: "", args: "")
+        #expect(ToolCallPresentation.category(for: kimiReadTitleOnly.toolCall) == .read)
+        #expect(ToolCallPresentation.readFilePath(for: kimiReadTitleOnly.toolCall) == "Apps/VeilMac/Sources/MainView.swift")
+        #expect(ToolCallPresentation.label(for: kimiReadTitleOnly.toolCall, status: .completed, workspaceRoot: root)
+            .contains("MainView.swift"))
+
+        let kiroRead = toolItem("kr2", "Read File", server: "", args: #"{"path":"/Users/demo/repo/README.md"}"#)
+        #expect(ToolCallPresentation.category(for: kiroRead.toolCall) == .read)
+
+        let kimiSearch = toolItem("ks1", "Searching InspectorPanels", server: "", args: "")
+        #expect(ToolCallPresentation.category(for: kimiSearch.toolCall) == .codeSearch)
+        #expect(ToolCallPresentation.label(for: kimiSearch.toolCall, status: .completed).contains("InspectorPanels"))
+
+        let kiroFetch = toolItem("kf1", "Fetch URL", server: "", args: #"{"url":"https://developer.apple.com/documentation"}"#)
+        #expect(ToolCallPresentation.category(for: kiroFetch.toolCall) == .webFetch)
+        #expect(ToolCallPresentation.label(for: kiroFetch.toolCall, status: .completed).contains("developer.apple.com"))
+
+        let kiroExternal = toolItem("ke1", "@codegraph/codegraph_explore", server: "", args: "{}")
+        #expect(ToolCallPresentation.label(for: kiroExternal.toolCall, status: .completed) == "codegraph · codegraph_explore")
+    }
+
+    #if os(macOS)
+    @Test @MainActor func activityGroupKeepsOpenBrowserPillOnHeadingRowBelowThoughtLine() {
+        _ = NSApplication.shared
+
+        func fittedHeight<V: View>(_ view: V, width: CGFloat) -> CGFloat {
+            let controller = NSHostingController(rootView: view.frame(width: width, alignment: .leading))
+            return controller.sizeThatFits(in: CGSize(width: width, height: 1000)).height
+        }
+
+        let openTool = toolItem(
+            "b1",
+            "veil_browser_open",
+            status: .completed,
+            args: #"{"url":"https://www.xiaohongshu.com/explore"}"#
+        )
+        let navTool = toolItem(
+            "b2",
+            "veil_browser_navigate",
+            status: .completed,
+            args: #"{"url":"https://accounts.xiaohongshu.com/login"}"#
+        )
+        let longHostGroup = ActivityGroup(items: [openTool, navTool])
+        let narrowHeight = fittedHeight(
+            ActivityGroupView(longHostGroup, turnActive: false)
+                .environment(\.veilOpenBrowser, TimelineVoidAction {}),
+            width: 220
+        )
+        #expect(narrowHeight <= 28)
+
+        let liveThought = VPItem.with {
+            $0.id = "r1"
+            $0.turnID = "t1"
+            $0.kind = .reasoning
+            $0.status = .inProgress
+            $0.text = "先查看小红书搜索结果里的热点图文内容。"
+        }
+        let liveGroup = ActivityGroup(items: [openTool, liveThought])
+        let withoutPillHeight = fittedHeight(
+            ActivityGroupView(liveGroup, turnActive: true, isLiveTrailing: true)
+                .environment(\.veilToolDensity, .standard),
+            width: 310
+        )
+        let withPillHeight = fittedHeight(
+            ActivityGroupView(liveGroup, turnActive: true, isLiveTrailing: true)
+                .environment(\.veilToolDensity, .standard)
+                .environment(\.veilOpenBrowser, TimelineVoidAction {}),
+            width: 310
+        )
+        #expect(withPillHeight - withoutPillHeight <= 8)
+    }
+    #endif
+}

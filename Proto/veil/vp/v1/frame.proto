@@ -1,0 +1,196 @@
+// Veil Protocol (VP) v1 — framing and primitives. Architecture §11.
+//
+// Compatibility rules (§11.4): within a major version only add fields, ops and
+// enum values; never change existing semantics. Unknown fields are ignored and
+// unknown enum values are treated as "unknown", never as decode failures.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+option swift_prefix = "VP";
+
+message Frame {
+  oneof kind {
+    Hello hello = 1;
+    Request request = 2;
+    Response response = 3;
+    StreamOpen stream_open = 4;
+    StreamItem stream_item = 5;
+    StreamEnd stream_end = 6;
+    StreamCredit stream_credit = 7;
+    MediaFrame media_frame = 8;
+    MediaReport media_report = 9;
+    Cancel cancel = 10;
+    Ping ping = 11;
+    Pong pong = 12;
+    MediaMeta media_meta = 13;
+  }
+}
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+enum PeerKind {
+  PEER_KIND_UNSPECIFIED = 0;
+  PEER_KIND_HOST = 1;
+  PEER_KIND_MAC_APP = 2;
+  PEER_KIND_IOS_APP = 3;
+  PEER_KIND_CLI = 4;
+}
+
+// Device scope (§12.4). Ordered: a higher value includes the lower ones.
+enum Scope {
+  SCOPE_UNSPECIFIED = 0;
+  SCOPE_READ_ONLY = 1;
+  SCOPE_APPROVE = 2;
+  SCOPE_FULL = 3;
+}
+
+// First frame in each direction. The client speaks first; the host answers
+// with its own Hello. A successful handshake grants nothing by itself: every
+// call is authorized individually against `scope` (§11.3).
+message Hello {
+  ProtocolVersion version = 1;
+  PeerKind kind = 2;
+  string app_version = 3;
+  repeated string capabilities = 4;
+  // Host → client only.
+  string host_id = 5;
+  ProtocolVersion min_client_version = 6;
+  Scope scope = 7;
+  // Host → client only: set when the client is older than `min_client_version`.
+  // The connection stays up with read-only access plus an upgrade prompt.
+  bool upgrade_required = 8;
+  VeilError error = 9;
+  // Opaque per-client-install identifier, used for presence and drafts.
+  string client_instance_id = 10;
+}
+
+// One-shot call. Mutating ops carry `command_id`, the idempotency key; a retry
+// with the same key returns the original result.
+message Request {
+  uint64 id = 1;
+  string op = 2;
+  bytes payload = 3;
+  string command_id = 4;
+}
+
+message Response {
+  uint64 id = 1;
+  oneof result {
+    bytes ok = 2;
+    VeilError error = 3;
+  }
+}
+
+// Subscriptions and byte streams. Stream ids are allocated by the client.
+message StreamOpen {
+  uint64 sid = 1;
+  string op = 2;
+  bytes payload = 3;
+  // Last `seq` the client applied for this subscription; 0 means "send a snapshot".
+  uint64 resume_cursor = 4;
+  // Byte streams only: initial flow-control credit.
+  uint64 initial_credit = 5;
+}
+
+message StreamItem {
+  uint64 sid = 1;
+  uint64 seq = 2;
+  bytes payload = 3;
+}
+
+// Normal completion when `error` is absent.
+message StreamEnd {
+  uint64 sid = 1;
+  VeilError error = 2;
+}
+
+message StreamCredit {
+  uint64 sid = 1;
+  uint64 bytes = 2;
+}
+
+// Cancels an outstanding request (by request id) or closes a stream (by sid).
+message Cancel {
+  uint64 id = 1;
+  bool is_stream = 2;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+}
+
+enum MediaCodec {
+  MEDIA_CODEC_UNSPECIFIED = 0;
+  MEDIA_CODEC_H264 = 1;
+  MEDIA_CODEC_JPEG = 2;
+}
+
+message MediaFrame {
+  uint64 sid = 1;
+  int64 pts_us = 2;
+  // Bit 0: keyframe. Bit 1: codec configuration.
+  uint32 flags = 3;
+  MediaCodec codec = 4;
+  bytes payload = 5;
+}
+
+message MediaReport {
+  uint64 sid = 1;
+  int64 last_rendered_pts_us = 2;
+  uint32 backlog = 3;
+}
+
+// Timestamped side-channel metadata on the same clock as the media frames
+// (cursor position, control state for the viewer overlay). Not retransmitted.
+message MediaMeta {
+  uint64 sid = 1;
+  int64 pts_us = 2;
+  string kind = 3;
+  bytes payload = 4;
+}
+
+// Errors never carry localized text (§18.3, §19.1): a stable code, arguments
+// for the client's localized template, and suggested recovery actions.
+message VeilError {
+  string code = 1;
+  map<string, string> args = 2;
+  repeated RecoveryAction recovery = 3;
+}
+
+message RecoveryAction {
+  oneof kind {
+    RunProviderSetup run_setup = 1;
+    OpenSettings open_settings = 2;
+    Retry retry = 3;
+    OpenDocument open_doc = 4;
+    RunDoctorFix doctor_fix = 5;
+  }
+}
+
+message RunProviderSetup {
+  string instance_id = 1;
+  string driver = 2;
+}
+
+message OpenSettings {
+  string section = 1;
+}
+
+message Retry {}
+
+// A document identifier, resolved to a URL by the client. Never a URL string.
+message OpenDocument {
+  string document_id = 1;
+}
+
+message RunDoctorFix {
+  string check_id = 1;
+}

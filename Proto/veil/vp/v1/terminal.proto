@@ -1,0 +1,78 @@
+// Veil Protocol (VP) v1 — host-owned integrated terminals (WS-06, §9.5, §11.3).
+syntax = "proto3";
+
+package veil.vp.v1;
+
+option swift_prefix = "VP";
+
+message TerminalSessionInfo {
+  string terminal_id = 1;
+  string thread_id = 2;
+  string title = 3;
+  string cwd = 4;
+  string shell = 5;
+  uint32 rows = 6;
+  uint32 cols = 7;
+  bool running = 8;
+  int32 exit_code = 9;
+  int64 created_at_ms = 10;
+}
+
+// terminal.list
+message TerminalListRequest {
+  string thread_id = 1;
+}
+
+message TerminalListResponse {
+  repeated TerminalSessionInfo terminals = 1;
+}
+
+// terminal.open
+message TerminalOpenRequest {
+  string thread_id = 1;
+  string cwd = 2;
+  uint32 rows = 3;
+  uint32 cols = 4;
+  string shell = 5;
+}
+
+message TerminalOpenResponse {
+  TerminalSessionInfo terminal = 1;
+}
+
+// terminal.close
+message TerminalCloseRequest {
+  string terminal_id = 1;
+}
+
+// terminal.resize
+message TerminalResizeRequest {
+  string terminal_id = 1;
+  uint32 rows = 2;
+  uint32 cols = 3;
+}
+
+// terminal.attach (bidirectional credit-controlled byte stream)
+message TerminalAttachRequest {
+  string terminal_id = 1;
+  uint32 rows = 2;
+  uint32 cols = 3;
+}
+
+// Host -> client StreamItem payload on `terminal.attach`.
+message TerminalOutput {
+  bytes chunk = 1;
+  bool snapshot = 2;
+  bool truncated = 3;
+  bool exited = 4;
+  int32 exit_code = 5;
+  uint32 rows = 6;
+  uint32 cols = 7;
+}
+
+// Client -> host StreamItem payload on `terminal.attach`.
+message TerminalInput {
+  bytes data = 1;
+  uint32 rows = 2;
+  uint32 cols = 3;
+}

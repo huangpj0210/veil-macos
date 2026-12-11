@@ -1,0 +1,171 @@
+# Xcode project for the app targets (generate with `xcodegen generate`).
+# Libraries live in Swift packages; this file only assembles bundles.
+name: Veil
+options:
+  bundleIdPrefix: com.veildawn.veil
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+  configs:
+    Release:
+      ONLY_ACTIVE_ARCH: NO
+      ENABLE_HARDENED_RUNTIME: YES
+packages:
+  VeilKit:
+    path: Packages/VeilKit
+  VeilHostKit:
+    path: Packages/VeilHostKit
+targets:
+  VeilMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Apps/VeilMac/Sources
+      - path: Apps/VeilMac/Resources/AppIcon.icon
+        type: file
+        buildPhase: resources
+      - path: Apps/VeilMac/Resources/Localizable.xcstrings
+      - path: Apps/VeilMac/Resources/LaunchAgents/com.veildawn.veil.veild.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
+      - path: .build/browser/veil-browser.app/Contents/MacOS/veil-browser
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: executables
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/Chromium Embedded Framework.framework"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/veil-browser Helper.app"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/veil-browser Helper (Alerts).app"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/veil-browser Helper (GPU).app"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/veil-browser Helper (Plugin).app"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: ".build/browser/veil-browser.app/Contents/Frameworks/veil-browser Helper (Renderer).app"
+        type: file
+        attributes: [CodeSignOnCopy]
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+      - path: .build/browser/veil-browser.app/Contents/Resources/veil-kernel-version
+        type: file
+        buildPhase:
+          copyFiles:
+            destination: resources
+      - path: .build/browser/veil-browser.app/Contents/Resources/Licenses/CEF.txt
+        type: file
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Licenses
+      - path: .build/browser/veil-browser.app/Contents/Resources/Licenses/Chromium.html
+        type: file
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: Licenses
+    dependencies:
+      - package: VeilKit
+        product: VeilClientRuntime
+      - package: VeilKit
+        product: VeilProtocol
+      - package: VeilKit
+        product: VeilTransport
+      - package: VeilKit
+        product: VeilUI
+      - target: veild
+        copy:
+          destination: executables
+          codeSign: true
+    postBuildScripts:
+      - name: Fingerprint development host
+        path: Scripts/host-build-id.sh
+        basedOnDependencyAnalysis: false
+        shell: /bin/bash
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/veil-host-build"
+    info:
+      path: Apps/VeilMac/Info.plist
+      properties:
+        CFBundleDisplayName: Veil
+        CFBundleName: Veil
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.developer-tools
+        LSMinimumSystemVersion: "14.0"
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations: [en, zh-Hans]
+        NSHumanReadableCopyright: "© veildawn.com"
+        CFBundleURLTypes:
+          - CFBundleURLName: com.veildawn.veil.url
+            CFBundleURLSchemes: [veil]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.veildawn.veil
+        PRODUCT_NAME: Veil
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_APP_SANDBOX: NO
+  veild:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Apps/VeilHost/Sources/veild
+    dependencies:
+      - package: VeilHostKit
+        product: VeilHostServices
+      - package: VeilHostKit
+        product: VeilProviders
+    settings:
+      base:
+        PRODUCT_NAME: veild
+        PRODUCT_BUNDLE_IDENTIFIER: com.veildawn.veil.veild
+        INFOPLIST_FILE: Apps/VeilHost/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        SKIP_INSTALL: YES
+schemes:
+  VeilMac:
+    build:
+      targets:
+        VeilMac: all
+    run:
+      config: Debug

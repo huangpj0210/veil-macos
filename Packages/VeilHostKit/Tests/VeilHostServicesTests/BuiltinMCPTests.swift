@@ -1,0 +1,205 @@
+import Foundation
+import Testing
+import VeilClientRuntime
+import VeilEngine
+import VeilProtocol
+import VeilProviders
+import VeilSurfaces
+@testable import VeilHostServices
+
+struct BuiltinMCPTests {
+    @Test func libraryProjectsTheLiveCatalogForEveryAdapterWithoutStoringIt() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var configuration = fixture.configuration(others: DriverRegistry.builtInDrivers())
+        // Only tools/list is allowed. An executable marker makes the test independent
+        // of CEF, and no browser process should ever be launched.
+        let bundle = URL(fileURLWithPath: fixture.directory).appendingPathComponent("test.app")
+        let executable = bundle.appendingPathComponent("Contents/MacOS/veil-browser")
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: executable.path, withDestinationPath: "/usr/bin/false")
+        configuration.browserApp = bundle.path
+        let host = try await VeilHost.start(configuration)
+        let client = try await fixture.client()
+        let list: VPAgentLibrary = try await client.call(.environmentList, VPLibraryRequest())
+        let builtin = list.builtinMcp
+        #expect(list.servers.isEmpty && list.hasBuiltinMcp)
+        #expect(builtin.name == "veil" && builtin.available)
+        #expect(builtin.tools == HostToolCatalog.tools.map(\.name) + BrowserCatalog.tools.map(\.name))
+        let instances = await host.context.processor.read { $0.instances }
+        #expect(builtin.instanceIds == instances.keys.map(\.rawValue).sorted())
+        #expect(builtin.instanceIds.count == 11)
+        let wire = try list.serializedData()
+        #expect(wire.range(of: Data("127.0.0.1".utf8)) == nil)
+        #expect(wire.range(of: Data("Bearer".utf8)) == nil)
+        let test: VPMcpTestResult = try await client.call(.mcpTest, VPLibraryRequest.with { $0.id = builtin.name })
+        #expect(test.tools == builtin.tools.sorted())
+        #expect(await host.context.processor.read { $0.browserPages.isEmpty && $0.threads.isEmpty })
+        let changed: VPAgentLibrary = try await client.call(.mcpPut, VPLibraryRequest.with {
+            $0.server.name = "example"; $0.server.command = "/usr/bin/false"
+        })
+        #expect(changed.builtinMcp == builtin && changed.servers.count == 1)
+        let state = try #require(try host.context.store.setting(AgentLibrary.key, as: AgentLibrary.State.self))
+        #expect(try !VPAgentLibrary(serializedBytes: state.catalog).hasBuiltinMcp)
+        for op: VPOperation in [.mcpPut, .mcpDelete] {
+            do {
+                let _: VPAgentLibrary = try await client.call(op, VPLibraryRequest.with {
+                    $0.id = builtin.name; $0.revision = changed.revision; $0.server.name = "veil"; $0.server.command = "other"
+                })
+                Issue.record("modified the built-in service")
+            } catch let error as VPRemoteError { #expect(error.error.code == VPErrorCode.invalidServer) }
+        }
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func serviceWithoutKernelIsDiscoverableButOffersNoBrowserTools() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var config = fixture.configuration()
+        config.browserApp = fixture.directory + "/missing.app"
+        let host = try await VeilHost.start(config)
+        let client = try await fixture.client()
+        let list: VPAgentLibrary = try await client.call(.environmentList, VPLibraryRequest())
+        #expect(list.builtinMcp.available && list.builtinMcp.tools == HostToolCatalog.tools.map(\.name))
+        let result: VPMcpTestResult = try await client.call(.mcpTest, VPLibraryRequest.with { $0.id = "veil" })
+        #expect(result.tools == HostToolCatalog.tools.map(\.name).sorted())
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func stdioBridgePreservesIdsOmitsNotificationsAndHonorsRevocation() async throws {
+        let server = try HostMCPServer(browser: nil)
+        defer { server.stop() }
+        let endpoint = server.issue(for: nil)
+        let request = """
+        {"jsonrpc":"2.0","method":"initialize","id":"hello","params":{"protocolVersion":"2025-06-18"}}
+        {"jsonrpc":"2.0","method":"notifications/initialized"}
+        {"jsonrpc":"2.0","method":"tools/list","id":2}
+        {"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"veil_browser_pages"}}
+
+        """
+        func forward(_ url: String) async throws -> [JSONValue] {
+            let input = Pipe(), output = Pipe()
+            try input.fileHandleForWriting.write(contentsOf: Data(request.utf8))
+            try input.fileHandleForWriting.close()
+            try await MCPStdioBridge.forward(address: url, token: endpoint.token, input: input.fileHandleForReading,
+                                            output: output.fileHandleForWriting)
+            try output.fileHandleForWriting.close()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            #expect(data.range(of: Data(endpoint.token.utf8)) == nil)
+            return try data.split(separator: 10).map { try JSONValue.parse(Data($0)) }
+        }
+        let messages = try await forward(endpoint.url)
+        #expect(messages.compactMap { $0["id"]?.idString } == ["hello", "2", "3"])
+        #expect(messages.first?["result"]?["serverInfo"]?["name"]?.string == "veil")
+        #expect(messages.last?["error"]?["code"]?.int == -32601)
+        await #expect(throws: MCPStdioBridge.Failure.configuration) { try await forward("http://example.org/mcp") }
+        server.revoke(endpoint.token)
+        let revoked = try await forward(endpoint.url)
+        #expect(revoked.isEmpty)
+    }
+
+    @Test func serverValidatesExactPathHostAndOrigin() async throws {
+        let server = try HostMCPServer(browser: nil)
+        defer { server.stop() }
+        let endpoint = server.issue(for: nil)
+        defer { server.revoke(endpoint.token) }
+
+        func send(path: String, host: String, origin: String? = nil) async throws -> Int {
+            let url = URL(string: endpoint.url.replacingOccurrences(of: "/mcp", with: path))!
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(endpoint.token)", forHTTPHeaderField: "Authorization")
+            request.setValue(host, forHTTPHeaderField: "Host")
+            if let origin { request.setValue(origin, forHTTPHeaderField: "Origin") }
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data(#"{"jsonrpc":"2.0","method":"ping","id":1}"#.utf8)
+            let config = URLSessionConfiguration.ephemeral
+            config.connectionProxyDictionary = [:]
+            let (_, response) = try await URLSession(configuration: config).data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode ?? 0
+        }
+
+        let port = URL(string: endpoint.url)!.port!
+        #expect(try await send(path: "/mcp", host: "127.0.0.1:\(port)") == 200)
+        #expect(try await send(path: "/mcp/extra", host: "127.0.0.1:\(port)") == 404)
+        #expect(try await send(path: "/mcp", host: "evil.example:\(port)") == 403)
+        #expect(try await send(path: "/mcp", host: "127.0.0.1:\(port)", origin: "https://evil.example") == 403)
+        #expect(try await send(path: "/mcp", host: "127.0.0.1:\(port)", origin: "http://127.0.0.1:\(port)") == 200)
+    }
+
+    @Test func videoCapabilitiesTailorInitializeGuidanceAndEncodeVideoResources() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var config = fixture.configuration()
+        let bundle = URL(fileURLWithPath: fixture.directory).appendingPathComponent("test.app")
+        let executable = bundle.appendingPathComponent("Contents/MacOS/veil-browser")
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: executable.path, withDestinationPath: "/usr/bin/false")
+        config.browserApp = bundle.path
+
+        let host = try await VeilHost.start(config)
+        let mcp = try #require(host.context.mcp)
+        let thread = ThreadID.make()
+
+        let initReq: JSON = ["jsonrpc": "2.0", "method": "initialize", "id": 1, "params": ["protocolVersion": "2025-06-18"]]
+        let fileClient = HostMCPServer.Client(thread: thread, videoInput: true, inlineVideoResource: false)
+        let fileInitRaw = await HostMCPServer.respond(initReq, client: fileClient, browser: host.context.browser, hostTools: nil)
+        let fileInit = try #require(fileInitRaw)
+        #expect(fileInit["result"]?["capabilities"]?["resources"] != nil)
+        let fileInstructions = fileInit["result"]?["instructions"]?.string ?? ""
+        #expect(fileInstructions.contains("read_file"))
+
+        let inlineClient = HostMCPServer.Client(thread: thread, videoInput: true, inlineVideoResource: true)
+        let inlineInitRaw = await HostMCPServer.respond(initReq, client: inlineClient, browser: host.context.browser, hostTools: nil)
+        let inlineInit = try #require(inlineInitRaw)
+        let inlineInstructions = inlineInit["result"]?["instructions"]?.string ?? ""
+        #expect(inlineInstructions.contains("video/mp4"))
+
+        let textClient = HostMCPServer.Client(thread: thread, videoInput: false, inlineVideoResource: false)
+        let textInitRaw = await HostMCPServer.respond(initReq, client: textClient, browser: host.context.browser, hostTools: nil)
+        let textInit = try #require(textInitRaw)
+        let textInstructions = textInit["result"]?["instructions"]?.string ?? ""
+        #expect(!textInstructions.contains("Video watching:"))
+
+        let outcome = BrowserToolResult(
+            ["ok": true, "path": "/tmp/demo.mp4"],
+            resource: BrowserToolResult.EmbeddedResource(uri: "veil://browser/recordings/demo.mp4", mimeType: "video/mp4", data: Data("ftyp".utf8))
+        )
+        let encoded = HostMCPServer.content(outcome)
+        let blocks = encoded["content"]?.array ?? []
+        let resourceBlock = blocks.first { $0["type"]?.string == "resource" }
+        #expect(resourceBlock != nil)
+        #expect(resourceBlock?["resource"]?["uri"]?.string == "veil://browser/recordings/demo.mp4")
+        #expect(resourceBlock?["resource"]?["mimeType"]?.string == "video/mp4")
+        #expect(resourceBlock?["resource"]?["blob"]?.string == Data("ftyp".utf8).base64EncodedString())
+
+        // Thread-scoped resources/list and resources/read refuse unauthorized URIs.
+        let otherThread = ThreadID.make()
+        let clip = BrowserVideoClip(
+            id: "rec-1", threadID: thread, surfaceID: SurfaceID.make(), pageLabel: "p1",
+            path: fixture.directory + "/missing.mp4", width: 640, height: 480, fps: 15, frames: 10, durationMs: 600, bytes: 100
+        )
+        let listRaw = await HostMCPServer.respond(
+            ["jsonrpc": "2.0", "method": "resources/list", "id": 2],
+            client: HostMCPServer.Client(thread: otherThread, videoInput: true, inlineVideoResource: true),
+            browser: host.context.browser,
+            hostTools: nil
+        )
+        let listResp = try #require(listRaw)
+        #expect(listResp["result"]?["resources"]?.array?.isEmpty == true)
+
+        let readOtherRaw = await HostMCPServer.respond(
+            ["jsonrpc": "2.0", "method": "resources/read", "id": 3, "params": ["uri": JSON(clip.uri)]],
+            client: HostMCPServer.Client(thread: otherThread, videoInput: true, inlineVideoResource: true),
+            browser: host.context.browser,
+            hostTools: nil
+        )
+        let readOther = try #require(readOtherRaw)
+        #expect(readOther["error"]?["code"]?.int == -32602)
+
+        _ = mcp
+        await host.shutdown()
+    }
+}

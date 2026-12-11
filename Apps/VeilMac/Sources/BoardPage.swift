@@ -1,0 +1,258 @@
+import SwiftUI
+import VeilClientRuntime
+import VeilProtocol
+import VeilUI
+
+/// MA-02: every thread across projects in four columns. Cards show the agent,
+/// model, how long the turn ran, what changed and what is waiting; requests
+/// can be answered on the card itself.
+struct BoardPage: View {
+    @Environment(HostStore.self) private var host
+    @State private var done: [VPThreadSummary] = []
+    @AppStorage("board.project") private var projectFilter = ""
+
+    private var columns: [BoardColumn: [VPThreadSummary]] {
+        let active = Array(host.shell.threads.values)
+        let finished = done.filter { host.shell.threads[$0.id] == nil }
+        return BoardColumn.arrange((active + finished).filter { projectFilter.isEmpty || $0.projectID == projectFilter })
+    }
+
+    private static let gutter: CGFloat = 16
+    private static let columnGap: CGFloat = 12
+    // Allow all four lanes to narrow before resorting to horizontal scrolling.
+    private static let minimumWidth: CGFloat = {
+        let count = CGFloat(BoardColumn.allCases.count)
+        return count * 216 + (count - 1) * columnGap + 2 * gutter
+    }()
+
+    /// Changes when threads enter or leave the active set, e.g. marked done.
+    private var membership: String { host.shell.threads.keys.sorted().joined(separator: ",") }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TopBar {
+                GlobalPageTitle(image: Image(systemName: "rectangle.split.3x1"), title: "board.title")
+            } trailing: {
+                projectMenu
+            }
+            // Columns share the width; below the minimum the board scrolls sideways.
+            GeometryReader { geometry in
+                let groups = columns
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: Self.columnGap) {
+                        ForEach(BoardColumn.allCases) { column in
+                            BoardColumnView(column: column, threads: groups[column] ?? [])
+                        }
+                    }
+                    .padding(.horizontal, Self.gutter)
+                    .padding(.top, 12)
+                    .padding(.bottom, Self.gutter)
+                    .frame(width: max(geometry.size.width, Self.minimumWidth), height: geometry.size.height, alignment: .top)
+                }
+                .scrollIndicators(.automatic)
+            }
+        }
+        .onAppear(perform: clearStaleProjectFilter)
+        .onChange(of: host.shell.projects.keys.sorted()) { clearStaleProjectFilter() }
+        .onChange(of: host.shell.hasSnapshot) { clearStaleProjectFilter() }
+        .task(id: "\(host.connection)-\(membership)-\(host.shell.projects.keys.sorted().joined(separator: ","))") {
+            if host.connection == .connected { await loadDone() }
+        }
+    }
+
+    private func clearStaleProjectFilter() {
+        if !projectFilter.isEmpty, host.shell.hasSnapshot, host.shell.projects[projectFilter] == nil {
+            projectFilter = ""
+        }
+    }
+
+    private func loadDone() async {
+        let response: VPThreadListResponse? = try? await host.request(.threadList, VPThreadListRequest.with {
+            $0.group = .done
+            $0.limit = 50
+        })
+        if let response { done = response.threads }
+    }
+
+    private var projectMenu: some View {
+        let projects = host.shell.projects.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return Menu {
+            Picker(selection: $projectFilter) {
+                Text("board.project.all").tag("")
+                ForEach(projects, id: \.id) { project in Text(verbatim: project.name).tag(project.id) }
+            } label: { EmptyView() }
+            .pickerStyle(.inline)
+        } label: {
+            Chip(icon: projectFilter.isEmpty ? "square.stack" : "folder",
+                 text: host.shell.projects[projectFilter]?.name ?? String(localized: "board.project.all"))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 320, alignment: .trailing)
+        .help(host.shell.projects[projectFilter].map { Text(verbatim: $0.name) } ?? Text("board.project"))
+    }
+}
+
+struct BoardColumnView: View {
+    let column: BoardColumn
+    let threads: [VPThreadSummary]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(tint).frame(width: 7, height: 7)
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(VeilTheme.primaryText)
+                Spacer(minLength: 0)
+                Text(verbatim: "\(threads.count)").font(.system(size: 12).monospacedDigit()).foregroundStyle(VeilTheme.secondaryText)
+            }
+            .frame(height: 28)
+            .padding(.horizontal, 8)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if threads.isEmpty {
+                        Text(empty).font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    ForEach(threads, id: \.id) { thread in BoardCard(thread: thread) }
+                }
+                .padding(.bottom, 8)
+            }
+            .scrollIndicators(.automatic)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(VeilTheme.sidebar, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+    }
+
+    private var title: LocalizedStringKey {
+        switch column {
+        case .needsYou: "board.column.needs_you"
+        case .inProgress: "board.column.in_progress"
+        case .review: "board.column.review"
+        case .done: "board.column.done"
+        }
+    }
+
+    private var empty: LocalizedStringKey {
+        switch column {
+        case .needsYou: "board.empty.needs_you"
+        case .inProgress: "board.empty.in_progress"
+        case .review: "board.empty.review"
+        case .done: "board.empty.done"
+        }
+    }
+
+    private var tint: Color {
+        switch column {
+        case .needsYou: VeilTheme.warning
+        case .inProgress: VeilTheme.badge
+        case .review: .purple
+        case .done: VeilTheme.added
+        }
+    }
+}
+
+struct BoardCard: View {
+    @Environment(HostStore.self) private var host
+    @Environment(WindowModel.self) private var window
+    let thread: VPThreadSummary
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { window.go(.thread(thread.id)) } label: { summary }
+                .buttonStyle(.plain)
+            if thread.pendingRequests > 0, let request = host.threadStore(for: thread.id).openRequests.first {
+                RequestCard(
+                    request,
+                    draft: host.requestDrafts.draft(for: request),
+                    compact: true,
+                    onOpenThread: {
+                        window.go(.thread(thread.id))
+                        if request.kind == .browserHandoff {
+                            window.presentBrowser(surfaceID: nil, for: thread.id)
+                        }
+                    },
+                    respondAsync: { decision in await host.respond(request: request.id, decision: decision) }
+                )
+            }
+        }
+        .padding(12)
+        .background(VeilTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(hovering ? VeilTheme.secondaryText : VeilTheme.border))
+        .onHover { hovering = $0 }
+        .contextMenu { ThreadActions(thread: thread) }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: VeilLabels.title(thread)).font(.system(size: 13, weight: .medium)).foregroundStyle(VeilTheme.primaryText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 4)
+                if thread.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(VeilTheme.tertiaryText) }
+            }
+            StatusBadge(thread.status)
+            VStack(alignment: .leading, spacing: 3) {
+                if let place { line(icon: thread.workspaceMode == .worktree ? "arrow.triangle.branch" : "folder", text: place) }
+                let selectedProvider = host.shell.providers[thread.selection.instanceID]
+                let agentName = selectedProvider.map(VeilLabels.instance) ?? VeilLabels.driver(thread.driver)
+                line(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, thread.selection.model].filter { !$0.isEmpty }.joined(separator: " · "))
+            }
+            HStack(spacing: 10) {
+                if thread.turnStartedAtMs > 0 {
+                    if thread.status.isActive && thread.turnCompletedAtMs == 0 {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in elapsed(context.date) }
+                    } else {
+                        elapsed(Date())
+                    }
+                }
+                Spacer(minLength: 0)
+                if thread.changeStats.files > 0 {
+                    Text("board.files \(Int(thread.changeStats.files))").font(.system(size: 11.5)).foregroundStyle(VeilTheme.secondaryText)
+                    ChangeCounts(additions: Int(thread.changeStats.additions), deletions: Int(thread.changeStats.deletions))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var place: String? {
+        let name = host.shell.projects[thread.projectID]?.name
+        let parts = [name, thread.branch.isEmpty ? nil : thread.branch].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// A symbol and a line of text; `agent` shows that agent's mark instead.
+    private func line(icon: String = "", agent: String? = nil, text: String) -> some View {
+        HStack(spacing: 6) {
+            Group {
+                if let agent { AgentLogo(agent, size: 11) } else { Image(systemName: icon).font(.system(size: 10)) }
+            }
+            .foregroundStyle(VeilTheme.tertiaryText)
+            .frame(width: 14)
+            Text(verbatim: text).font(.system(size: 11.5)).foregroundStyle(VeilTheme.secondaryText).lineLimit(1).truncationMode(.middle)
+        }
+    }
+
+    @ViewBuilder private func elapsed(_ now: Date) -> some View {
+        if let duration = thread.turnDuration(now: now) {
+            Label {
+                Text(verbatim: duration.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .narrow, maximumUnitCount: 2)))
+            } icon: {
+                Image(systemName: "timer")
+            }
+            .font(.system(size: 11.5).monospacedDigit())
+            .foregroundStyle(VeilTheme.secondaryText)
+            .labelStyle(.titleAndIcon)
+            .help(Text("board.elapsed"))
+        }
+    }
+}

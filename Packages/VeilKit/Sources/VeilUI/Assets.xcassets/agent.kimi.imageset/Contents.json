@@ -1,0 +1,23 @@
+{
+  "info": {
+    "author": "xcode",
+    "version": 1
+  },
+  "images": [
+    {
+      "filename": "agent.kimi.png",
+      "idiom": "universal",
+      "scale": "1x"
+    },
+    {
+      "filename": "agent.kimi@2x.png",
+      "idiom": "universal",
+      "scale": "2x"
+    },
+    {
+      "filename": "agent.kimi@3x.png",
+      "idiom": "universal",
+      "scale": "3x"
+    }
+  ]
+}

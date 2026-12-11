@@ -1,0 +1,799 @@
+import Foundation
+import VeilEngine
+import VeilProtocol
+import VeilProviders
+import VeilSurfaces
+import VeilSystem
+
+/// Built-in host collaboration, wait, execution-window, share, task-DAG, and
+/// one-shot secret MCP tools (`architecture §8.6`).
+public enum HostToolCatalog {
+    public struct Tool: Sendable {
+        public var name: String
+        public var description: String
+        public var schema: JSON
+        public var readOnly: Bool
+
+        public init(name: String, description: String, schema: JSON, readOnly: Bool) {
+            self.name = name
+            self.description = description
+            self.schema = schema
+            self.readOnly = readOnly
+        }
+    }
+
+    public static let guide = """
+    Veil host tools:
+    - Read earlier or referenced thread history on demand: veil_thread_read.
+    - Wait without polling: veil_wait_start (exec/reply/task/board), veil_wait_list, veil_wait_cancel, veil_wait_transfer.
+    - Schedule heavy compiles/tests or exclusive benchmarks: veil_window_run (kind=heavy|quiet).
+    - Post interactive cards/approvals to Mac & iPhone inbox: veil_share, veil_share_show.
+    - Coordinate dependent tasks with exclusive claims & lane slots: veil_task_create, veil_task_list, veil_task_update, veil_task_slots.
+    - Schedule future or recurring automated prompts (ChatGPT-style Scheduled Tasks): veil_schedule_create, veil_schedule_list, veil_schedule_update, veil_schedule_delete.
+    - Run a single command with an approved secret without seeing the secret value: veil_secret_exec.
+    """
+
+    private static func obj(_ properties: [String: JSON], required: [String] = []) -> JSON {
+        ["type": "object", "properties": .object(properties), "required": .array(required.map { JSON.string($0) }), "additionalProperties": false]
+    }
+
+    public static let tools: [Tool] = [
+        Tool(
+            name: "veil_thread_read",
+            description: "Read earlier or omitted timeline entries from this thread, an ancestor/child/forked thread, or a thread referenced with @thread.",
+            schema: obj([
+                "thread_id": ["type": "string", "description": "Target thread ID (defaults to the current thread)."],
+                "after_ordinal": ["type": "integer", "description": "Only return entries strictly after this item ordinal."],
+                "before_ordinal": ["type": "integer", "description": "Only return entries strictly before this item ordinal (for paging backward)."],
+                "query": ["type": "string", "description": "Optional case-insensitive substring filter over text, commands, or file paths."],
+                "limit": ["type": "integer", "description": "Max entries to return (1-40, default 20)."],
+            ]),
+            readOnly: true
+        ),
+        Tool(
+            name: "veil_wait_start",
+            description: "Wait asynchronously for a slow command (exec), other threads (reply), a task (task), or a lane (board) without polling. Fast commands under 8s return inline.",
+            schema: obj([
+                "kind": ["type": "string", "enum": ["exec", "reply", "task", "board"]],
+                "command": ["type": "string", "description": "Shell command for kind=exec."],
+                "targets": ["type": "array", "items": ["type": "string"], "description": "Thread IDs for kind=reply."],
+                "task_id": ["type": "string", "description": "Task ID for kind=task."],
+                "lane_id": ["type": "string", "description": "Lane task ID for kind=board."],
+                "done_count": ["type": "integer", "description": "Number of newly done tasks for kind=board."],
+                "timeout_seconds": ["type": "integer"],
+                "wall_timeout_seconds": ["type": "integer"],
+                "label": ["type": "string"],
+            ], required: ["kind"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_wait_list",
+            description: "List active (or all) async wait jobs for this thread.",
+            schema: obj(["all": ["type": "boolean"]]),
+            readOnly: true
+        ),
+        Tool(
+            name: "veil_wait_cancel",
+            description: "Cancel a running wait job without waking the thread.",
+            schema: obj(["job_id": ["type": "string"]], required: ["job_id"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_wait_transfer",
+            description: "Transfer a running wait job to another thread without restarting it.",
+            schema: obj(["job_id": ["type": "string"], "target_thread_id": ["type": "string"]], required: ["job_id", "target_thread_id"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_window_run",
+            description: "Run a build/test in a concurrency-limited heavy window or an exclusive quiet benchmark window.",
+            schema: obj([
+                "kind": ["type": "string", "enum": ["heavy", "quiet"]],
+                "command": ["type": "string"],
+                "label": ["type": "string"],
+                "wait": ["type": "boolean", "description": "Wait for a slot (default true). When false, returns busy=true immediately if saturated."],
+                "max_seconds": ["type": "integer"],
+            ], required: ["kind", "command"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_share",
+            description: "Send an interactive review card (markdown, metrics, choices, yes/no, attachment, localhost preview) to the user's inbox.",
+            schema: obj([
+                "title": ["type": "string"],
+                "key": ["type": "string", "description": "Optional deduplication key to update an existing open card."],
+                "markdown": ["type": "string", "description": "Convenience single markdown block."],
+                "blocks": ["type": "array", "items": ["type": "object"], "description": "Allowlisted ShareBlock JSON objects."],
+                "wait": ["type": "boolean", "description": "Wait for the user's answer (default false)."],
+                "timeout_seconds": ["type": "integer"],
+            ], required: ["title"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_share_show",
+            description: "Read a previously shared card and any persisted user answer by share_id.",
+            schema: obj(["share_id": ["type": "string"]], required: ["share_id"]),
+            readOnly: true
+        ),
+        Tool(
+            name: "veil_task_create",
+            description: "Create a task in the host task board, optionally under a parent lane and blocked by prerequisite task IDs.",
+            schema: obj([
+                "title": ["type": "string"],
+                "body": ["type": "string"],
+                "parent_id": ["type": "string"],
+                "priority": ["type": "string", "enum": ["low", "normal", "high", "urgent"]],
+                "blocked_by": ["type": "array", "items": ["type": "string"]],
+                "labels": ["type": "array", "items": ["type": "string"]],
+            ], required: ["title"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_task_list",
+            description: "List tasks on the host task board, optionally filtered by parent lane or ready-to-claim status.",
+            schema: obj([
+                "parent_id": ["type": "string"],
+                "ready_only": ["type": "boolean"],
+                "include_finished": ["type": "boolean"],
+            ]),
+            readOnly: true
+        ),
+        Tool(
+            name: "veil_task_update",
+            description: "Claim, update status, append notes, set owner_status, or link commits on a task.",
+            schema: obj([
+                "task_id": ["type": "string"],
+                "status": ["type": "string", "enum": ["open", "in_progress", "blocked", "done", "canceled"]],
+                "claim": ["type": "boolean"],
+                "force_takeover": ["type": "boolean"],
+                "release_claim": ["type": "boolean"],
+                "note": ["type": "string"],
+                "owner_status": ["type": "string"],
+                "blocked_by": ["type": "array", "items": ["type": "string"]],
+                "body": ["type": "string"],
+                "priority": ["type": "string", "enum": ["low", "normal", "high", "urgent"]],
+                "link_commit": ["type": "string"],
+            ], required: ["task_id"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_task_slots",
+            description: "Configure or preview auto-filling worker concurrency slots for a lane task.",
+            schema: obj([
+                "lane_id": ["type": "string"],
+                "limit": ["type": "integer"],
+                "driver": ["type": "string"],
+                "model": ["type": "string"],
+                "effort": ["type": "string"],
+                "preview": ["type": "boolean"],
+            ], required: ["lane_id", "limit"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_secret_exec",
+            description: "Run one command with a stored secret injected into an environment variable or 0600 file after explicit user approval. The secret value is never returned.",
+            schema: obj([
+                "secret_name": ["type": "string"],
+                "env_var": ["type": "string"],
+                "command": ["type": "string"],
+                "as_file": ["type": "boolean"],
+            ], required: ["secret_name", "env_var", "command"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_schedule_create",
+            description: "Create a scheduled or recurring task (like ChatGPT Scheduled Tasks) that runs instructions automatically at a specified time or cadence.",
+            schema: obj([
+                "name": ["type": "string", "description": "Short descriptive title for the scheduled task."],
+                "instructions": ["type": "string", "description": "Standing prompt/instructions to run automatically when the schedule triggers."],
+                "frequency": ["type": "string", "enum": ["once", "daily", "weekly", "monthly", "annually", "custom"], "description": "Schedule cadence. Omit only when providing `rrule`."],
+                "hour": ["type": "integer", "description": "Hour of day (0-23, default 9)."],
+                "minute": ["type": "integer", "description": "Minute of hour (0-59, default 0)."],
+                "weekdays": ["type": "array", "items": ["type": "integer"], "description": "ISO-8601 weekdays: 1=Monday … 7=Sunday."],
+                "month_day": ["type": "integer", "description": "Day of month (1-31)."],
+                "month": ["type": "integer", "description": "Month of year (1-12)."],
+                "interval": ["type": "integer", "description": "Repeat every N units (1-365, for custom rules)."],
+                "unit": ["type": "string", "enum": ["day", "week", "month", "year"], "description": "Repeat unit for custom rules."],
+                "start_at": ["type": "string", "description": "ISO-8601 datetime (required for `once`, optional start anchor for recurring rules)."],
+                "end_at": ["type": "string", "description": "Optional ISO-8601 end datetime."],
+                "max_occurrences": ["type": "integer", "description": "Optional maximum run count before auto-completing."],
+                "rrule": ["type": "string", "description": "Optional RFC 5545 RRULE string (e.g. FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=9;BYMINUTE=0)."],
+                "timezone": ["type": "string", "description": "Optional IANA timezone (e.g. Asia/Shanghai)."],
+                "in_current_thread": ["type": "boolean", "description": "Link future runs to this conversation thread (default true)."],
+                "paused": ["type": "boolean", "description": "Create in paused state (default false)."],
+            ], required: ["name", "instructions"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_schedule_list",
+            description: "List scheduled and recurring tasks in the current thread or project.",
+            schema: obj([
+                "current_thread_only": ["type": "boolean"],
+                "include_completed": ["type": "boolean"],
+            ]),
+            readOnly: true
+        ),
+        Tool(
+            name: "veil_schedule_update",
+            description: "Modify the name, instructions, cadence, or active/paused status of an existing scheduled task.",
+            schema: obj([
+                "task_id": ["type": "string"],
+                "name": ["type": "string"],
+                "instructions": ["type": "string"],
+                "status": ["type": "string", "enum": ["active", "paused"]],
+                "frequency": ["type": "string", "enum": ["once", "daily", "weekly", "monthly", "annually", "custom"]],
+                "hour": ["type": "integer"],
+                "minute": ["type": "integer"],
+                "weekdays": ["type": "array", "items": ["type": "integer"]],
+                "month_day": ["type": "integer"],
+                "month": ["type": "integer"],
+                "interval": ["type": "integer"],
+                "unit": ["type": "string", "enum": ["day", "week", "month", "year"]],
+                "start_at": ["type": "string"],
+                "end_at": ["type": "string"],
+                "max_occurrences": ["type": "integer"],
+                "rrule": ["type": "string"],
+                "timezone": ["type": "string"],
+            ], required: ["task_id"]),
+            readOnly: false
+        ),
+        Tool(
+            name: "veil_schedule_delete",
+            description: "Permanently delete a scheduled task.",
+            schema: obj(["task_id": ["type": "string"]], required: ["task_id"]),
+            readOnly: false
+        ),
+    ]
+}
+
+struct HostToolResult: Sendable {
+    var json: JSON
+    var isError: Bool
+}
+
+private struct HostToolFailure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+struct HostToolDispatcher: Sendable {
+    private static let maxShareBlocks = 32
+    private static let maxShareTextBytes = 256 * 1024
+
+    let processor: CommandProcessor
+    let store: EngineStore
+    let taskBoard: TaskBoard
+    let shareInbox: ShareInbox
+    let waitManager: WaitManager
+    let executionWindows: ExecutionWindowCoordinator
+    let secretService: OneShotSecretService
+    let scheduledTasks: ScheduledTaskService
+    let environment: @Sendable (ThreadID) async throws -> [String: String]
+    let mcpPort: @Sendable () -> UInt16
+    let observer: any ProcessObserver
+
+    func call(_ name: String, arguments: JSON, thread: ThreadID) async -> HostToolResult {
+        do {
+            switch name {
+            case "veil_thread_read":
+                return try await handleThreadRead(arguments: arguments, caller: thread)
+            case "veil_wait_start":
+                return try await handleWaitStart(arguments: arguments, thread: thread)
+            case "veil_wait_list":
+                let all = arguments["all"]?.bool ?? false
+                let jobs = await waitManager.list(threadID: thread.rawValue, all: all)
+                return jsonResult(["ok": true, "jobs": .array(jobs.map(Self.encodeWaitJob))])
+            case "veil_wait_cancel":
+                guard let jobID = arguments["job_id"]?.string else { return errorResult("missing job_id") }
+                guard let job = await waitManager.get(jobID: jobID) else { return errorResult("wait job not found") }
+                guard job.ownerThreadID == thread.rawValue else { return errorResult("access denied") }
+                let cancelled = await waitManager.cancel(jobID: jobID)
+                return jsonResult(["ok": true, "cancelled": JSON(cancelled)])
+            case "veil_wait_transfer":
+                guard let jobID = arguments["job_id"]?.string,
+                      let rawTarget = arguments["target_thread_id"]?.string,
+                      let target = ThreadID(validating: rawTarget) else {
+                    return errorResult("invalid job_id or target_thread_id")
+                }
+                guard let job = await waitManager.get(jobID: jobID) else { return errorResult("wait job not found") }
+                guard job.ownerThreadID == thread.rawValue, try canAccessThread(target, from: thread) else {
+                    return errorResult("access denied")
+                }
+                let transferred = await waitManager.transfer(jobID: jobID, to: target)
+                return jsonResult(["ok": true, "transferred": JSON(transferred)])
+            case "veil_window_run":
+                return try await handleWindowRun(arguments: arguments, thread: thread)
+            case "veil_share":
+                return try await handleShare(arguments: arguments, thread: thread)
+            case "veil_share_show":
+                guard let shareID = arguments["share_id"]?.string else { return errorResult("missing share_id") }
+                guard let share = try await shareInbox.get(id: shareID) else { return errorResult("share not found") }
+                guard let owner = ThreadID(validating: share.threadID), try canAccessThread(owner, from: thread) else {
+                    return errorResult("access denied")
+                }
+                return jsonResult(["ok": true, "share": Self.encodeShare(share)])
+            case "veil_task_create":
+                return try await handleTaskCreate(arguments: arguments, thread: thread)
+            case "veil_task_list":
+                let parentID = arguments["parent_id"]?.string
+                let readyOnly = arguments["ready_only"]?.bool ?? false
+                let includeFinished = arguments["include_finished"]?.bool ?? false
+                let projectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
+                if let parentID, let parent = try await taskBoard.get(id: parentID), parent.projectID != projectID {
+                    return errorResult("access denied")
+                }
+                let tasks = try await taskBoard.list(parentID: parentID, projectID: projectID, readyOnly: readyOnly, includeFinished: includeFinished)
+                return jsonResult(["ok": true, "tasks": .array(tasks.map(Self.encodeTask))])
+            case "veil_task_update":
+                return try await handleTaskUpdate(arguments: arguments, thread: thread)
+            case "veil_task_slots":
+                return try await handleTaskSlots(arguments: arguments, thread: thread)
+            case "veil_secret_exec":
+                return try await handleSecretExec(arguments: arguments, thread: thread)
+            case "veil_schedule_create", "veil_schedule_list", "veil_schedule_update", "veil_schedule_delete":
+                return try await handleScheduleTool(name, arguments: arguments, thread: thread)
+            default:
+                return errorResult("unknown tool \(name)")
+            }
+        } catch let failure as HostToolFailure {
+            return errorResult(failure.message)
+        } catch let error as DomainError {
+            return errorResult(error.code)
+        } catch {
+            return errorResult(String(describing: error))
+        }
+    }
+
+    private func handleThreadRead(arguments: JSON, caller: ThreadID) async throws -> HostToolResult {
+        let target: ThreadID
+        if let raw = arguments["thread_id"]?.string, !raw.isEmpty {
+            guard let parsed = ThreadID(validating: raw) else { return errorResult("invalid thread_id") }
+            target = parsed
+        } else {
+            target = caller
+        }
+        guard try canAccessThread(target, from: caller) else { return errorResult("access denied") }
+
+        let afterOrdinal = arguments["after_ordinal"]?.int.flatMap { $0 >= 0 ? UInt64($0) : nil }
+        let beforeOrdinal = arguments["before_ordinal"]?.int.flatMap { $0 > 0 ? UInt64($0) : nil }
+        let query = arguments["query"]?.string
+        let limit = max(1, min(arguments["limit"]?.int ?? 20, 40))
+
+        let page = try store.readTimeline(in: target, afterOrdinal: afterOrdinal, beforeOrdinal: beforeOrdinal, query: query, limit: limit)
+        let entries: [JSON] = page.items.map { entry in
+            var dict: [String: JSON] = [
+                "ordinal": JSON(Int(clamping: entry.item.ordinal)),
+                "kind": JSON(entry.item.kind.rawValue),
+                "status": JSON(entry.item.status.rawValue),
+                "text": JSON(Handoff.neutralizeDelimiters(Handoff.clip(entry.text, 4000))),
+            ]
+            if let turnID = entry.item.turnID { dict["turn_id"] = JSON(turnID.rawValue) }
+            if let cmd = entry.item.command {
+                dict["command"] = JSON(Handoff.neutralizeDelimiters(Handoff.clip(cmd.command, 500)))
+                if let code = cmd.exitCode { dict["exit_code"] = JSON(Int(code)) }
+            }
+            if let files = entry.item.fileChanges, !files.isEmpty {
+                dict["files"] = .array(files.prefix(30).map { JSON("\($0.kind.rawValue): \(Handoff.neutralizeDelimiters($0.path))") })
+            }
+            return .object(dict)
+        }
+        var payload: [String: JSON] = [
+            "ok": true,
+            "thread_id": JSON(target.rawValue),
+            "entries": .array(entries),
+            "has_more": JSON(page.hasMore),
+        ]
+        if page.hasMore, let oldest = page.items.first?.item.ordinal {
+            payload["next_before_ordinal"] = JSON(Int(clamping: oldest))
+        }
+        return jsonResult(.object(payload))
+    }
+
+    private func canAccessThread(_ target: ThreadID, from caller: ThreadID) throws -> Bool {
+        if target == caller { return true }
+        guard try store.thread(target) != nil else { return false }
+
+        func ancestors(of start: ThreadID) throws -> Set<ThreadID> {
+            var seen: Set<ThreadID> = [start]
+            var queue: [ThreadID] = [start]
+            var result: Set<ThreadID> = []
+            while let current = queue.first, seen.count < 64 {
+                queue.removeFirst()
+                guard let record = try store.thread(current) else { continue }
+                for next in [record.parentThreadID, record.forkedFromThreadID].compactMap({ $0 }) where seen.insert(next).inserted {
+                    result.insert(next)
+                    queue.append(next)
+                }
+            }
+            return result
+        }
+
+        if try ancestors(of: caller).contains(target) { return true }
+        if try ancestors(of: target).contains(caller) { return true }
+        if try store.referencedThreads(in: caller).contains(target) { return true }
+        return false
+    }
+
+    private func handleWaitStart(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let kindRaw = arguments["kind"]?.string, let kind = WaitJobKind(rawValue: kindRaw) else {
+            return errorResult("invalid kind")
+        }
+        let timeoutSec = max(1, min(arguments["timeout_seconds"]?.int ?? 1800, 43_200))
+        let wallSec = max(timeoutSec, min(arguments["wall_timeout_seconds"]?.int ?? 43_200, 43_200))
+        let label = arguments["label"]?.string ?? ""
+
+        switch kind {
+        case .exec:
+            guard let command = arguments["command"]?.string else { return errorResult("missing command") }
+            let authorized = try await authorizeShellCommand(command, thread: thread, requestTag: "wait")
+            let outcome = try await waitManager.startExec(
+                threadID: thread, command: command, cwd: authorized.cwd, environment: authorized.env,
+                timeout: .seconds(timeoutSec), wallTimeout: .seconds(wallSec), label: label
+            )
+            switch outcome {
+            case let .finishedImmediately(exitCode, output):
+                return jsonResult(["ok": JSON(exitCode == 0), "armed": false, "exit_code": JSON(Int(exitCode)), "output": JSON(output)])
+            case let .armed(job):
+                return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
+            }
+        case .reply:
+            let targets = (arguments["targets"]?.array ?? []).compactMap { $0.string }.compactMap(ThreadID.init(validating:))
+            for target in targets {
+                guard try canAccessThread(target, from: thread) else { return errorResult("access denied") }
+            }
+            let job = try await waitManager.startReply(
+                threadID: thread, targets: targets, timeout: .seconds(timeoutSec),
+                wallTimeout: .seconds(wallSec), label: label
+            )
+            return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
+        case .task:
+            guard let taskID = arguments["task_id"]?.string else { return errorResult("missing task_id") }
+            try await assertTaskAccess(taskID, for: thread)
+            let job = try await waitManager.startTask(threadID: thread, taskID: taskID, timeout: .seconds(timeoutSec), label: label)
+            return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
+        case .board:
+            guard let laneID = arguments["lane_id"]?.string else { return errorResult("missing lane_id") }
+            try await assertTaskAccess(laneID, for: thread)
+            let doneCount = max(1, arguments["done_count"]?.int ?? 1)
+            let job = try await waitManager.startBoard(threadID: thread, laneID: laneID, doneCount: doneCount,
+                                                       timeout: .seconds(timeoutSec), label: label)
+            return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
+        }
+    }
+
+    private func handleWindowRun(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let kindRaw = arguments["kind"]?.string, let kind = ExecutionWindowKind(rawValue: kindRaw),
+              let command = arguments["command"]?.string else {
+            return errorResult("invalid kind or missing command")
+        }
+        let wait = arguments["wait"]?.bool ?? true
+        let maxSec = max(1, min(arguments["max_seconds"]?.int ?? 600, 3600))
+        let label = arguments["label"]?.string ?? command
+        let authorized = try await authorizeShellCommand(command, thread: thread, requestTag: "window")
+        let outcome = await executionWindows.run(
+            kind: kind, command: command, cwd: authorized.cwd, environment: authorized.env,
+            label: label, threadID: thread.rawValue, wait: wait, maxDuration: .seconds(maxSec), observer: observer
+        )
+        return jsonResult([
+            "ok": JSON(!outcome.busy && outcome.exitCode == 0 && !outcome.timedOut),
+            "busy": JSON(outcome.busy),
+            "exit_code": JSON(Int(outcome.exitCode)),
+            "duration_ms": JSON(Int(outcome.durationMillis)),
+            "timed_out": JSON(outcome.timedOut),
+            "output": JSON(outcome.output),
+        ])
+    }
+
+    private func handleShare(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let title = arguments["title"]?.string, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return errorResult("missing title")
+        }
+        var blocks: [ShareBlock] = []
+        if let markdown = arguments["markdown"]?.string, !markdown.isEmpty {
+            blocks.append(.markdown(text: markdown))
+        }
+        if let rawBlocks = arguments["blocks"], rawBlocks != .null {
+            let decoded = try JSONDecoder().decode([ShareBlock].self, from: rawBlocks.data())
+            blocks.append(contentsOf: decoded)
+        }
+        try await validateShareBlocks(blocks, title: title, thread: thread)
+        let record = try await shareInbox.post(threadID: thread.rawValue, key: arguments["key"]?.string, title: title, blocks: blocks)
+        let shouldWait = arguments["wait"]?.bool ?? false
+        if shouldWait {
+            let timeoutSec = max(1, min(arguments["timeout_seconds"]?.int ?? 300, 3600))
+            if let answered = await shareInbox.waitForAnswer(id: record.id, timeout: .seconds(timeoutSec)) {
+                return jsonResult(["ok": true, "answered": true, "share": Self.encodeShare(answered)])
+            }
+            return jsonResult(["ok": true, "answered": false, "timed_out": true, "share": Self.encodeShare(record)])
+        }
+        return jsonResult(["ok": true, "answered": false, "share": Self.encodeShare(record)])
+    }
+
+    private func handleTaskCreate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let title = arguments["title"]?.string else { return errorResult("missing title") }
+        let priority: TaskPriority
+        if let raw = arguments["priority"]?.string, !raw.isEmpty {
+            guard let parsed = TaskPriority(rawValue: raw) else { return errorResult("invalid priority") }
+            priority = parsed
+        } else {
+            priority = .normal
+        }
+        let blockedBy = (arguments["blocked_by"]?.array ?? []).compactMap(\.string)
+        let parentID = arguments["parent_id"]?.string
+        let projectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
+        if let parentID {
+            guard let parent = try await taskBoard.get(id: parentID), parent.projectID == projectID else {
+                return errorResult("access denied")
+            }
+        }
+        for depID in blockedBy {
+            guard let dep = try await taskBoard.get(id: depID), dep.projectID == projectID else {
+                return errorResult("access denied")
+            }
+        }
+        let labels = (arguments["labels"]?.array ?? []).compactMap(\.string)
+        let record = try await taskBoard.create(
+            title: title, body: arguments["body"]?.string ?? "",
+            parentID: parentID, projectID: projectID,
+            priority: priority, blockedBy: blockedBy, labels: labels
+        )
+        return jsonResult(["ok": true, "task": Self.encodeTask(record)])
+    }
+
+    private func handleTaskUpdate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let taskID = arguments["task_id"]?.string else { return errorResult("missing task_id") }
+        try await assertTaskAccess(taskID, for: thread)
+        let status: TaskStatus?
+        if let raw = arguments["status"]?.string, !raw.isEmpty {
+            guard let parsed = TaskStatus(rawValue: raw) else { return errorResult("invalid status") }
+            status = parsed
+        } else {
+            status = nil
+        }
+        let priority: TaskPriority?
+        if let raw = arguments["priority"]?.string, !raw.isEmpty {
+            guard let parsed = TaskPriority(rawValue: raw) else { return errorResult("invalid priority") }
+            priority = parsed
+        } else {
+            priority = nil
+        }
+        let blockedBy = arguments["blocked_by"]?.array.map { $0.compactMap(\.string) }
+        if let blockedBy {
+            for depID in blockedBy { try await assertTaskAccess(depID, for: thread) }
+        }
+        let record = try await taskBoard.update(
+            id: taskID, actor: thread.rawValue, status: status, claim: arguments["claim"]?.bool,
+            forceTakeover: arguments["force_takeover"]?.bool ?? false,
+            releaseClaim: arguments["release_claim"]?.bool ?? false,
+            note: arguments["note"]?.string, ownerStatus: arguments["owner_status"]?.string,
+            blockedBy: blockedBy, body: arguments["body"]?.string, priority: priority,
+            linkThread: thread.rawValue, linkCommit: arguments["link_commit"]?.string
+        )
+        return jsonResult(["ok": true, "task": Self.encodeTask(record)])
+    }
+
+    private func handleTaskSlots(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let laneID = arguments["lane_id"]?.string, let limit = arguments["limit"]?.int else {
+            return errorResult("missing lane_id or limit")
+        }
+        try await assertTaskAccess(laneID, for: thread)
+        let result = try await taskBoard.configureSlots(
+            laneID: laneID, limit: limit, driver: arguments["driver"]?.string,
+            model: arguments["model"]?.string, effort: arguments["effort"]?.string,
+            preview: arguments["preview"]?.bool ?? false
+        )
+        return jsonResult([
+            "ok": true,
+            "lane_id": JSON(result.config.laneID),
+            "limit": JSON(result.config.limit),
+            "active_count": JSON(result.activeCount),
+            "ready_to_start": .array(result.readyToStart.map(Self.encodeTask)),
+        ])
+    }
+
+    private func handleSecretExec(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let name = arguments["secret_name"]?.string,
+              let envVar = arguments["env_var"]?.string,
+              let command = arguments["command"]?.string else {
+            return errorResult("missing secret_name, env_var, or command")
+        }
+        let context = try await validateShellGuardrails(command, thread: thread)
+        let env = try await environment(thread)
+        let outcome = try await secretService.execute(
+            threadID: thread, secretName: name, envVar: envVar,
+            asFile: arguments["as_file"]?.bool ?? false, command: command,
+            cwd: context.cwd, environment: env, observer: observer
+        )
+        return jsonResult([
+            "ok": JSON(outcome.ok),
+            "denied": JSON(outcome.denied),
+            "exit_code": outcome.exitCode.map { JSON(Int($0)) } ?? .null,
+            "output": JSON(outcome.output),
+        ])
+    }
+
+    private func validateShellGuardrails(_ command: String, thread: ThreadID) async throws -> (cwd: String?, mode: RuntimeMode) {
+        let snapshot = await processor.read { state -> (ThreadRecord?, GuardrailPolicy?, GuardrailPolicy?, RuntimeMode?) in
+            let record = state.threads[thread]
+            let project = record?.projectID.flatMap { state.projects[$0] }
+            let effectiveMode = record.map { rec in
+                let sessionInstance = rec.activeSessionID.flatMap { state.sessions[$0]?.instanceID }
+                let instance = state.instances[sessionInstance ?? rec.selection.instance]
+                return instance?.capabilities.effectiveMode(rec.runtimeMode) ?? .supervised
+            }
+            return (record, state.config.globalGuardrails, project?.guardrails, effectiveMode)
+        }
+        guard let record = snapshot.0 else { throw DomainError(VPErrorCode.threadNotFound, ["thread": thread.rawValue]) }
+        let cwd = record.workspace.path
+        if record.workspaceMode == .main, BranchGuard.switchesBranch(command: command) {
+            throw HostToolFailure("branch_guard_blocked: Switching branches on the shared main checkout is blocked.")
+        }
+        let rules = CommandGuardrails.effectiveRules(global: snapshot.1, project: snapshot.2)
+        if let hit = CommandGuardrails.evaluate(command: command, cwd: cwd, workspaceMode: record.workspaceMode, rules: rules) {
+            throw HostToolFailure("guardrail_blocked (\(hit.ruleID)): \(hit.guidance)")
+        }
+        return (cwd, snapshot.3 ?? .supervised)
+    }
+
+    private func authorizeShellCommand(_ command: String, thread: ThreadID, requestTag: String,
+                                       approvalTimeout: Duration = .seconds(300)) async throws -> (cwd: String?, env: [String: String]) {
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw HostToolFailure("missing command")
+        }
+        let context = try await validateShellGuardrails(command, thread: thread)
+        if context.mode != .fullAccess {
+            let sub = processor.bus.subscribe()
+            defer { processor.bus.unsubscribe(sub.id) }
+            let receipt = try await processor.submit(.openHostRequest(
+                threadID: thread,
+                nativeID: "\(requestTag)-\(UUID().uuidString)",
+                kind: .commandApproval,
+                command: command,
+                cwd: context.cwd,
+                reason: "",
+                paths: []
+            ), origin: .agent(thread))
+            guard case let .request(requestID) = receipt.result else {
+                throw DomainError(VPErrorCode.hostInternal)
+            }
+            let decision = await waitForHostDecision(requestID: requestID, stream: sub.stream, timeout: approvalTimeout)
+            if decision == nil {
+                _ = try? await processor.submit(
+                    .respondToRequest(requestID: requestID, decision: RequestDecision(kind: .cancel), signatureVerified: false),
+                    origin: .system
+                )
+            }
+            guard decision == .accept || decision == .acceptForSession else {
+                throw HostToolFailure("command_denied")
+            }
+        }
+        let env = try await environment(thread)
+        return (context.cwd, env)
+    }
+
+    private func waitForHostDecision(requestID: RequestID, stream: AsyncStream<CommitNotification>, timeout: Duration) async -> DecisionKind? {
+        let already = await processor.read { state -> DecisionKind? in
+            guard let req = state.requests[requestID], req.status != .open else { return nil }
+            return req.resolution?.decision.kind
+        }
+        if let already { return already }
+        return await withTaskGroup(of: DecisionKind?.self) { group in
+            group.addTask {
+                for await note in stream {
+                    for event in note.events {
+                        if case let .request(record) = event.payload, record.id == requestID, record.status != .open {
+                            return record.resolution?.decision.kind
+                        }
+                    }
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func assertTaskAccess(_ taskID: String, for thread: ThreadID) async throws {
+        let callerProjectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
+        guard let task = try await taskBoard.get(id: taskID) else {
+            throw DomainError(VPErrorCode.taskNotFound, ["task": taskID])
+        }
+        guard task.projectID == callerProjectID else {
+            throw HostToolFailure("access denied")
+        }
+    }
+
+    private func validateShareBlocks(_ blocks: [ShareBlock], title: String, thread: ThreadID) async throws {
+        guard blocks.count <= Self.maxShareBlocks else {
+            throw HostToolFailure("too many share blocks (max \(Self.maxShareBlocks))")
+        }
+        var totalBytes = title.utf8.count
+        let workspace = await processor.read { $0.threads[thread]?.workspace.path }
+        let canonicalWorkspace = workspace.flatMap { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+        let blockedPort = Int(mcpPort())
+        for block in blocks {
+            switch block {
+            case let .markdown(text):
+                totalBytes += text.utf8.count
+            case let .metrics(_, items):
+                for item in items {
+                    totalBytes += item.label.utf8.count + item.value.utf8.count + (item.delta?.utf8.count ?? 0)
+                }
+            case let .choices(_, prompt, options, _):
+                totalBytes += prompt.utf8.count + options.reduce(0) { $0 + $1.utf8.count }
+            case let .yesNo(_, prompt, yes, no):
+                totalBytes += prompt.utf8.count + yes.utf8.count + no.utf8.count
+            case let .attachment(path, _, caption):
+                totalBytes += path.utf8.count + (caption?.utf8.count ?? 0)
+                guard let root = canonicalWorkspace, !path.isEmpty else {
+                    throw HostToolFailure("invalid attachment path")
+                }
+                let candidate = path.hasPrefix("/") ? path : (root as NSString).appendingPathComponent(path)
+                let resolved = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                guard resolved == root || resolved.hasPrefix(prefix) else {
+                    throw HostToolFailure("attachment path escapes thread workspace")
+                }
+            case let .localhostPreview(port, path, blockTitle):
+                totalBytes += (path?.utf8.count ?? 0) + (blockTitle?.utf8.count ?? 0)
+                guard (1024...65535).contains(port), port != blockedPort else {
+                    throw HostToolFailure("invalid localhostPreview port")
+                }
+            }
+            guard totalBytes <= Self.maxShareTextBytes else {
+                throw HostToolFailure("share payload exceeds size limit")
+            }
+        }
+    }
+
+    private func jsonResult(_ payload: JSON) -> HostToolResult {
+        HostToolResult(json: payload, isError: false)
+    }
+
+    private func errorResult(_ message: String) -> HostToolResult {
+        HostToolResult(json: ["ok": false, "error": JSON(message)], isError: true)
+    }
+
+    static func encodeWaitJob(_ job: WaitJobRecord) -> JSON {
+        [
+            "id": JSON(job.id),
+            "kind": JSON(job.kind.rawValue),
+            "owner_thread_id": JSON(job.ownerThreadID),
+            "label": JSON(job.label),
+            "state": JSON(job.state.rawValue),
+            "exit_code": job.exitCode.map { JSON(Int($0)) } ?? .null,
+            "summary": job.summary.map(JSON.string) ?? .null,
+        ]
+    }
+
+    static func encodeShare(_ share: ShareRecord) -> JSON {
+        [
+            "id": JSON(share.id),
+            "thread_id": JSON(share.threadID),
+            "key": share.key.map(JSON.string) ?? .null,
+            "title": JSON(share.title),
+            "status": JSON(share.status.rawValue),
+            "content_digest": JSON(share.contentDigest),
+            "answer_text": share.answerText.map(JSON.string) ?? .null,
+            "answered_digest": share.answeredDigest.map(JSON.string) ?? .null,
+        ]
+    }
+
+    static func encodeTask(_ task: TaskRecord) -> JSON {
+        [
+            "id": JSON(task.id),
+            "parent_id": task.parentID.map(JSON.string) ?? .null,
+            "title": JSON(task.title),
+            "status": JSON(task.status.rawValue),
+            "priority": JSON(task.priority.rawValue),
+            "blocked_by": .array(task.blockedBy.map(JSON.string)),
+            "claim_holder": task.claimHolder.map(JSON.string) ?? .null,
+            "owner_status": task.ownerStatus.map(JSON.string) ?? .null,
+        ]
+    }
+}

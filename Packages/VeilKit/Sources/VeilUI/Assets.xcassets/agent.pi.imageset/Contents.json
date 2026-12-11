@@ -1,0 +1,23 @@
+{
+  "info": {
+    "author": "xcode",
+    "version": 1
+  },
+  "images": [
+    {
+      "filename": "agent.pi.png",
+      "idiom": "universal",
+      "scale": "1x"
+    },
+    {
+      "filename": "agent.pi@2x.png",
+      "idiom": "universal",
+      "scale": "2x"
+    },
+    {
+      "filename": "agent.pi@3x.png",
+      "idiom": "universal",
+      "scale": "3x"
+    }
+  ]
+}

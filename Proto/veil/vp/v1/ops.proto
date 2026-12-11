@@ -1,0 +1,1112 @@
+// Veil Protocol (VP) v1 — operation payloads. Architecture §11.3.
+//
+// Op names and their required scopes live in VeilProtocol (`VPOperation`),
+// next to the generated code, so the host and every client agree on them.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/frame.proto";
+import "veil/vp/v1/model.proto";
+
+option swift_prefix = "VP";
+
+message Empty {}
+
+// host.info
+message HostInfo {
+  string host_id = 1;
+  // User-visible machine name as reported by the system.
+  string host_name = 2;
+  string app_version = 3;
+  ProtocolVersion protocol_version = 4;
+  int64 started_at_ms = 5;
+}
+
+// project.add
+message ProjectAddRequest {
+  string path = 1;
+  // Optional; defaults to the directory name.
+  string name = 2;
+}
+
+message ProjectAddResponse {
+  string project_id = 1;
+  bool already_existed = 2;
+}
+
+// project.list
+message ProjectListResponse {
+  repeated Project projects = 1;
+}
+
+// project.delete: removes a project from Veil and archives its threads;
+// never deletes files on disk. Local clients only.
+message ProjectDeleteRequest {
+  string project_id = 1;
+}
+
+// project.update: renames a project in Veil; never renames the folder on disk.
+// Local clients only.
+message ProjectUpdateRequest {
+  string project_id = 1;
+  optional string name = 2;
+}
+
+message ProjectUpdateResponse {
+  Project project = 1;
+}
+
+message Counts {
+  // The single "needs you" number shown in the menu bar, Dynamic Island and badges.
+  uint32 needs_you = 1;
+  uint32 running = 2;
+}
+
+message SetupState {
+  bool has_project = 1;
+  uint32 paired_devices = 2;
+}
+
+// shell.subscribe: stream of ShellUpdate. The snapshot contains only active
+// navigation rows (§11.2); absence from it never proves a thread was deleted.
+message ShellSubscribeRequest {}
+
+message ShellSnapshot {
+  repeated Project projects = 1;
+  repeated ThreadSummary threads = 2;
+  repeated ProviderInstance providers = 3;
+  Counts counts = 4;
+  SetupState setup = 5;
+}
+
+message ShellDelta {
+  repeated Project projects = 1;
+  // Rows to insert or replace.
+  repeated ThreadSummary threads = 2;
+  // Rows that left the active set (archived, done for a while, deleted).
+  repeated string inactive_thread_ids = 3;
+  repeated ProviderInstance providers = 4;
+  Counts counts = 5;
+  SetupState setup = 6;
+  repeated string removed_provider_ids = 7;
+  repeated string removed_project_ids = 8;
+}
+
+message ShellUpdate {
+  oneof kind {
+    ShellSnapshot snapshot = 1;
+    ShellDelta delta = 2;
+  }
+}
+
+// thread.list
+message ThreadListRequest {
+  ThreadGroup group = 1;
+  string project_id = 2;
+  string page_token = 3;
+  uint32 limit = 4;
+}
+
+message ThreadListResponse {
+  repeated ThreadSummary threads = 1;
+  string next_page_token = 2;
+}
+
+message MessageInput {
+  // Client-generated; lets optimistic UI match the echoed item.
+  string client_message_id = 1;
+  string text = 2;
+  repeated Attachment attachments = 3;
+  // Threads the user referenced with `@thread` (THR-04). The agent receives a
+  // compact brief on each of them ahead of the message.
+  repeated string thread_refs = 4;
+}
+
+// thread.create
+message ThreadCreateRequest {
+  // Empty for a scratch thread (HOST-03).
+  string project_id = 1;
+  WorkspaceMode workspace_mode = 2;
+  WorkMode work_mode = 3;
+  ModelSelection selection = 4;
+  RuntimeMode runtime_mode = 5;
+  string title = 6;
+  MessageInput initial_message = 7;
+}
+
+message ThreadCreateResponse {
+  string thread_id = 1;
+  // Set when `initial_message` started (or queued) a turn.
+  string turn_id = 2;
+}
+
+// thread.subscribe: stream of ThreadUpdate.
+message ThreadSubscribeRequest {
+  string thread_id = 1;
+  // Number of most recent items in the snapshot window.
+  uint32 window = 2;
+}
+
+message TextAppend {
+  string item_id = 1;
+  string text = 2;
+  // Replace the item's text instead of appending to it.
+  bool replace = 3;
+}
+
+message ThreadSnapshot {
+  ThreadSummary thread = 1;
+  repeated Turn turns = 2;
+  repeated Item items = 3;
+  repeated RuntimeRequest requests = 4;
+  bool has_more_before = 5;
+  // Recent native children outside the timeline window, for the inspector.
+  repeated Item earlier_subagents = 6;
+}
+
+message ThreadDelta {
+  ThreadSummary thread = 1;
+  repeated Turn turns = 2;
+  // Items to insert or replace (without text when only metadata changed).
+  repeated Item items = 3;
+  // Coalesced text increments, applied in order after `items`.
+  repeated TextAppend appends = 4;
+  repeated RuntimeRequest requests = 5;
+}
+
+message ThreadUpdate {
+  oneof kind {
+    ThreadSnapshot snapshot = 1;
+    ThreadDelta delta = 2;
+  }
+}
+
+// thread.page
+message ThreadPageRequest {
+  string thread_id = 1;
+  // Exclusive upper bound; 0 means "from the newest item".
+  uint64 before_ordinal = 2;
+  uint32 limit = 3;
+}
+
+message ThreadPageResponse {
+  repeated Item items = 1;
+  bool has_more_before = 2;
+}
+
+// thread.setLifecycle
+message ThreadSetLifecycleRequest {
+  string thread_id = 1;
+  ThreadLifecycle lifecycle = 2;
+  optional bool pinned = 3;
+}
+
+// thread.promote (HOST-03): a scratch thread's folder becomes a project in
+// place; the thread then belongs to it. Answers with ProjectAddResponse.
+message ThreadPromoteRequest {
+  string thread_id = 1;
+  // Optional; defaults to the thread's title.
+  string name = 2;
+}
+
+// thread.markReviewed: the user looked at the latest turn's changes (§5.11).
+message ThreadMarkReviewedRequest {
+  string thread_id = 1;
+}
+
+// thread.setSelection
+message ThreadSetSelectionRequest {
+  string thread_id = 1;
+  ModelSelection selection = 2;
+  RuntimeMode runtime_mode = 3;
+  WorkMode work_mode = 4;
+}
+
+enum Delivery {
+  DELIVERY_UNSPECIFIED = 0;
+  // Handled by the next turn.
+  DELIVERY_QUEUE = 1;
+  // Injected into the running turn; requires `Capabilities.steer`.
+  DELIVERY_STEER = 2;
+}
+
+// turn.send
+message TurnSendRequest {
+  string thread_id = 1;
+  MessageInput message = 2;
+  Delivery delivery = 3;
+  // Single-turn routing (`@model`): only this turn runs on `route` (MA-23).
+  ModelSelection route = 4;
+}
+
+message TurnSendResponse {
+  string turn_id = 1;
+  string item_id = 2;
+  bool queued = 3;
+}
+
+// turn.interrupt
+message TurnInterruptRequest {
+  string thread_id = 1;
+}
+
+// turn.cancelQueued: removes a single queued turn before it starts,
+// optionally steering its input directly into the active running turn.
+message TurnCancelQueuedRequest {
+  string thread_id = 1;
+  string turn_id = 2;
+  bool steer = 3;
+}
+
+// request.respond
+message RequestRespondRequest {
+  string request_id = 1;
+  Decision decision = 2;
+  // Approval signature for high-risk requests from remote devices (§12.5).
+  bytes signature = 3;
+}
+
+// item.body
+message ItemBodyRequest {
+  string item_id = 1;
+  bool subagent_context = 2;
+  // Exclusive, zero starts at the most recent step.
+  uint64 before_step = 3;
+}
+
+message ItemBodyResponse {
+  string text = 1;
+  string task = 2;
+  repeated SubagentStep steps = 3;
+  bool more_steps = 4;
+}
+
+message SubagentStep {
+  uint64 ordinal = 1;
+  int64 created_at_ms = 2;
+  string text = 3;
+  bool is_message = 4;
+}
+
+// item.output.subscribe (THR-02, §6.4): live command output stream,
+// bypassing the event store. Subscribed only while a command row is expanded.
+message ItemOutputSubscribeRequest {
+  string item_id = 1;
+}
+
+message ItemOutputUpdate {
+  bytes chunk = 1;
+  // True on the initial snapshot (replaces client buffer).
+  bool reset = 2;
+  // True once the command has finished and no more chunks will arrive.
+  bool done = 3;
+  // True if earlier bytes were evicted from the host's ring buffer.
+  bool truncated = 4;
+}
+
+// diff.read (§9.4): one view of the changes in a thread's workspace, by file
+// and hunk. Bodies beyond the budget are omitted; ask again with `path`.
+enum DiffSource {
+  DIFF_SOURCE_UNSPECIFIED = 0;
+  // A turn's own changes: its before and after checkpoints. A turn still
+  // running compares against the live working tree.
+  DIFF_SOURCE_TURN = 1;
+  // The working tree against HEAD, including untracked files.
+  DIFF_SOURCE_UNCOMMITTED = 2;
+  // The working tree against the merge base with the project's default branch.
+  DIFF_SOURCE_BASE = 3;
+  // One local commit against its parent.
+  DIFF_SOURCE_COMMIT = 4;
+  // The same checkpoints as ThreadSummary.change_stats: the thread's base
+  // and the latest completed turn, excluding subsequent working-tree edits.
+  DIFF_SOURCE_THREAD = 5;
+}
+
+message DiffReadRequest {
+  string thread_id = 1;
+  DiffSource source = 2;
+  // TURN: which turn; empty means the latest one with a checkpoint.
+  string turn_id = 3;
+  // COMMIT: which commit; empty means the newest of `commits`.
+  string commit = 4;
+  // Only this file (path after the change), with its body even when large.
+  string path = 5;
+}
+
+enum DiffLineKind {
+  DIFF_LINE_KIND_UNSPECIFIED = 0;
+  DIFF_LINE_KIND_CONTEXT = 1;
+  DIFF_LINE_KIND_ADDED = 2;
+  DIFF_LINE_KIND_REMOVED = 3;
+}
+
+message DiffLine {
+  DiffLineKind kind = 1;
+  // 0 when the line does not exist on that side.
+  uint32 old_number = 2;
+  uint32 new_number = 3;
+  string text = 4;
+  // The file ends after this line without a newline.
+  bool no_newline = 5;
+}
+
+message DiffHunk {
+  uint32 old_start = 1;
+  uint32 old_count = 2;
+  uint32 new_start = 3;
+  uint32 new_count = 4;
+  // What git prints after the ranges, usually the enclosing function.
+  string section = 5;
+  repeated DiffLine lines = 6;
+}
+
+message DiffFile {
+  // Workspace-relative path after the change (before it, for deletions).
+  string path = 1;
+  // Set for renames.
+  string old_path = 2;
+  FileChangeKind kind = 3;
+  bool binary = 4;
+  uint32 additions = 5;
+  uint32 deletions = 6;
+  // The body was left out to stay within the budget (§11.5).
+  bool body_omitted = 7;
+  repeated DiffHunk hunks = 8;
+}
+
+message CommitSummary {
+  string sha = 1;
+  // Author-written; shown verbatim.
+  string subject = 2;
+  string author = 3;
+  int64 committed_at_ms = 4;
+}
+
+message DiffReadResponse {
+  DiffSource source = 1;
+  repeated DiffFile files = 2;
+  ChangeStats stats = 3;
+  // TURN: the turn shown.
+  string turn_id = 4;
+  // COMMIT: the commit shown, and the candidates since the base, newest first.
+  string commit = 5;
+  repeated CommitSummary commits = 6;
+  // BASE: the ref compared against, e.g. "main" or "origin/main".
+  string base_ref = 7;
+}
+
+// blob.put (THR-04, §9.6): stores an attachment on the host, content-addressed,
+// outside every project. Answers with the Attachment to send in a message.
+message BlobPutRequest {
+  string file_name = 1;
+  string media_type = 2;
+  // At most 6 MiB.
+  bytes data = 3;
+}
+
+// file.find (THR-04): workspace paths matching a query, for `@file`
+// completion. Workspace-relative paths, bounded; bodies never leave the host
+// through this call.
+message FileFindRequest {
+  string thread_id = 1;
+  string query = 2;
+  uint32 limit = 3;
+}
+
+message FileFindResponse {
+  // Workspace-relative paths, best matches first.
+  repeated string paths = 1;
+  // The workspace root they resolve against.
+  string workspace = 2;
+}
+
+// file.list (WS-11): immediate entries in one workspace directory.
+message FileListRequest {
+  string thread_id = 1;
+  // Empty means workspace root; otherwise a workspace-relative directory path.
+  string directory = 2;
+}
+
+message FileEntry {
+  string name = 1;
+  // Workspace-relative path.
+  string path = 2;
+  bool is_directory = 3;
+  uint64 size_bytes = 4;
+}
+
+message FileListResponse {
+  string directory = 1;
+  string workspace = 2;
+  repeated FileEntry entries = 3;
+}
+
+// file.read (WS-11): bounded UTF-8 text or image read for lightweight inspection & editing.
+message FileReadRequest {
+  string thread_id = 1;
+  // Workspace-relative file path.
+  string path = 2;
+  // Optional upper bound in bytes; host clamps to a safe ceiling.
+  uint32 max_bytes = 3;
+}
+
+message FileReadResponse {
+  string path = 1;
+  // Empty when is_binary or too_large is true.
+  string content = 2;
+  // Hex SHA-256 of raw file bytes on disk, used for optimistic concurrency on write.
+  string sha256 = 3;
+  uint64 size_bytes = 4;
+  int64 modified_at_ms = 5;
+  bool is_binary = 6;
+  bool too_large = 7;
+  bool read_only = 8;
+  // Non-empty MIME type (e.g. "image/png", "image/svg+xml") when the file is a previewable image.
+  string media_type = 9;
+  // Raw image bytes when `is_binary` is true, `!too_large`, and `media_type` is an image.
+  bytes data = 10;
+}
+
+// file.write (WS-11): lightweight UTF-8 text save with optimistic concurrency check.
+message FileWriteRequest {
+  string thread_id = 1;
+  string path = 2;
+  string content = 3;
+  // When non-empty, host rejects with workspace.file_conflict if disk SHA-256 differs.
+  string expected_sha256 = 4;
+}
+
+message FileWriteResponse {
+  string path = 1;
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  int64 modified_at_ms = 4;
+}
+
+// provider.list
+message ProviderListResponse {
+  repeated ProviderInstance providers = 1;
+}
+
+// provider.create (PRV-08): creates an isolated account instance for a supported driver.
+message ProviderCreateRequest {
+  string driver = 1;
+  string display_name = 2;
+}
+
+message ProviderCreateResponse {
+  ProviderInstance provider = 1;
+}
+
+// provider.update (PRV-08): renames an instance, promotes it to the driver's default, or updates per-instance preferences.
+message ProviderUpdateRequest {
+  string instance_id = 1;
+  optional string display_name = 2;
+  optional bool is_default = 3;
+  optional ProviderPreferences preferences = 4;
+}
+
+message ProviderUpdateResponse {
+  ProviderInstance provider = 1;
+}
+
+// provider.delete (PRV-08): removes an extra instance and its isolated environment.
+message ProviderDeleteRequest {
+  string instance_id = 1;
+}
+
+// provider.apiKey.put (ONB-04, PRV-10): local-only, never logged or returned.
+message ProviderAPIKeyPutRequest {
+  string instance_id = 1;
+  string api_key = 2;
+  // Optional upstream model provider id (e.g. "google" on Pi); empty keeps the single-provider behavior.
+  string model_provider = 3;
+}
+
+// provider.apiKey.delete (ONB-04, PRV-10): clears stored API key or runs official logout.
+message ProviderAPIKeyDeleteRequest {
+  string instance_id = 1;
+  // Optional upstream model provider id (e.g. "google" on Pi); empty keeps the single-provider behavior.
+  string model_provider = 2;
+}
+
+// provider.usage: read one instance's subscription without opening a turn.
+message ProviderUsageRequest {
+  string instance_id = 1;
+}
+
+message ProviderUsageResponse {
+  // Empty for an account that does not publish limits.
+  AccountInfo account = 1;
+  int64 checked_at_ms = 2;
+}
+
+// provider.refresh: re-run passive probing, or explicitly reload one catalog.
+message ProviderRefreshRequest {
+  // Empty means all instances.
+  string instance_id = 1;
+  // A user-requested catalog harvest for one named instance. May open a
+  // scratch session. Never set by periodic or automatic probes.
+  bool refresh_model_catalog = 2;
+}
+
+// Whether an agent may use a host-owned surface (SRF-08). ASK is the default:
+// the first use in a project asks the person, and that consent is remembered
+// on the host. Project configuration may only narrow this setting: it never
+// bypasses first-use confirmation or overrides a host-level denial.
+enum SurfaceAccess {
+  SURFACE_ACCESS_UNSPECIFIED = 0;
+  SURFACE_ACCESS_ASK = 1;
+  SURFACE_ACCESS_ALLOW = 2;
+  SURFACE_ACCESS_DENY = 3;
+}
+
+// I18N-08: language preference injected into agent system instructions.
+enum ReplyLanguage {
+  REPLY_LANGUAGE_UNSPECIFIED = 0;
+  REPLY_LANGUAGE_SYSTEM = 1;
+  REPLY_LANGUAGE_ZH_HANS = 2;
+  REPLY_LANGUAGE_EN = 3;
+  REPLY_LANGUAGE_MATCH_USER = 4;
+}
+
+// Remembered first-use surface consent on this host (SRF-08).
+message SurfaceAccessGrant {
+  // "browser" or "device".
+  string kind = 1;
+  // Scope key used for revocation (e.g. "project:prj_..." or "workspace:/path").
+  string scope = 2;
+  // Project id when scoped to a registered project.
+  string project_id = 3;
+  // Human-readable display label (project name or workspace path).
+  string label = 4;
+  // ISO-8601 timestamp when consent was granted.
+  string granted_at = 5;
+}
+
+// Read-only overview of checked-in `.veil/project.json` overrides (OPS-01, WS-07).
+message ProjectConfigOverview {
+  string project_id = 1;
+  bool has_config_file = 2;
+  SurfaceAccess browser_override = 3;
+  string default_driver = 4;
+  string default_model = 5;
+  RuntimeMode default_runtime_mode = 6;
+  WorkspaceMode default_workspace_mode = 7;
+  repeated string worktree_copy_files = 8;
+  repeated string worktree_clone_dirs = 9;
+  repeated string action_names = 10;
+}
+
+enum BrowserPolicy {
+  BROWSER_POLICY_UNSPECIFIED = 0;
+  BROWSER_POLICY_ASK = 1;
+  BROWSER_POLICY_ALLOW = 2;
+  BROWSER_POLICY_DENY = 3;
+}
+
+message BrowserSiteRule {
+  string pattern = 1;
+  BrowserPolicy browse = 2;
+  BrowserPolicy download = 3;
+  BrowserPolicy webmcp = 4;
+}
+
+message BrowserPermissionOverride {
+  string origin = 1;
+  string permission = 2;
+  BrowserPolicy policy = 3;
+}
+
+message BrowserHostSettings {
+  string download_directory = 1;
+  // Populated by the host so clients can display the default location.
+  string default_download_directory = 2;
+  optional bool webmcp_enabled = 3;
+  BrowserPolicy default_browse_policy = 4;
+  BrowserPolicy default_download_policy = 5;
+  repeated BrowserSiteRule site_rules = 6;
+  map<string, BrowserPolicy> permission_defaults = 7;
+  repeated BrowserPermissionOverride permission_overrides = 8;
+}
+
+// settings.get / settings.put (OPS-01): settings that live on the host. A
+// client never keeps a local copy to fall back to when the host is away.
+message HostSettings {
+  // Turns that may run at the same time across all threads (MA-01), 1–16.
+  uint32 global_concurrency = 1;
+  // Turns that may run at the same time within one project, 1–16.
+  uint32 per_project_concurrency = 2;
+  // Agent use of the hosted browser (SRF-08).
+  SurfaceAccess browser_access = 3;
+  // Agent use of devices and simulators (SRF-08); enforced as device surfaces land.
+  SurfaceAccess device_access = 4;
+  // Agent reply language preference (I18N-08).
+  ReplyLanguage reply_language = 5;
+  // Remembered per-project/workspace surface approvals on this host (SRF-08).
+  repeated SurfaceAccessGrant surface_grants = 6;
+  // Read-only overview of checked-in project configurations (OPS-01, WS-07).
+  repeated ProjectConfigOverview project_configs = 7;
+  // Host-owned built-in browser settings.
+  BrowserHostSettings browser_settings = 8;
+}
+
+message SettingsPutRequest {
+  HostSettings settings = 1;
+  // Surface grants to revoke by (kind, scope).
+  repeated SurfaceAccessGrant revoke_grants = 2;
+}
+
+// Agent setup (ONB-02 ~ ONB-04, §7.8): the official installer, login and
+// update commands from the signed manifest, run in a terminal the user sees
+// and can type into. Clients never send a command; they pick an action and
+// the host derives the command from the manifest. Local clients only (§12.4).
+enum SetupAction {
+  SETUP_ACTION_UNSPECIFIED = 0;
+  // Install, then the official login: one continuous flow.
+  SETUP_ACTION_INSTALL = 1;
+  SETUP_ACTION_LOGIN = 2;
+  SETUP_ACTION_UPDATE = 3;
+  SETUP_ACTION_CONFIGURE = 4;
+}
+
+message SetupPlan {
+  SetupAction action = 1;
+  // Exactly what will run, in order, shown in full before anything runs.
+  repeated string commands = 2;
+  // Where downloads come from.
+  repeated string domains = 3;
+  string document_id = 4;
+  // Veil cannot prove it owns this install: the user runs `commands` themselves.
+  bool manual = 5;
+}
+
+// provider.setup.plan: the single next step for an agent; unset when there is none.
+message ProviderSetupPlanRequest {
+  string instance_id = 1;
+  // Optional vendor login variant advertised by the host.
+  string login_target = 2;
+}
+
+message ProviderSetupPlanResponse {
+  SetupPlan plan = 1;
+}
+
+// provider.setup.start: runs the plan for `action` as confirmed by the user.
+message ProviderSetupStartRequest {
+  string instance_id = 1;
+  // Optional vendor login variant advertised by the host.
+  string login_target = 3;
+  SetupAction action = 2;
+}
+
+// provider.setup.cancel
+message ProviderSetupCancelRequest {
+  string instance_id = 1;
+}
+
+// provider.setup.input: keystrokes for the running step's terminal.
+message ProviderSetupInputRequest {
+  string instance_id = 1;
+  bytes data = 2;
+}
+
+// provider.setup.subscribe: stream of ProviderSetupUpdate for one agent.
+message ProviderSetupSubscribeRequest {
+  string instance_id = 1;
+}
+
+enum SetupPhase {
+  SETUP_PHASE_UNSPECIFIED = 0;
+  SETUP_PHASE_IDLE = 1;
+  SETUP_PHASE_RUNNING = 2;
+  // Steps finished; probing the agent again.
+  SETUP_PHASE_VERIFYING = 3;
+  SETUP_PHASE_SUCCEEDED = 4;
+  SETUP_PHASE_FAILED = 5;
+  SETUP_PHASE_CANCELLED = 6;
+}
+
+message SetupFlow {
+  string instance_id = 1;
+  SetupAction action = 2;
+  SetupPhase phase = 3;
+  // The command running now, as shown on the confirmation page.
+  string command = 4;
+  // 1-based position of that command in the plan, and the plan's length.
+  uint32 step = 5;
+  uint32 steps = 6;
+  VeilError error = 7;
+  int64 started_at_ms = 8;
+  optional bool accepts_input = 9;
+}
+
+message ProviderSetupUpdate {
+  SetupFlow flow = 1;
+  // Terminal output: the whole bounded transcript when `reset`, else new bytes.
+  bytes output = 2;
+  bool reset = 3;
+}
+
+enum CheckStatus {
+  CHECK_STATUS_UNSPECIFIED = 0;
+  CHECK_STATUS_OK = 1;
+  CHECK_STATUS_WARNING = 2;
+  CHECK_STATUS_FAILED = 3;
+  CHECK_STATUS_SKIPPED = 4;
+}
+
+message DiagnosticCheck {
+  // Stable identifier, e.g. "base.git", "provider.codex"; localized by clients.
+  string id = 1;
+  CheckStatus status = 2;
+  map<string, string> details = 3;
+  VeilError problem = 4;
+}
+
+// doctor.run
+message DoctorRunResponse {
+  repeated DiagnosticCheck checks = 1;
+}
+
+// git.why: trace commits and code lines back to the Veil thread, model, and prompt.
+message GitWhyRequest {
+  string path = 1;
+  string commit = 2;
+  string file = 3;
+  uint32 line = 4;
+  string thread_id = 5;
+}
+
+message CommitProvenance {
+  string thread_id = 1;
+  string turn_id = 2;
+  string driver = 3;
+  string model = 4;
+  string prompt = 5;
+  int64 recorded_at_ms = 6;
+}
+
+message CommitAttribution {
+  string sha = 1;
+  string subject = 2;
+  string author = 3;
+  int64 committed_at_ms = 4;
+  CommitProvenance provenance = 5;
+  string file = 6;
+  uint32 line = 7;
+  string line_text = 8;
+}
+
+message GitWhyResponse {
+  repeated CommitAttribution attributions = 1;
+}
+
+// workspace.worktrees (WS-09): inspect linked worktrees, drift, and recovery snapshots.
+message WorkspaceWorktreesRequest {
+  string project_id = 1;
+  string path = 2;
+}
+
+message WorktreeInfo {
+  string path = 1;
+  string branch = 2;
+  string head = 3;
+  bool dirty = 4;
+  uint32 unpushed_commits = 5;
+  bool is_main = 6;
+  string thread_id = 7;
+}
+
+message WorkspaceWorktreesResponse {
+  repeated WorktreeInfo worktrees = 1;
+  repeated string recovery_refs = 2;
+}
+
+// workspace.cleanup (WS-09): preserve recovery snapshot if dirty, remove worktree, archive thread.
+message WorkspaceCleanupRequest {
+  string thread_id = 1;
+  bool delete_branch = 2;
+}
+
+message WorkspaceCleanupResponse {
+  string removed_path = 1;
+  string recovery_ref = 2;
+  string recovery_commit = 3;
+  bool removed_branch = 4;
+}
+
+// wait.list / wait.cancel: zero-token async wait jobs.
+message WaitListRequest {
+  string thread_id = 1;
+  bool all = 2;
+}
+
+message WaitJob {
+  string id = 1;
+  string kind = 2;
+  string owner_thread_id = 3;
+  string label = 4;
+  string state = 5;
+  string command = 6;
+  string task_id = 7;
+  string lane_id = 8;
+  int32 exit_code = 9;
+  bool has_exit_code = 10;
+  string summary = 11;
+  int64 created_at_ms = 12;
+  int64 deadline_at_ms = 13;
+}
+
+message WaitListResponse {
+  repeated WaitJob jobs = 1;
+}
+
+message WaitCancelRequest {
+  string job_id = 1;
+}
+
+message WaitCancelResponse {
+  bool cancelled = 1;
+}
+
+// window.status: heavy/quiet execution windows and live host telemetry.
+message WindowJob {
+  string id = 1;
+  string kind = 2;
+  string label = 3;
+  string thread_id = 4;
+  int64 started_at_ms = 5;
+}
+
+message HostResources {
+  uint32 active_cores = 1;
+  double load_average_1m = 2;
+  uint64 memory_free_bytes = 3;
+  uint64 memory_total_bytes = 4;
+  uint64 disk_free_bytes = 5;
+  string thermal_state = 6;
+  string pressure = 7;
+}
+
+message WindowStatusResponse {
+  uint32 max_heavy_slots = 1;
+  repeated WindowJob active_heavy = 2;
+  WindowJob active_quiet = 3;
+  uint32 queued_count = 4;
+  HostResources resources = 5;
+}
+
+// share.list / share.answer: interactive review cards in the inbox.
+message ShareListRequest {
+  string thread_id = 1;
+  bool unread_only = 2;
+}
+
+message ShareCard {
+  string id = 1;
+  string thread_id = 2;
+  string key = 3;
+  string title = 4;
+  string blocks_json = 5;
+  string content_digest = 6;
+  string status = 7;
+  string answer_text = 8;
+  string answer_data_json = 9;
+  string answered_digest = 10;
+  int64 created_at_ms = 11;
+  int64 updated_at_ms = 12;
+}
+
+message ShareListResponse {
+  repeated ShareCard shares = 1;
+}
+
+message ShareAnswerRequest {
+  string share_id = 1;
+  string text = 2;
+  string answer_data_json = 3;
+  bool dismiss = 4;
+}
+
+message ShareAnswerResponse {
+  ShareCard share = 1;
+}
+
+// task.list / task.create / task.update / task.slots: Task DAG with claims & slots.
+message TaskListRequest {
+  string parent_id = 1;
+  string project_id = 2;
+  bool ready_only = 3;
+  bool include_finished = 4;
+}
+
+message TaskItem {
+  string id = 1;
+  string project_id = 2;
+  string parent_id = 3;
+  string title = 4;
+  string body = 5;
+  string status = 6;
+  string priority = 7;
+  repeated string blocked_by = 8;
+  repeated string labels = 9;
+  string owner_status = 10;
+  string claim_holder = 11;
+  uint32 claim_epoch = 12;
+  repeated string linked_threads = 13;
+  repeated string linked_commits = 14;
+  int64 created_at_ms = 15;
+  int64 updated_at_ms = 16;
+}
+
+message TaskListResponse {
+  repeated TaskItem tasks = 1;
+}
+
+message TaskCreateRequest {
+  string title = 1;
+  string body = 2;
+  string parent_id = 3;
+  string project_id = 4;
+  string priority = 5;
+  repeated string blocked_by = 6;
+  repeated string labels = 7;
+}
+
+message TaskUpdateRequest {
+  string task_id = 1;
+  string actor = 2;
+  string status = 3;
+  optional bool claim = 4;
+  bool force_takeover = 5;
+  bool release_claim = 6;
+  string note = 7;
+  string owner_status = 8;
+  repeated string blocked_by = 9;
+  bool set_blocked_by = 10;
+  string body = 11;
+  string priority = 12;
+  string link_thread = 13;
+  string link_commit = 14;
+}
+
+message TaskItemResponse {
+  TaskItem task = 1;
+}
+
+message TaskSlotsRequest {
+  string lane_id = 1;
+  uint32 limit = 2;
+  string driver = 3;
+  string model = 4;
+  string effort = 5;
+  bool preview = 6;
+}
+
+message TaskSlotsResponse {
+  string lane_id = 1;
+  uint32 limit = 2;
+  uint32 active_count = 3;
+  repeated TaskItem ready_to_start = 4;
+}
+
+// secret.list / secret.put / secret.delete: named secrets for one-shot approved execution.
+message SecretListResponse {
+  repeated string names = 1;
+}
+
+message SecretPutRequest {
+  string name = 1;
+  string value = 2;
+}
+
+message SecretDeleteRequest {
+  string name = 1;
+}
+
+// git.status / git.commit / git.push / git.pr.create (WS-05)
+message PullRequestInfo {
+  uint32 number = 1;
+  string title = 2;
+  string url = 3;
+  string state = 4;
+  string checks_state = 5;
+}
+
+message GitStatusRequest {
+  string thread_id = 1;
+  bool include_pr = 2;
+}
+
+message GitStatusResponse {
+  string branch = 1;
+  string base_branch = 2;
+  uint32 ahead = 3;
+  uint32 behind = 4;
+  uint32 staged = 5;
+  uint32 unstaged = 6;
+  uint32 untracked = 7;
+  bool has_upstream = 8;
+  bool has_remote = 9;
+  bool has_gh = 10;
+  PullRequestInfo pr = 11;
+}
+
+message GitCommitRequest {
+  string thread_id = 1;
+  string message = 2;
+  bool stage_all = 3;
+  bool allow_hooks = 4;
+}
+
+message GitCommitResponse {
+  string sha = 1;
+  string subject = 2;
+}
+
+message GitPushRequest {
+  string thread_id = 1;
+  bool set_upstream = 2;
+  bool allow_hooks = 3;
+}
+
+message GitPushResponse {
+  string remote = 1;
+  string branch = 2;
+}
+
+message GitPRCreateRequest {
+  string thread_id = 1;
+  string title = 2;
+  string body = 3;
+  string base = 4;
+  bool draft = 5;
+  bool allow_hooks = 6;
+}
+
+message GitPRCreateResponse {
+  PullRequestInfo pr = 1;
+}
+
+// thread.fork
+message ThreadForkRequest {
+  string source_thread_id = 1;
+  uint64 up_to_ordinal = 2;
+  string title = 3;
+  WorkspaceMode workspace_mode = 4;
+}
+
+// thread.rollback (THR-07, §9.3)
+message ThreadRollbackRequest {
+  string thread_id = 1;
+  string target_turn_id = 2;
+  bool restore_files = 3;
+}
+
+message ThreadRollbackResponse {
+  string restored_checkpoint = 1;
+  string safety_checkpoint = 2;
+  uint32 rolled_back_turns = 3;
+}

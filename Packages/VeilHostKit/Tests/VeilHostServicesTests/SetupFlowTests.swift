@@ -1,0 +1,538 @@
+import Foundation
+import os
+import Testing
+import VeilClientRuntime
+import VeilEngine
+import VeilProtocol
+import VeilProviders
+import VeilSystem
+import VeilToolchain
+import VeilTransport
+@testable import VeilHostServices
+
+/// An agent whose probe reads marker files, so a test installer and login
+/// can change what the passive probe sees.
+private struct MarkerDriver: ProviderDriver {
+    let kind = "fake"
+    let directory: String
+
+    func probe(_ context: ProbeContext) async -> ProbeResult {
+        let fileManager = FileManager.default
+        guard fileManager.fileExists(atPath: "\(directory)/installed") else { return ProbeResult(state: .notInstalled, capabilities: Capabilities()) }
+        guard fileManager.fileExists(atPath: "\(directory)/logged-in") else {
+            return ProbeResult(state: .notLoggedIn, version: "1.0.0", capabilities: Capabilities())
+        }
+        return ProbeResult(state: .ready, version: "1.0.0", capabilities: Capabilities())
+    }
+
+    func openSession(_ request: SessionRequest) async throws -> any ProviderSession { throw ProviderFailure(VPErrorCode.providerNotInstalled) }
+}
+
+private struct SetupFixture {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-setup-\(UUID().uuidString.prefix(8))").path
+    let socket = "/tmp/veil-setup-\(UUID().uuidString.prefix(8)).sock"
+
+    /// The "installer" announces itself and drops the installed marker; the
+    /// "login" prints a link, waits for Enter, then drops the logged-in marker.
+    func start(login: String) async throws -> VeilHost {
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let script = "\(directory)/login.sh"
+        try "#!/bin/sh\n\(login)\n".write(toFile: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: nil,
+                                  knownBadVersions: [], installCommand: "echo Installing fake; touch \(directory)/installed",
+                                  installDomains: ["example.com"], updateCommand: "fake update", loginCommand: script, documentID: "agents.fake")
+        var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
+                                                   scratchRoot: "\(directory)/s", drivers: [MarkerDriver(directory: directory)],
+                                                   resolveLoginShell: false, appVersion: "test", probeOnStart: false)
+        configuration.manifest = [entry]
+        configuration.loginPollInterval = .milliseconds(100)
+        let host = try await VeilHost.start(configuration)
+        try await host.probeProviders()
+        return host
+    }
+
+    func client() async throws -> VPClient {
+        let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
+        return client
+    }
+}
+
+/// Follows setup progress until `done` holds; returns the last flow and all output.
+private func follow(_ client: VPClient, _ instance: String, timeout: Duration = .seconds(15),
+                    onOutput: @escaping @Sendable (String) async throws -> Void = { _ in },
+                    until done: @escaping @Sendable (VPSetupFlow) -> Bool) async throws -> (VPSetupFlow, String) {
+    let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instance })
+    return try await withThrowingTaskGroup(of: (VPSetupFlow, String)?.self) { group in
+        group.addTask {
+            var output = ""
+            for try await item in stream.items {
+                let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
+                let text = String(decoding: update.output, as: UTF8.self)
+                output = update.reset ? text : output + text
+                if !text.isEmpty { try await onOutput(output) }
+                if done(update.flow) { return (update.flow, output) }
+            }
+            return nil
+        }
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            return nil
+        }
+        let first = try await group.next() ?? nil
+        group.cancelAll()
+        guard let first else { throw CancellationError() }
+        return first
+    }
+}
+
+@Suite(.serialized) struct SetupFlowTests {
+    @Test func kimiInstallAndRegionChangeRefreshTheIsolatedACPCatalog() async throws {
+        let fixture = SetupFixture()
+        let root = fixture.directory
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+
+        // A fake CLI publishes the selected region as its only model. Both the
+        // login PTY and the scratch ACP session must use the same private home.
+        let script = """
+        #!/bin/sh
+        set -eu
+        test "$KIMI_CODE_HOME" = "$HOME/.kimi-code"
+        test -n "$VEIL_AGENT_INSTANCE"
+        case "$1" in
+          --version) echo 2.9.1 ;;
+          login)
+            test "$#" = 3
+            test "$2" = --region
+            echo "$3" > "$KIMI_CODE_HOME/test-region" ;;
+          acp)
+            region=$(cat "$KIMI_CODE_HOME/test-region")
+            read -r request
+            echo '{"id":1,"result":{"protocolVersion":1}}'
+            read -r request
+            printf '{"id":2,"result":{"models":{"availableModels":[{"modelId":"%s"}]}}}\\n' "$region"
+            read -r request ;;
+          *) exit 1 ;;
+        esac
+        """
+        try script.write(toFile: "\(root)/installer", atomically: true, encoding: .utf8)
+        var profile = ACPProfile.kimi
+        profile.executable = "\(root)/fake-kimi"
+        var entry = try #require(ProviderManifest.entry(for: profile.kind))
+        entry.installCommand = "/usr/bin/install -m 755 \(root)/installer \(profile.executable)"
+        entry.loginCommand = nil
+        entry.loginVariants = ["global": "\(profile.executable) login --region global",
+                               "mainland-cn": "\(profile.executable) login --region mainland-cn"]
+        var config = VeilHost.Configuration(dataDirectory: "\(root)/data", socketPath: fixture.socket, worktreesRoot: "\(root)/w",
+                                            scratchRoot: "\(root)/s", drivers: [ACPDriver(profile)], resolveLoginShell: false,
+                                            appVersion: "test", probeOnStart: false)
+        config.manifest = [entry]
+        let host = try await VeilHost.start(config)
+        defer {
+            Task {
+                await host.shutdown()
+                try? FileManager.default.removeItem(atPath: root)
+            }
+        }
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        defer { client.close() }
+        let instance = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(instance.state == .notInstalled)
+        #expect(instance.capabilities.accountLoginTargets == ["mainland-cn": "kimi.com", "global": "kimi.ai"])
+        await #expect(throws: VPRemoteError(code: VPErrorCode.invalidArgument, args: ["field": "login_target"])) {
+            let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
+                $0.instanceID = instance.id
+                $0.action = .install
+                $0.loginTarget = "global --other"
+            })
+        }
+
+        for (target, action) in [("global", VPSetupAction.install), ("mainland-cn", .login)] {
+            let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with {
+                $0.instanceID = instance.id
+                $0.loginTarget = target
+            })
+            try #require(plan.plan.action == action)
+            let login = "\(profile.executable) login --region \(target)"
+            try #require(plan.plan.commands == (action == .install ? [entry.installCommand, login] : [login]))
+            let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
+                $0.instanceID = instance.id
+                $0.action = action
+                $0.loginTarget = target
+            })
+            let observed = OSAllocatedUnfairLock(initialState: [VPSetupFlow]())
+            let (flow, _) = try await follow(client, instance.id, onOutput: { _ in }, until: { stepFlow in
+                observed.withLock { $0.append(stepFlow) }
+                return [.succeeded, .failed, .cancelled].contains(stepFlow.phase)
+            })
+            try #require(flow.phase == .succeeded)
+            #expect(flow.command == login)
+            let steps = observed.withLock { $0 }
+            #expect(steps.contains { $0.phase == .running && $0.action == action && $0.step == (action == .install ? 2 : 1) && $0.hasAcceptsInput && !$0.acceptsInput })
+            if action == .install {
+                #expect(steps.contains { $0.phase == .running && $0.action == .install && $0.step == 1 && $0.hasAcceptsInput && $0.acceptsInput })
+            }
+            let updated = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+            #expect(updated.isReady)
+            #expect(updated.models.map(\.id) == [target])
+            #expect(updated.models.allSatisfy { $0.promptLoginTarget.isEmpty })
+        }
+    }
+
+    @Test func installThenLoginAsOneFlow() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "echo 'Open https://example.com/device then press Enter'\nread line\ntouch \(fixture.directory)/logged-in")
+        defer { Task { await host.shutdown() } }
+        let client = try await fixture.client()
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let instance = try #require(providers.providers.first { $0.driver == "fake" })
+        #expect(instance.state == .notInstalled)
+
+        let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
+        #expect(plan.plan.action == .install)
+        #expect(plan.plan.commands == ["echo Installing fake; touch \(fixture.directory)/installed", "\(fixture.directory)/login.sh"])
+        #expect(plan.plan.domains == ["example.com"])
+        #expect(!plan.plan.manual)
+
+        // Asking for a step the plan does not offer is refused.
+        await #expect(throws: VPRemoteError.self) {
+            let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .update })
+        }
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .install })
+        let (flow, output) = try await follow(client, instance.id, onOutput: { output in
+            // The user presses Enter in the visible terminal.
+            if output.contains("press Enter") {
+                let _: VPEmpty = try await client.call(.providerSetupInput, VPProviderSetupInputRequest.with {
+                    $0.instanceID = instance.id
+                    $0.data = Data("\r".utf8)
+                })
+            }
+        }, until: { [.succeeded, .failed, .cancelled].contains($0.phase) })
+        #expect(flow.phase == .succeeded)
+        #expect(flow.steps == 2 && flow.step == 2)
+        #expect(output.contains("Installing fake"))
+        #expect(output.contains("https://example.com/device"))
+
+        let after: VPProviderListResponse = try await client.call(.providerList)
+        #expect(after.providers.first { $0.id == instance.id }?.state == .ready)
+        let nothing: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
+        #expect(!nothing.hasPlan)
+        client.close()
+    }
+
+    @Test func aLingeringLoginEndsOnceTheProbeSaysReady() async throws {
+        let fixture = SetupFixture()
+        // Logs in at once, then keeps running like a local callback server.
+        let host = try await fixture.start(login: "touch \(fixture.directory)/logged-in\necho waiting\nsleep 30")
+        defer { Task { await host.shutdown() } }
+        try "".write(toFile: "\(fixture.directory)/installed", atomically: true, encoding: .utf8)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let instance = try #require(providers.providers.first)
+        #expect(instance.state == .notLoggedIn)
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .login })
+        let (flow, _) = try await follow(client, instance.id, until: { [.succeeded, .failed, .cancelled].contains($0.phase) })
+        #expect(flow.phase == .succeeded)
+        client.close()
+    }
+
+    @Test func cancellingStopsTheStepAndReprobes() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "echo started\nsleep 30")
+        defer { Task { await host.shutdown() } }
+        try "".write(toFile: "\(fixture.directory)/installed", atomically: true, encoding: .utf8)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        let instance = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .login })
+        _ = try await follow(client, instance.id, until: { $0.phase == .running && $0.step == 1 })
+        try await Task.sleep(for: .milliseconds(200))
+        let during: VPProviderListResponse = try await client.call(.providerList)
+        #expect(during.providers.first?.state == .loggingIn)
+        await #expect(throws: VPRemoteError(code: VPErrorCode.setupAlreadyRunning, args: ["instance": instance.id])) {
+            let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .login })
+        }
+        let _: VPEmpty = try await client.call(.providerSetupCancel, VPProviderSetupCancelRequest.with { $0.instanceID = instance.id })
+        let (flow, _) = try await follow(client, instance.id, until: { [.succeeded, .failed, .cancelled].contains($0.phase) })
+        #expect(flow.phase == .cancelled)
+        let after: VPProviderListResponse = try await client.call(.providerList)
+        #expect(after.providers.first?.state == .notLoggedIn)
+        client.close()
+    }
+
+    @Test func onlyLocalClientsRunSetup() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "true")
+        defer { Task { await host.shutdown() } }
+        let (hostSide, clientSide) = InMemoryTransport.pair()
+        host.serve(hostSide, origin: .device(DeviceID.make()), scope: .full)
+        let remote = VPClient(transport: clientSide)
+        _ = try await remote.handshake(kind: .iosApp, appVersion: "test")
+        let instance = try #require((try await remote.call(.providerList) as VPProviderListResponse).providers.first)
+        // Seeing the plan is fine; running it is not.
+        let plan: VPProviderSetupPlanResponse = try await remote.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
+        #expect(plan.plan.action == .install)
+        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "provider.setup.start"])) {
+            let _: VPEmpty = try await remote.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .install })
+        }
+        remote.close()
+    }
+}
+
+/// An agent whose version lives in a file, so a test updater can bump it.
+private struct VersionedDriver: ProviderDriver {
+    let kind = "fake"
+    let executable: String
+    let versionFile: String
+
+    func probe(_ context: ProbeContext) async -> ProbeResult {
+        let version = (try? String(contentsOfFile: versionFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
+        return ProbeResult(state: .ready, version: version, executablePath: executable, capabilities: Capabilities())
+    }
+
+    func openSession(_ request: SessionRequest) async throws -> any ProviderSession { throw ProviderFailure(VPErrorCode.providerNotInstalled) }
+}
+
+@Suite(.serialized) struct UpdateFlowTests {
+    /// A standalone fake CLI the manifest calls outdated (ONB-05): the plan is
+    /// automatic, running it bumps the version, and the re-probe turns ready.
+    @Test func updateRunsTheOwnedUpdaterAndRefreshes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-update-\(UUID().uuidString.prefix(8))").path
+        let socket = "/tmp/veil-update-\(UUID().uuidString.prefix(8)).sock"
+        let home = "\(NSHomeDirectory())/.veil-test-\(UUID().uuidString.prefix(6))"
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let bin = "\(home)/bin"
+        try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let executable = "\(bin)/fake"
+        FileManager.default.createFile(atPath: executable, contents: Data("#!/bin/sh\n".utf8))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable)
+        let versionFile = "\(directory)/version"
+        try "1.0.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
+        // The "updater" bumps the version file like a real one swaps the binary.
+        let updater = "\(directory)/update.sh"
+        try "#!/bin/sh\necho Updating fake\necho 2.0.0 > \(versionFile)\n".write(toFile: updater, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: updater)
+
+        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: "2.0.0",
+                                  knownBadVersions: [], installCommand: "true", installDomains: [], updateCommand: updater,
+                                  updateDomains: ["example.com"], loginCommand: nil, documentID: "agents.fake")
+        var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
+                                                   scratchRoot: "\(directory)/s", drivers: [VersionedDriver(executable: executable, versionFile: versionFile)],
+                                                   resolveLoginShell: false, appVersion: "test", probeOnStart: false)
+        configuration.manifest = [entry]
+        configuration.loginPollInterval = .milliseconds(100)
+        let host = try await VeilHost.start(configuration)
+        defer { Task { await host.shutdown() } }
+        try await host.probeProviders()
+        let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
+
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let instance = try #require(providers.providers.first)
+        // The probe says ready, the manifest disagrees: 2.0.0 is out there.
+        #expect(instance.state == .updateAvailable)
+        #expect(instance.availableVersion == "2.0.0")
+        #expect(instance.version == "1.0.0")
+
+        let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
+        #expect(plan.plan.action == .update)
+        #expect(!plan.plan.manual)
+        #expect(plan.plan.commands == [updater])
+        #expect(plan.plan.domains == ["example.com"])
+
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .update })
+        let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instance.id })
+        var terminal: VPSetupFlow?
+        var output = ""
+        for try await item in stream.items {
+            let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
+            output += String(decoding: update.output, as: UTF8.self)
+            if [.succeeded, .failed, .cancelled].contains(update.flow.phase) { terminal = update.flow; break }
+        }
+        #expect(terminal?.phase == .succeeded)
+        #expect(output.contains("Updating fake"))
+
+        let after: VPProviderListResponse = try await client.call(.providerList)
+        #expect(after.providers.first?.state == .ready)
+        #expect(after.providers.first?.version == "2.0.0")
+        #expect(after.providers.first?.availableVersion.isEmpty != false)
+        client.close()
+    }
+
+    /// The same outdated CLI owned by nobody provable only ever offers the
+    /// command to copy; starting the flow is refused (ONB-05).
+    @Test func unownedInstallsStayManual() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-update-\(UUID().uuidString.prefix(8))").path
+        let socket = "/tmp/veil-update-\(UUID().uuidString.prefix(8)).sock"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        // /tmp is outside the home directory: unknown ownership even when writable.
+        let executable = "\(directory)/fake"
+        FileManager.default.createFile(atPath: executable, contents: Data("#!/bin/sh\n".utf8))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable)
+        let versionFile = "\(directory)/version"
+        try "1.0.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
+
+        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: "2.0.0",
+                                  knownBadVersions: [], installCommand: "true", installDomains: [], updateCommand: "fake update",
+                                  updateDomains: [], loginCommand: nil, documentID: "agents.fake")
+        var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
+                                                   scratchRoot: "\(directory)/s", drivers: [VersionedDriver(executable: executable, versionFile: versionFile)],
+                                                   resolveLoginShell: false, appVersion: "test", probeOnStart: false)
+        configuration.manifest = [entry]
+        let host = try await VeilHost.start(configuration)
+        defer { Task { await host.shutdown() } }
+        try await host.probeProviders()
+        let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
+
+        let instance = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(instance.state == .cannotAutoUpdate)
+        #expect(instance.availableVersion == "2.0.0")
+        let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
+        #expect(plan.plan.manual)
+        #expect(plan.plan.commands == ["fake update"])
+        await #expect(throws: VPRemoteError(code: VPErrorCode.setupManualOnly, args: ["driver": "fake"])) {
+            let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .update })
+        }
+        client.close()
+    }
+
+    /// Below the manifest's minimum the probe's ready becomes versionTooLow
+    /// with the manifest's floor, and a known-bad version warns while staying
+    /// runnable (ONB-07).
+    @Test func theManifestsFloorAndBadListOverruleTheProbe() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-update-\(UUID().uuidString.prefix(8))").path
+        let socket = "/tmp/veil-update-\(UUID().uuidString.prefix(8)).sock"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let executable = "\(NSHomeDirectory())/.veil-test-\(UUID().uuidString.prefix(6))-fake"
+        FileManager.default.createFile(atPath: executable, contents: Data())
+        defer { try? FileManager.default.removeItem(atPath: executable) }
+        let versionFile = "\(directory)/version"
+        try "1.5.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
+
+        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "2.0.0", recommendedVersion: nil,
+                                  knownBadVersions: ["2.5.0"], installCommand: "true", installDomains: [], updateCommand: "fake update",
+                                  updateDomains: [], loginCommand: nil, documentID: "agents.fake")
+        var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
+                                                   scratchRoot: "\(directory)/s", drivers: [VersionedDriver(executable: executable, versionFile: versionFile)],
+                                                   resolveLoginShell: false, appVersion: "test", probeOnStart: false)
+        configuration.manifest = [entry]
+        let host = try await VeilHost.start(configuration)
+        defer { Task { await host.shutdown() } }
+        try await host.probeProviders()
+        let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
+
+        let low = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(low.state == .versionTooLow)
+        #expect(low.error.code == VPErrorCode.providerVersionTooLow)
+        #expect(low.error.args["minimum"] == "2.0.0")
+
+        // Bump into a runnable but known-bad version: still usable, with a warning.
+        try "2.5.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
+        let _: VPEmpty = try await client.call(.providerRefresh, VPProviderRefreshRequest())
+        let bad = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(bad.state == .ready)
+        #expect(bad.error.code == VPErrorCode.providerVersionKnownBad)
+        client.close()
+    }
+
+    @Test func additiveLoginKeepsRunnableStateAndWaitsForExitWithoutPollingKill() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-additive-\(UUID().uuidString.prefix(8))").path
+        let socket = "/tmp/veil-additive-\(UUID().uuidString.prefix(8)).sock"
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let script = "\(directory)/additive-login.sh"
+        try """
+        #!/bin/sh
+        echo "Sign in at https://example.com/auth"
+        IFS= read -r line
+        echo "done:$line"
+        """.write(toFile: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+
+        struct AdditiveDriver: ProviderDriver {
+            let kind = "additive"
+            var descriptor: DriverDescriptor {
+                DriverDescriptor(supportsPassiveLoginCheck: false, additiveLogin: true)
+            }
+            func probe(_ context: ProbeContext) async -> ProbeResult {
+                var caps = Capabilities(permissionModes: [.fullAccess])
+                caps.accountLoginTargets = ["openai-codex": "OpenAI (ChatGPT Plus/Pro)"]
+                caps.loginTargetKind = .modelProvider
+                return ProbeResult(state: .ready, version: "1.0.0", executablePath: "/usr/bin/true", capabilities: caps)
+            }
+            func openSession(_ request: SessionRequest) async throws -> any ProviderSession {
+                throw ProviderFailure(VPErrorCode.providerNotInstalled)
+            }
+        }
+
+        let entry = ManifestEntry(driver: "additive", executable: "additive", defaultDirectories: [], minimumVersion: "1.0.0",
+                                  recommendedVersion: nil, knownBadVersions: [], installCommand: "true", installDomains: [],
+                                  updateCommand: "true", loginCommand: nil, documentID: "agents.additive",
+                                  loginVariants: ["openai-codex": script])
+        var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
+                                                   scratchRoot: "\(directory)/s", drivers: [AdditiveDriver()],
+                                                   resolveLoginShell: false, appVersion: "test", probeOnStart: false)
+        configuration.manifest = [entry]
+        configuration.loginPollInterval = .milliseconds(40)
+        let host = try await VeilHost.start(configuration)
+        defer {
+            Task {
+                await host.shutdown()
+                try? FileManager.default.removeItem(atPath: directory)
+            }
+        }
+        try await host.probeProviders()
+        let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
+        defer { client.close() }
+
+        let instance = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(instance.state == .ready)
+
+        let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with {
+            $0.instanceID = instance.id
+            $0.loginTarget = "openai-codex"
+        })
+        #expect(plan.plan.action == .login)
+        #expect(plan.plan.commands == [script])
+
+        let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instance.id })
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
+            $0.instanceID = instance.id
+            $0.action = .login
+            $0.loginTarget = "openai-codex"
+        })
+
+        var sawBanner = false
+        var terminal: VPSetupFlow?
+        var sentInput = false
+        for try await item in stream.items {
+            let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
+            let text = String(decoding: update.output, as: UTF8.self)
+            if text.contains("https://example.com/auth") { sawBanner = true }
+            if sawBanner && !sentInput {
+                // Wait past multiple loginPollInterval ticks to verify pollLogin does not kill the step.
+                try await Task.sleep(for: .milliseconds(200))
+                let mid = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+                #expect(mid.state == .ready)
+                sentInput = true
+                let _: VPEmpty = try await client.call(.providerSetupInput, VPProviderSetupInputRequest.with {
+                    $0.instanceID = instance.id
+                    $0.data = Data("go\n".utf8)
+                })
+            }
+            if [.succeeded, .failed, .cancelled].contains(update.flow.phase) {
+                terminal = update.flow
+                break
+            }
+        }
+        #expect(terminal?.phase == .succeeded)
+        let after = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
+        #expect(after.state == .ready)
+    }
+}

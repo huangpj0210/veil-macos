@@ -1,0 +1,745 @@
+// Veil Protocol (VP) v1 — domain DTOs that clients render. Architecture §5.
+//
+// Identifiers are typed, time-ordered strings (`thr_…`, `trn_…`). Times are
+// Unix epoch milliseconds. Natural-language fields only ever carry user- or
+// agent-authored content; host-generated text is always a code plus args.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/frame.proto";
+
+option swift_prefix = "VP";
+
+enum RuntimeMode {
+  RUNTIME_MODE_UNSPECIFIED = 0;
+  RUNTIME_MODE_SUPERVISED = 1;
+  RUNTIME_MODE_AUTO_ACCEPT_EDITS = 2;
+  RUNTIME_MODE_AUTO = 3;
+  RUNTIME_MODE_FULL_ACCESS = 4;
+}
+
+enum WorkMode {
+  WORK_MODE_UNSPECIFIED = 0;
+  WORK_MODE_DIRECT = 1;
+  WORK_MODE_ORCHESTRATED = 2;
+}
+
+enum WorkspaceMode {
+  WORKSPACE_MODE_UNSPECIFIED = 0;
+  // Shares the project's main checkout. Branch switching is blocked while running.
+  WORKSPACE_MODE_MAIN = 1;
+  // A dedicated git worktree and branch.
+  WORKSPACE_MODE_WORKTREE = 2;
+  // A scratch directory for a thread without a project.
+  WORKSPACE_MODE_SCRATCH = 3;
+}
+
+message ModelSelection {
+  string instance_id = 1;
+  // Empty means "the instance's default model".
+  string model = 2;
+  // Reasoning effort and similar; the value space is published by the agent.
+  // Keys: `effort` (one of `ModelInfo.efforts`) and `service_tier` (an id
+  // from `ModelInfo.service_tiers`, or empty for the standard tier). A
+  // missing key leaves the agent's own default in place.
+  map<string, string> options = 3;
+}
+
+enum ProjectStatus {
+  PROJECT_STATUS_UNSPECIFIED = 0;
+  PROJECT_STATUS_INSPECTING = 1;
+  PROJECT_STATUS_READY = 2;
+  PROJECT_STATUS_UNAVAILABLE = 3;
+}
+
+message ProjectDefaults {
+  string driver = 1;
+  string model = 2;
+  RuntimeMode runtime_mode = 3;
+  WorkspaceMode workspace_mode = 4;
+}
+
+message Project {
+  string id = 1;
+  string name = 2;
+  string root_path = 3;
+  ProjectStatus status = 4;
+  bool is_git_repo = 5;
+  string default_branch = 6;
+  string remote_url = 7;
+  int64 created_at_ms = 8;
+  VeilError error = 9;
+  ProjectDefaults defaults = 10;
+}
+
+// Derived on the host (§5.3); clients render it and never infer it themselves.
+enum ThreadStatus {
+  THREAD_STATUS_UNSPECIFIED = 0;
+  THREAD_STATUS_IDLE = 1;
+  THREAD_STATUS_QUEUED = 2;
+  THREAD_STATUS_PREPARING = 3;
+  THREAD_STATUS_STARTING = 4;
+  THREAD_STATUS_RUNNING = 5;
+  THREAD_STATUS_WAITING_APPROVAL = 6;
+  THREAD_STATUS_WAITING_ANSWER = 7;
+  THREAD_STATUS_WAITING_GATE = 8;
+  THREAD_STATUS_NEEDS_REVIEW = 9;
+  THREAD_STATUS_FAILED = 10;
+  THREAD_STATUS_LIMITED = 11;
+  THREAD_STATUS_CANNOT_RUN = 12;
+  THREAD_STATUS_WAITING_HANDBACK = 13;
+  THREAD_STATUS_INTERRUPTED = 14;
+}
+
+enum ThreadLifecycle {
+  THREAD_LIFECYCLE_UNSPECIFIED = 0;
+  THREAD_LIFECYCLE_ACTIVE = 1;
+  THREAD_LIFECYCLE_DONE = 2;
+  THREAD_LIFECYCLE_LATER = 3;
+  THREAD_LIFECYCLE_ARCHIVED = 4;
+}
+
+// Sidebar grouping (requirements §5.10, §5.11). Computed on the host so the
+// menu bar, Dynamic Island and badges always agree.
+enum ThreadGroup {
+  THREAD_GROUP_UNSPECIFIED = 0;
+  THREAD_GROUP_PINNED = 1;
+  THREAD_GROUP_NEEDS_YOU = 2;
+  THREAD_GROUP_IN_PROGRESS = 3;
+  THREAD_GROUP_DONE = 4;
+  THREAD_GROUP_LATER = 5;
+  THREAD_GROUP_ARCHIVED = 6;
+}
+
+message ChangeStats {
+  uint32 files = 1;
+  uint32 additions = 2;
+  uint32 deletions = 3;
+}
+
+message ThreadSummary {
+  string id = 1;
+  string project_id = 2;
+  // User- or agent-authored. Empty until one exists; clients show a placeholder.
+  string title = 3;
+  ThreadStatus status = 4;
+  ThreadGroup group = 5;
+  ThreadLifecycle lifecycle = 6;
+  bool pinned = 7;
+  // Driver kind of the last turn that ran ("codex", "claude", …), falling back to the selected provider, for the icon.
+  string driver = 8;
+  ModelSelection selection = 9;
+  RuntimeMode runtime_mode = 10;
+  WorkMode work_mode = 11;
+  WorkspaceMode workspace_mode = 12;
+  uint32 pending_requests = 13;
+  ChangeStats change_stats = 14;
+  string parent_thread_id = 15;
+  string branch = 16;
+  string workspace_path = 17;
+  // Why the thread cannot run or failed, with recovery actions.
+  VeilError status_error = 18;
+  int64 created_at_ms = 19;
+  int64 updated_at_ms = 20;
+  // True when the status is a weak "needs you" (review, handback).
+  bool weak_attention = 21;
+  // Start of the active or latest turn, and its end once it finished (0 while running).
+  int64 turn_started_at_ms = 22;
+  int64 turn_completed_at_ms = 23;
+  // The selected session's latest measurement, independent of turn accounting.
+  // Absent until the agent reports occupancy, or after a context reset.
+  ContextUsage context_usage = 24;
+}
+
+message ContextUsage {
+  uint64 used_tokens = 1;
+  // A zero limit means the provider did not publish one.
+  uint64 window_tokens = 2;
+  uint64 auto_compact_tokens = 3;
+  int64 reported_at_ms = 4;
+}
+
+enum TurnStatus {
+  TURN_STATUS_UNSPECIFIED = 0;
+  TURN_STATUS_QUEUED = 1;
+  TURN_STATUS_STARTING = 2;
+  TURN_STATUS_RUNNING = 3;
+  TURN_STATUS_WAITING_REQUEST = 4;
+  TURN_STATUS_COMPLETED = 5;
+  TURN_STATUS_INTERRUPTED = 6;
+  TURN_STATUS_FAILED = 7;
+  TURN_STATUS_LIMITED = 8;
+}
+
+message Usage {
+  uint64 input_tokens = 1;
+  uint64 cached_input_tokens = 2;
+  uint64 output_tokens = 3;
+  uint64 reasoning_tokens = 4;
+}
+
+message Turn {
+  string id = 1;
+  string thread_id = 2;
+  uint32 ordinal = 3;
+  TurnStatus status = 4;
+  string driver = 5;
+  ModelSelection selection = 6;
+  int64 queued_at_ms = 7;
+  int64 started_at_ms = 8;
+  int64 completed_at_ms = 9;
+  VeilError error = 10;
+  int64 limit_reset_at_ms = 11;
+  Usage usage = 12;
+  // What the turn changed (its own checkpoints compared); unset until captured.
+  ChangeStats change_stats = 13;
+}
+
+// A file sent with a message (THR-04): an uploaded blob (`blob_id`), or a file
+// already on the host referenced in place (`path`, e.g. `@file` in the workspace).
+message Attachment {
+  string blob_id = 1;
+  string file_name = 2;
+  string media_type = 3;
+  uint64 byte_size = 4;
+  string path = 5;
+}
+
+enum ItemKind {
+  ITEM_KIND_UNSPECIFIED = 0;
+  ITEM_KIND_USER_MESSAGE = 1;
+  ITEM_KIND_ASSISTANT_MESSAGE = 2;
+  ITEM_KIND_REASONING = 3;
+  ITEM_KIND_COMMAND = 4;
+  ITEM_KIND_FILE_CHANGE = 5;
+  ITEM_KIND_TOOL_CALL = 6;
+  ITEM_KIND_PLAN = 7;
+  ITEM_KIND_WEB_SEARCH = 8;
+  // Host-generated notice; rendered from `notice.code` and `notice.args`.
+  ITEM_KIND_NOTICE = 9;
+  ITEM_KIND_ERROR = 10;
+  ITEM_KIND_AGENT_SWITCH = 11;
+}
+
+enum ItemStatus {
+  ITEM_STATUS_UNSPECIFIED = 0;
+  ITEM_STATUS_IN_PROGRESS = 1;
+  ITEM_STATUS_COMPLETED = 2;
+  ITEM_STATUS_FAILED = 3;
+  ITEM_STATUS_DECLINED = 4;
+  ITEM_STATUS_INTERRUPTED = 5;
+}
+
+message CommandInfo {
+  string command = 1;
+  string cwd = 2;
+  optional int32 exit_code = 3;
+  int64 duration_ms = 4;
+  // First and last lines only; the full output is fetched on demand (§6.4).
+  string output_summary = 5;
+  uint64 output_bytes = 6;
+}
+
+enum FileChangeKind {
+  FILE_CHANGE_KIND_UNSPECIFIED = 0;
+  FILE_CHANGE_KIND_ADD = 1;
+  FILE_CHANGE_KIND_MODIFY = 2;
+  FILE_CHANGE_KIND_DELETE = 3;
+  FILE_CHANGE_KIND_MOVE = 4;
+}
+
+message FileChange {
+  string path = 1;
+  FileChangeKind kind = 2;
+  uint32 additions = 3;
+  uint32 deletions = 4;
+  string moved_from = 5;
+}
+
+message ToolCallInfo {
+  string server = 1;
+  string tool = 2;
+  string arguments_summary = 3;
+  string result_summary = 4;
+  // A native child is read-only. Its task and result use the summaries above.
+  NativeSubagent subagent = 5;
+}
+
+message NativeSubagent {
+  string driver = 1;
+  string name = 2;
+  string model = 3;
+  string progress = 4;
+  uint32 tool_count = 5;
+  // A parent turn can end without a final report from the child.
+  bool reported_outcome = 6;
+  uint64 step_count = 7;
+}
+
+enum PlanStepStatus {
+  PLAN_STEP_STATUS_UNSPECIFIED = 0;
+  PLAN_STEP_STATUS_PENDING = 1;
+  PLAN_STEP_STATUS_IN_PROGRESS = 2;
+  PLAN_STEP_STATUS_COMPLETED = 3;
+}
+
+message PlanStep {
+  string text = 1;
+  PlanStepStatus status = 2;
+}
+
+message PlanInfo {
+  string explanation = 1;
+  repeated PlanStep steps = 2;
+}
+
+message Notice {
+  string code = 1;
+  map<string, string> args = 2;
+}
+
+message Item {
+  string id = 1;
+  string thread_id = 2;
+  string turn_id = 3;
+  // Stable, gap-free order within the thread.
+  uint64 ordinal = 4;
+  ItemKind kind = 5;
+  ItemStatus status = 6;
+  // Message or reasoning text. Snapshots may truncate; see `text_truncated`.
+  string text = 7;
+  bool text_truncated = 8;
+  CommandInfo command = 9;
+  repeated FileChange file_changes = 10;
+  ToolCallInfo tool_call = 11;
+  PlanInfo plan = 12;
+  Notice notice = 13;
+  VeilError error = 14;
+  string client_message_id = 15;
+  int64 created_at_ms = 16;
+  int64 updated_at_ms = 17;
+  // User messages: what was attached.
+  repeated Attachment attachments = 18;
+  // User messages: threads referenced with `@thread` (THR-04).
+  repeated string thread_refs = 19;
+}
+
+enum RequestKind {
+  REQUEST_KIND_UNSPECIFIED = 0;
+  REQUEST_KIND_COMMAND_APPROVAL = 1;
+  REQUEST_KIND_FILE_CHANGE_APPROVAL = 2;
+  REQUEST_KIND_PERMISSION_APPROVAL = 3;
+  REQUEST_KIND_MCP_ELICITATION = 4;
+  REQUEST_KIND_QUESTION = 5;
+  REQUEST_KIND_GATE = 6;
+  REQUEST_KIND_SWITCH_SUGGESTION = 7;
+  REQUEST_KIND_BROWSER_HANDOFF = 8;
+  // BRW-07: `reason` is the site the agent wants to visit.
+  REQUEST_KIND_BROWSER_SITE = 9;
+  // A page asked for permissions: `reason` is the origin, `paths` the permission names.
+  REQUEST_KIND_BROWSER_PERMISSION = 10;
+  // SRF-08: first agent use of a hosted browser or device. `reason` is
+  // "browser" or "device"; consent is remembered for the project on the host.
+  REQUEST_KIND_SURFACE_ACCESS = 11;
+}
+
+// Risk only ever raises the authentication bar; it never auto-approves (APR-04).
+enum Risk {
+  RISK_UNSPECIFIED = 0;
+  RISK_LOW = 1;
+  RISK_MEDIUM = 2;
+  RISK_HIGH = 3;
+}
+
+enum RequestStatus {
+  REQUEST_STATUS_UNSPECIFIED = 0;
+  REQUEST_STATUS_OPEN = 1;
+  REQUEST_STATUS_RESOLVED = 2;
+  // Withdrawn by the agent or settled by a terminal path (turn ended, process lost).
+  REQUEST_STATUS_CANCELLED = 3;
+}
+
+enum DecisionKind {
+  DECISION_KIND_UNSPECIFIED = 0;
+  DECISION_KIND_ACCEPT = 1;
+  DECISION_KIND_ACCEPT_FOR_SESSION = 2;
+  DECISION_KIND_DECLINE = 3;
+  // Decline and stop the turn.
+  DECISION_KIND_CANCEL = 4;
+  // Answer a question.
+  DECISION_KIND_ANSWER = 5;
+  // Decline and keep refusing similar requests for this session.
+  DECISION_KIND_DECLINE_FOR_SESSION = 6;
+}
+
+// A decision option as offered by the agent. `id` is the agent's native option
+// identifier, passed through unchanged; `label` is agent-authored, shown only
+// when the client does not know `kind`.
+message DecisionOption {
+  string id = 1;
+  DecisionKind kind = 2;
+  string label = 3;
+}
+
+message QuestionOption {
+  string label = 1;
+  string description = 2;
+  bool recommended = 3;
+}
+
+message Question {
+  string id = 1;
+  string header = 2;
+  string text = 3;
+  repeated QuestionOption options = 4;
+  bool allow_other = 5;
+  bool secret = 6;
+  bool multi_select = 7;
+  bool multiline = 8;
+  string prefill = 9;
+  string placeholder = 10;
+}
+
+message Answer {
+  string question_id = 1;
+  repeated string values = 2;
+}
+
+message Decision {
+  DecisionKind kind = 1;
+  // Native option id when the agent offered options.
+  string option_id = 2;
+  // Optional feedback sent to the agent with a decline.
+  string feedback = 3;
+  repeated Answer answers = 4;
+}
+
+message Resolution {
+  Decision decision = 1;
+  // Empty when resolved by the host itself (policy) or by a terminal path.
+  string device_id = 2;
+  int64 resolved_at_ms = 3;
+}
+
+message RuntimeRequest {
+  string id = 1;
+  // Owning thread (may be a subagent thread).
+  string thread_id = 2;
+  // Thread that presents the request: the top-most ancestor (§8.4).
+  string present_thread_id = 3;
+  string turn_id = 4;
+  string item_id = 5;
+  RequestKind kind = 6;
+  Risk risk = 7;
+  RequestStatus status = 8;
+  string command = 9;
+  string cwd = 10;
+  // Agent-authored reason, shown verbatim.
+  string reason = 11;
+  repeated string paths = 12;
+  repeated DecisionOption options = 13;
+  repeated Question questions = 14;
+  Resolution resolution = 15;
+  int64 created_at_ms = 16;
+  // Non-localized source identifier (e.g., MCP server name or subagent title).
+  string source_label = 17;
+}
+
+enum ProviderSetupState {
+  PROVIDER_SETUP_STATE_UNSPECIFIED = 0;
+  PROVIDER_SETUP_STATE_CHECKING = 1;
+  PROVIDER_SETUP_STATE_NOT_INSTALLED = 2;
+  PROVIDER_SETUP_STATE_INSTALLING = 3;
+  PROVIDER_SETUP_STATE_NOT_LOGGED_IN = 4;
+  PROVIDER_SETUP_STATE_LOGGING_IN = 5;
+  PROVIDER_SETUP_STATE_READY = 6;
+  PROVIDER_SETUP_STATE_UPDATE_AVAILABLE = 7;
+  PROVIDER_SETUP_STATE_VERSION_TOO_LOW = 8;
+  PROVIDER_SETUP_STATE_CANNOT_AUTO_UPDATE = 9;
+  PROVIDER_SETUP_STATE_ERROR = 10;
+  // A first-release agent this host build has no adapter for yet. Only
+  // passive detection runs: `executable_path` and `version` are set when the
+  // CLI is installed. It offers no setup and no thread can pick it.
+  PROVIDER_SETUP_STATE_UNSUPPORTED = 11;
+}
+
+// Who manages an installed CLI (§7.8). Standalone, Homebrew and npm installs
+// update through whoever owns them; anything else gets manual steps.
+enum InstallSource {
+  INSTALL_SOURCE_UNSPECIFIED = 0;
+  INSTALL_SOURCE_STANDALONE = 1;
+  INSTALL_SOURCE_HOMEBREW = 2;
+  // npm and other package managers.
+  INSTALL_SOURCE_PACKAGE_MANAGER = 3;
+  INSTALL_SOURCE_UNKNOWN = 4;
+  // A version manager pins the exact version (mise, asdf, …).
+  INSTALL_SOURCE_VERSION_MANAGER = 5;
+}
+
+enum AuthMode {
+  AUTH_MODE_UNSPECIFIED = 0;
+  AUTH_MODE_VENDOR_CLI = 1;
+  AUTH_MODE_API_KEY = 2;
+  AUTH_MODE_CLOUD_PROVIDER = 3;
+  AUTH_MODE_PARTNER_OAUTH = 4;
+}
+
+enum McpSupport {
+  MCP_SUPPORT_UNSPECIFIED = 0;
+  MCP_SUPPORT_NONE = 1;
+  MCP_SUPPORT_STDIO = 2;
+  MCP_SUPPORT_HTTP = 3;
+}
+
+// How one unified permission mode is realized by this agent (APR-08).
+message RuntimeModeSupport {
+  RuntimeMode mode = 1;
+  // Exact native mode id or control combination. Empty when the adapter mediates
+  // approvals without a named provider mode.
+  string native_id = 2;
+  // Provider-published display name when one exists.
+  string native_name = 3;
+  // Effective fallback when the unified mode itself is unsupported.
+  RuntimeMode fallback = 4;
+}
+
+enum LoginTargetKind {
+  LOGIN_TARGET_KIND_UNSPECIFIED = 0;
+  LOGIN_TARGET_KIND_ACCOUNT_PLAN = 1;
+  LOGIN_TARGET_KIND_REGION = 2;
+  LOGIN_TARGET_KIND_MODEL_PROVIDER = 3;
+}
+
+message ModelProviderOption {
+  string id = 1;
+  string display_name = 2;
+  bool account_login = 3;
+  string api_key_env_var = 4;
+}
+
+enum SessionBinding {
+  SESSION_BINDING_UNSPECIFIED = 0;
+  SESSION_BINDING_SHARED = 1;
+  SESSION_BINDING_PER_MODEL = 2;
+  SESSION_BINDING_PER_MODEL_AND_EFFORT = 3;
+}
+
+// What the agent natively supports (§7.3). Clients show only these; nothing
+// is simulated.
+message Capabilities {
+  repeated RuntimeMode permission_modes = 1;
+  bool steer = 2;
+  bool resume = 3;
+  bool rollback = 4;
+  bool fork = 5;
+  bool plan_mode = 6;
+  bool model_switch_in_session = 7;
+  bool native_history_injection = 8;
+  bool system_instructions = 9;
+  bool structured_output = 10;
+  bool image_input = 11;
+  McpSupport mcp = 12;
+  bool native_subagents = 13;
+  bool usage_reporting = 14;
+  bool compaction = 15;
+  repeated RuntimeModeSupport mode_support = 16;
+  reserved 17;
+  reserved "account_models_require_app";
+  // Public examples from that app. Never selectable models or evidence of entitlement.
+  repeated string app_account_model_examples = 18;
+  // Vendor CLI sign-in variants, keyed by their allowlisted setup target.
+  map<string, string> account_login_targets = 19;
+  // A passive account quota query, independent of per-turn token reporting.
+  bool account_usage = 20;
+  // Synthetic/example driver (e.g. replay) that cannot be configured or created by users.
+  bool is_synthetic = 21;
+  // Semantic category of `account_login_targets` (account plans vs. login regions).
+  LoginTargetKind login_target_kind = 22;
+  // Environment variable label when this agent supports API key authentication (ONB-04, PRV-10).
+  string api_key_env_var = 23;
+  // True when approval responses natively deliver user decline feedback to the agent (APR-02).
+  bool decline_feedback_in_approval = 24;
+  // Prefix added to skill names when invoked via `/` (e.g. `skill:` for Pi).
+  string skill_command_prefix = 25;
+  // Upstream model providers configurable inside a single instance (e.g. Pi).
+  repeated ModelProviderOption model_providers = 26;
+}
+
+enum SlashCommandKind {
+  SLASH_COMMAND_KIND_UNSPECIFIED = 0;
+  SLASH_COMMAND_KIND_COMMAND = 1;
+  SLASH_COMMAND_KIND_SKILL = 2;
+}
+
+message SlashCommand {
+  string name = 1;
+  string description = 2;
+  string input_hint = 3;
+  SlashCommandKind kind = 4;
+}
+
+// A processing tier the agent offers for a model besides the standard one,
+// such as a faster tier at higher usage. Name and description are agent-authored.
+message ServiceTier {
+  string id = 1;
+  string display_name = 2;
+  string description = 3;
+}
+
+message ModelInfo {
+  string id = 1;
+  // Agent-published display name.
+  string display_name = 2;
+  bool is_default = 3;
+  repeated string efforts = 4;
+  string default_effort = 5;
+  // The agent leaves it out of its default list; pickers show it on request.
+  bool hidden = 6;
+  repeated ServiceTier service_tiers = 7;
+  // Empty means the standard tier.
+  string default_service_tier = 8;
+  // Optional upstream provider within this agent, distinct from the Veil
+  // instance. Filter by this id, but always send the full opaque model id.
+  string provider_id = 9;
+  string provider_name = 10;
+  // An official headless CLI route. Availability depends on a separate vendor
+  // login. Each such model owns a resumable session without interactive approvals.
+  string prompt_login_target = 11;
+  SessionBinding session_binding = 12;
+  bool non_interactive_approvals = 13;
+  bool excludes_external_mcp = 14;
+}
+
+// Per-instance user defaults saved on the host (OPS-01, PRV-08).
+message ProviderPreferences {
+  string default_model = 1;
+  string default_effort = 2;
+  string default_service_tier = 3;
+  RuntimeMode default_runtime_mode = 4;
+  bool show_hidden_models = 5;
+}
+
+message ProviderInstance {
+  string id = 1;
+  string driver = 2;
+  // User-defined name; empty means "use the driver's localized name".
+  string display_name = 3;
+  ProviderSetupState state = 4;
+  string version = 5;
+  string executable_path = 6;
+  AuthMode auth_mode = 7;
+  repeated ModelInfo models = 8;
+  Capabilities capabilities = 9;
+  VeilError error = 10;
+  int64 checked_at_ms = 11;
+  InstallSource install_source = 12;
+  // Set when the agent reports its account in a passive probe.
+  AccountInfo account = 13;
+  // The version the manifest recommends updating to (ONB-05); set only when
+  // it is newer than `version` and the agent otherwise runs.
+  string available_version = 14;
+  bool is_default = 15;
+  int64 created_at_ms = 16;
+  ProviderPreferences preferences = 17;
+  // Native slash commands and built-in skills advertised by this agent.
+  repeated SlashCommand slash_commands = 18;
+}
+
+// Key-value sub-detail within a usage window (e.g. MCP tool breakdown).
+message UsageWindowDetail {
+  string label = 1;
+  string value = 2;
+}
+
+// A single available reset credit ticket (e.g. Codex rateLimitResetCredits).
+message ResetCredit {
+  string title = 1;
+  // 0 when no expiry is reported.
+  int64 expires_at_ms = 2;
+}
+
+// Summary of free rate-limit reset credits available on the account.
+message ResetCredits {
+  uint32 available_count = 1;
+  repeated ResetCredit items = 2;
+}
+
+// One usage limit window the agent reports (PRV-09).
+message UsageWindow {
+  uint32 used_percent = 1;
+  // Length of the window; 0 when the agent does not say.
+  int64 window_minutes = 2;
+  // 0 when the agent does not say.
+  int64 resets_at_ms = 3;
+  // Agent-published model or quota pool name, empty for the overall plan.
+  string scope = 4;
+  enum Kind {
+    KIND_REGULAR = 0;
+    KIND_MONTHLY = 1;
+    KIND_SPENDING = 2;
+  }
+  Kind kind = 5;
+  // When the CLI reports a fractional percentage, keep it alongside the
+  // whole percentage understood by older clients.
+  optional double precise_used_percent = 6;
+  string used_amount = 7;
+  string limit_amount = 8;
+  string remaining_amount = 9;
+  repeated UsageWindowDetail details = 10;
+  string subtitle = 11;
+  bool is_bonus = 12;
+}
+
+// Absent when the provider does not report credits. An empty amount means
+// only availability is known. Credits are never assumed to be money.
+message CreditBalance {
+  string amount = 1;
+  bool unlimited = 2;
+  bool available = 3;
+}
+
+// What the agent says about the signed-in account. Never credentials or tokens
+// (requirements §7.3 C2). Display identity is only populated on live
+// provider.usage responses and is never persisted to Veil storage.
+message AccountInfo {
+  enum AccountNameKind {
+    ACCOUNT_NAME_KIND_UNSPECIFIED = 0;
+    ACCOUNT_NAME_KIND_EMAIL = 1;
+    ACCOUNT_NAME_KIND_USERNAME = 2;
+    ACCOUNT_NAME_KIND_ID = 3;
+  }
+  enum UsageLayout {
+    USAGE_LAYOUT_UNSPECIFIED = 0;
+    USAGE_LAYOUT_POOL_MATRIX = 1;
+    USAGE_LAYOUT_CADENCE_ARCS = 2;
+    USAGE_LAYOUT_CREDIT_VAULT = 3;
+    USAGE_LAYOUT_BURN_PACE = 4;
+    USAGE_LAYOUT_TIERED_RAIL = 5;
+    USAGE_LAYOUT_HORIZON_TRACKS = 6;
+    USAGE_LAYOUT_STRUCTURED_STACK = 7;
+  }
+  enum UsageAccent {
+    USAGE_ACCENT_UNSPECIFIED = 0;
+    USAGE_ACCENT_INDIGO = 1;
+    USAGE_ACCENT_EMERALD = 2;
+    USAGE_ACCENT_VIOLET = 3;
+    USAGE_ACCENT_AMBER = 4;
+    USAGE_ACCENT_COBALT = 5;
+    USAGE_ACCENT_CYAN = 6;
+    USAGE_ACCENT_TERRACOTTA = 7;
+  }
+  // The kind of login as a stable code, e.g. "chatgpt", "api_key", "amazon_bedrock".
+  string kind = 1;
+  // The agent's plan code, e.g. "plus"; empty when not reported.
+  string plan = 2;
+  repeated UsageWindow usage = 3;
+  CreditBalance credits = 4;
+  // Resolved non-secret display identity (priority: email > username > id).
+  string account_name = 5;
+  AccountNameKind account_name_kind = 6;
+  string workspace_name = 7;
+  ResetCredits reset_credits = 8;
+  UsageLayout layout = 9;
+  UsageAccent accent = 10;
+}

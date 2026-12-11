@@ -1,0 +1,191 @@
+// Veil Protocol (VP) v1 — host-owned scheduled & recurring tasks.
+//
+// Natural-language fields only ever carry user- or agent-authored names and
+// instructions; schedule descriptions and pause reasons are structured so each
+// client formats them in its own locale (ADR-17, I18N-01 ~ I18N-06).
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/frame.proto";
+import "veil/vp/v1/model.proto";
+
+option swift_prefix = "VP";
+
+enum ScheduleFrequency {
+  SCHEDULE_FREQUENCY_UNSPECIFIED = 0;
+  // One-time execution ("Does not repeat").
+  SCHEDULE_FREQUENCY_ONCE = 1;
+  SCHEDULE_FREQUENCY_DAILY = 2;
+  SCHEDULE_FREQUENCY_WEEKLY = 3;
+  SCHEDULE_FREQUENCY_MONTHLY = 4;
+  SCHEDULE_FREQUENCY_ANNUALLY = 5;
+  // Granular repeat interval, weekdays, and end condition ("Custom").
+  SCHEDULE_FREQUENCY_CUSTOM = 6;
+}
+
+enum ScheduleUnit {
+  SCHEDULE_UNIT_UNSPECIFIED = 0;
+  SCHEDULE_UNIT_DAY = 1;
+  SCHEDULE_UNIT_WEEK = 2;
+  SCHEDULE_UNIT_MONTH = 3;
+  SCHEDULE_UNIT_YEAR = 4;
+}
+
+enum ScheduleEndKind {
+  SCHEDULE_END_KIND_UNSPECIFIED = 0;
+  SCHEDULE_END_KIND_NEVER = 1;
+  SCHEDULE_END_KIND_ON_DATE = 2;
+  SCHEDULE_END_KIND_AFTER_COUNT = 3;
+}
+
+message ScheduleRule {
+  ScheduleFrequency frequency = 1;
+  // Repeat every N units (default 1).
+  uint32 interval = 2;
+  // Unit for CUSTOM recurrences (inferred for standard frequencies).
+  ScheduleUnit unit = 3;
+  // Time of day in `timezone` (0–23 and 0–59).
+  uint32 hour = 4;
+  uint32 minute = 5;
+  // ISO-8601 weekdays: 1 = Monday … 7 = Sunday.
+  repeated uint32 weekdays = 6;
+  // Day of month (1–31), clamped to the month's length when shorter.
+  uint32 month_day = 7;
+  // Month of year (1–12), for ANNUALLY or YEAR custom rules.
+  uint32 month = 8;
+  // For ONCE: exact run timestamp. For recurring: anchor start timestamp.
+  int64 start_at_ms = 9;
+  // IANA timezone identifier (e.g. "Asia/Shanghai"); empty uses host local timezone.
+  string timezone = 10;
+  ScheduleEndKind end_kind = 11;
+  // Inclusive end timestamp when `end_kind == ON_DATE`.
+  int64 end_at_ms = 12;
+  // Total runs before completing when `end_kind == AFTER_COUNT`.
+  uint32 max_occurrences = 13;
+  // Canonical RFC 5545 RRULE representation for Recurring schedules.
+  string rrule = 14;
+}
+
+enum ScheduledTaskStatus {
+  SCHEDULED_TASK_STATUS_UNSPECIFIED = 0;
+  SCHEDULED_TASK_STATUS_ACTIVE = 1;
+  SCHEDULED_TASK_STATUS_PAUSED = 2;
+  SCHEDULED_TASK_STATUS_COMPLETED = 3;
+}
+
+enum SchedulePauseReason {
+  SCHEDULE_PAUSE_REASON_UNSPECIFIED = 0;
+  SCHEDULE_PAUSE_REASON_USER = 1;
+  SCHEDULE_PAUSE_REASON_THREAD_ARCHIVED = 2;
+  SCHEDULE_PAUSE_REASON_AWAITING_USER_ACTION = 3;
+  SCHEDULE_PAUSE_REASON_AGENT_UNAVAILABLE = 4;
+}
+
+enum ScheduleRunOutcome {
+  SCHEDULE_RUN_OUTCOME_UNSPECIFIED = 0;
+  SCHEDULE_RUN_OUTCOME_RUNNING = 1;
+  SCHEDULE_RUN_OUTCOME_SUCCEEDED = 2;
+  SCHEDULE_RUN_OUTCOME_FAILED = 3;
+}
+
+message ScheduledTask {
+  string id = 1;
+  string name = 2;
+  string instructions = 3;
+  ScheduleRule rule = 4;
+  ScheduledTaskStatus status = 5;
+  SchedulePauseReason pause_reason = 6;
+  // Linked conversation thread; created automatically on first run when empty.
+  string thread_id = 7;
+  string project_id = 8;
+  WorkspaceMode workspace_mode = 9;
+  ModelSelection selection = 10;
+  RuntimeMode runtime_mode = 11;
+  // 0 when paused or completed.
+  int64 next_run_at_ms = 12;
+  int64 last_run_at_ms = 13;
+  string last_turn_id = 14;
+  ScheduleRunOutcome last_run_outcome = 15;
+  VeilError last_error = 16;
+  uint32 run_count = 17;
+  int64 created_at_ms = 18;
+  int64 updated_at_ms = 19;
+}
+
+// schedule.list
+message ScheduleListRequest {
+  string thread_id = 1;
+  string project_id = 2;
+  bool include_completed = 3;
+}
+
+message ScheduleListResponse {
+  repeated ScheduledTask tasks = 1;
+}
+
+// schedule.create
+message ScheduleCreateRequest {
+  string name = 1;
+  string instructions = 2;
+  ScheduleRule rule = 3;
+  string thread_id = 4;
+  string project_id = 5;
+  WorkspaceMode workspace_mode = 6;
+  ModelSelection selection = 7;
+  RuntimeMode runtime_mode = 8;
+  bool paused = 9;
+}
+
+// schedule.update
+message ScheduleUpdateRequest {
+  string task_id = 1;
+  optional string name = 2;
+  optional string instructions = 3;
+  ScheduleRule rule = 4;
+  ScheduledTaskStatus status = 5;
+  optional string thread_id = 6;
+  optional string project_id = 7;
+  WorkspaceMode workspace_mode = 8;
+  ModelSelection selection = 9;
+  RuntimeMode runtime_mode = 10;
+}
+
+message ScheduledTaskResponse {
+  ScheduledTask task = 1;
+}
+
+// schedule.delete
+message ScheduleDeleteRequest {
+  string task_id = 1;
+}
+
+// schedule.run: runs a scheduled task immediately without altering its recurring cadence.
+message ScheduleRunRequest {
+  string task_id = 1;
+}
+
+message ScheduleRunResponse {
+  ScheduledTask task = 1;
+  string thread_id = 2;
+  string turn_id = 3;
+}
+
+// schedule.subscribe: live stream of ScheduleUpdate.
+message ScheduleSubscribeRequest {}
+
+message ScheduleSnapshot {
+  repeated ScheduledTask tasks = 1;
+}
+
+message ScheduleDelta {
+  repeated ScheduledTask tasks = 1;
+  repeated string removed_task_ids = 2;
+}
+
+message ScheduleUpdate {
+  oneof kind {
+    ScheduleSnapshot snapshot = 1;
+    ScheduleDelta delta = 2;
+  }
+}
