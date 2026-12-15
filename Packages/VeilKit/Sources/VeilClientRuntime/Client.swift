@@ -332,6 +332,7 @@ public final class VPClient: Sendable {
                 transport.send(.with {
                     $0.hello = .with {
                         $0.version = VPProtocol.current
+                        $0.schemaFingerprint = VPProtocol.schemaFingerprint
                         $0.kind = kind
                         $0.appVersion = appVersion
                         $0.clientInstanceID = clientInstanceID
@@ -346,15 +347,28 @@ public final class VPClient: Sendable {
             continuation?.resume(throwing: CancellationError())
         }
         if reply.hasError { throw Failure.handshakeRejected(reply.error) }
+        guard reply.schemaFingerprint == VPProtocol.schemaFingerprint else {
+            close()
+            throw Failure.handshakeRejected(VPVeilError(code: VPErrorCode.protocolUnsupportedVersion,
+                args: ["client": VPProtocol.shortFingerprint(VPProtocol.schemaFingerprint),
+                       "host": VPProtocol.shortFingerprint(reply.schemaFingerprint)]))
+        }
         return reply
     }
 
-    /// One call. Mutating ops get a fresh command id unless the caller passes
-    /// one (pass the same id again to retry safely).
-    public func call<Response: Message>(_ op: VPOperation, _ request: some Message = VPEmpty(), commandID: String? = nil,
+    /// One call with an empty request.
+    public func call<Response>(_ op: VPOp<VPEmpty, Response>, commandID: String? = nil,
+                               as _: Response.Type = Response.self) async throws -> Response {
+        try await call(op, VPEmpty(), commandID: commandID)
+    }
+
+    /// One call. The operation fixes the request and response types (§11.3).
+    /// Mutating ops get a fresh command id unless the caller passes one (pass
+    /// the same id again to retry safely).
+    public func call<Request, Response>(_ op: VPOp<Request, Response>, _ request: Request, commandID: String? = nil,
                                         as _: Response.Type = Response.self) async throws -> Response {
         let payload: Data = try request.serializedData()
-        let command = op.requiresCommandID ? (commandID ?? TypeID.make("cmd")) : ""
+        let command = op.operation.requiresCommandID ? (commandID ?? TypeID.make("cmd")) : ""
         let callID = state.withLock { state -> UInt64? in
             guard !state.closed else { return nil }
             defer { state.nextID += 1 }
@@ -364,7 +378,7 @@ public final class VPClient: Sendable {
         let frame = VPFrame.with {
             $0.request = .with {
                 $0.id = id
-                $0.op = op.rawValue
+                $0.op = op.operation.rawValue
                 $0.payload = payload
                 $0.commandID = command
             }

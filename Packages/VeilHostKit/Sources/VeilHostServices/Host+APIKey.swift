@@ -8,24 +8,15 @@ extension HostContext {
     // MARK: Provider API Key Authentication (ONB-04, PRV-10)
 
     func putProviderAPIKey(_ request: VPProviderAPIKeyPutRequest, commandID: String, origin: Origin) async throws -> VPProviderUpdateResponse {
-        guard case .local = origin else {
-            throw DomainError(VPErrorCode.notAuthorized, ["op": VPOperation.providerAPIKeyPut.rawValue])
-        }
-        let id: InstanceID = try Self.id(request.instanceID, "instance_id")
         let trimmed = request.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("\0"), !trimmed.contains("\r"), !trimmed.contains("\n") else {
             throw DomainError(VPErrorCode.invalidArgument, ["field": "api_key"])
         }
-        guard let record = await processor.read({ $0.instances[id] }) else {
-            throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue])
-        }
-        guard let driver = drivers[record.driver], !driver.descriptor.isPlaceholder, !driver.descriptor.isSynthetic,
-              let support = driver.descriptor.apiKeySupport else {
-            throw DomainError(VPErrorCode.providerUnsupported, ["driver": record.driver])
-        }
-        guard !(await setup.isRunning(id)) else {
-            throw DomainError(VPErrorCode.setupAlreadyRunning, ["instance": id.rawValue])
-        }
+        let (id, record, driver, support) = try await resolveAPIKeyTarget(
+            instanceID: request.instanceID,
+            origin: origin,
+            operation: .providerAPIKeyPut
+        )
 
         let modelProvider = request.modelProvider.trimmingCharacters(in: .whitespacesAndNewlines)
         switch support {
@@ -54,35 +45,15 @@ extension HostContext {
             try await library.setAPIKey(trimmed, for: id, environmentVariable: envVar)
         }
 
-        let revision = try await library.invalidate(id)
-        try await processor.submit(.environmentRevisions([id: revision]))
-        await driver.closeInstance(id)
-        try? await probe(only: id)
-        if case .modelProviders = support {
-            try? await harvester.refresh(id)
-        }
-
-        guard let updated = await processor.read({ $0.instances[id] }) else {
-            throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue])
-        }
-        return VPProviderUpdateResponse.with { $0.provider = VPMap.instance(updated) }
+        return try await finalizeAPIKeyChange(id: id, driver: driver, support: support)
     }
 
     func deleteProviderAPIKey(_ request: VPProviderAPIKeyDeleteRequest, commandID: String, origin: Origin) async throws -> VPProviderUpdateResponse {
-        guard case .local = origin else {
-            throw DomainError(VPErrorCode.notAuthorized, ["op": VPOperation.providerAPIKeyDelete.rawValue])
-        }
-        let id: InstanceID = try Self.id(request.instanceID, "instance_id")
-        guard let record = await processor.read({ $0.instances[id] }) else {
-            throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue])
-        }
-        guard let driver = drivers[record.driver], !driver.descriptor.isPlaceholder, !driver.descriptor.isSynthetic,
-              let support = driver.descriptor.apiKeySupport else {
-            throw DomainError(VPErrorCode.providerUnsupported, ["driver": record.driver])
-        }
-        guard !(await setup.isRunning(id)) else {
-            throw DomainError(VPErrorCode.setupAlreadyRunning, ["instance": id.rawValue])
-        }
+        let (id, record, driver, support) = try await resolveAPIKeyTarget(
+            instanceID: request.instanceID,
+            origin: origin,
+            operation: .providerAPIKeyDelete
+        )
 
         let modelProvider = request.modelProvider.trimmingCharacters(in: .whitespacesAndNewlines)
         switch support {
@@ -123,6 +94,33 @@ extension HostContext {
             }
         }
 
+        return try await finalizeAPIKeyChange(id: id, driver: driver, support: support)
+    }
+
+    private func resolveAPIKeyTarget(
+        instanceID rawID: String,
+        origin: Origin,
+        operation: VPOperation
+    ) async throws -> (InstanceID, InstanceRecord, any ProviderDriver, APIKeySupport) {
+        let id: InstanceID = try Self.id(rawID, "instance_id")
+        guard let record = await processor.read({ $0.instances[id] }) else {
+            throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue])
+        }
+        guard let driver = drivers[record.driver], !driver.descriptor.isPlaceholder, !driver.descriptor.isSynthetic,
+              let support = driver.descriptor.apiKeySupport else {
+            throw DomainError(VPErrorCode.providerUnsupported, ["driver": record.driver])
+        }
+        guard !(await setup.isRunning(id)) else {
+            throw DomainError(VPErrorCode.setupAlreadyRunning, ["instance": id.rawValue])
+        }
+        return (id, record, driver, support)
+    }
+
+    private func finalizeAPIKeyChange(
+        id: InstanceID,
+        driver: any ProviderDriver,
+        support: APIKeySupport
+    ) async throws -> VPProviderUpdateResponse {
         let revision = try await library.invalidate(id)
         try await processor.submit(.environmentRevisions([id: revision]))
         await driver.closeInstance(id)
@@ -130,7 +128,6 @@ extension HostContext {
         if case .modelProviders = support {
             try? await harvester.refresh(id)
         }
-
         guard let updated = await processor.read({ $0.instances[id] }) else {
             throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue])
         }

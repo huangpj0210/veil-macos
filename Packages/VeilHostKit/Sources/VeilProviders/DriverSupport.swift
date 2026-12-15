@@ -79,11 +79,11 @@ actor AppServerPool<Server: PooledServer> {
     private struct InFlightEntry {
         let id: UUID
         let task: Task<Server, any Error>
-        var waiters: Int
     }
 
     private var servers: [Key: Server] = [:]
     private var inFlight: [Key: InFlightEntry] = [:]
+    private var waiterCounts: [UUID: Int] = [:]
     private var closeEpochs: [InstanceID: UInt64] = [:]
 
     /// Path plus modification time of the resolved binary; changes on in-place updates
@@ -105,29 +105,28 @@ actor AppServerPool<Server: PooledServer> {
         let epoch = closeEpochs[instance, default: 0]
         if let existing = servers[key], !existing.isClosed { return existing }
         let entry: InFlightEntry
-        if var existing = inFlight[key] {
-            existing.waiters += 1
-            inFlight[key] = existing
+        if let existing = inFlight[key] {
+            waiterCounts[existing.id, default: 0] += 1
             entry = existing
         } else {
-            let created = InFlightEntry(id: UUID(), task: Task { try await launch() }, waiters: 1)
+            let created = InFlightEntry(id: UUID(), task: Task { try await launch() })
             inFlight[key] = created
+            waiterCounts[created.id] = 1
             entry = created
         }
         defer {
-            if var current = inFlight[key], current.id == entry.id {
-                current.waiters -= 1
-                if current.waiters <= 0 {
-                    inFlight[key] = nil
+            // A failed launch must not become a permanent cache entry. A previous
+            // waiter can resume after a replacement launch has already started.
+            if inFlight[key]?.id == entry.id { inFlight[key] = nil }
+            if let waiters = waiterCounts[entry.id] {
+                if waiters <= 1 {
+                    waiterCounts[entry.id] = nil
                 } else {
-                    inFlight[key] = current
+                    waiterCounts[entry.id] = waiters - 1
                 }
             }
         }
         let server = try await entry.task.value
-        if inFlight[key]?.id == entry.id {
-            inFlight[key] = nil
-        }
         guard closeEpochs[instance, default: 0] == epoch, !server.isClosed else {
             await server.shutdownNow()
             throw ProviderFailure(VPErrorCode.providerProcessExited)
@@ -136,7 +135,7 @@ actor AppServerPool<Server: PooledServer> {
             servers[key] = server
         }
         if Task.isCancelled {
-            let hasOtherWaiters = inFlight[key]?.id == entry.id && (inFlight[key]?.waiters ?? 0) > 1
+            let hasOtherWaiters = (waiterCounts[entry.id] ?? 0) > 1
             if !hasOtherWaiters {
                 server.scheduleIdleShutdownIfEmpty()
             }
@@ -189,10 +188,12 @@ final class ProcessExitReporter: Sendable {
     }
 }
 
-/// Bounded stderr tail buffer used by long-lived app servers to drain child stderr.
+/// Bounded stderr tail of a child CLI. Draining keeps the pipe from filling;
+/// the tail explains an exit (`ProcessDiagnostics`).
 final class StderrTailBuffer: Sendable {
     private let maxBytes: Int
     private let buffer = OSAllocatedUnfairLock(initialState: Data())
+    private let drained = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     init(maxBytes: Int = 16_384) {
         self.maxBytes = maxBytes
@@ -205,10 +206,29 @@ final class StderrTailBuffer: Sendable {
         }
     }
 
+    func snapshot() -> Data {
+        buffer.withLock { $0 }
+    }
+
     @discardableResult
     func drain(_ stream: AsyncStream<Data>) -> Task<Void, Never> {
-        Task.detached { [self] in
+        let task = Task.detached { [self] in
             for await chunk in stream { append(chunk) }
+        }
+        drained.withLock { $0 = task }
+        return task
+    }
+
+    /// The last lines a process writes can still be in the pipe when `wait()`
+    /// returns. Give the reader a moment to reach end of file, but never hang
+    /// on a grandchild that kept the descriptor open.
+    func settle(within limit: Duration = .milliseconds(250)) async {
+        guard let task = drained.withLock({ $0 }) else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.value }
+            group.addTask { try? await Task.sleep(for: limit) }
+            await group.next()
+            group.cancelAll()
         }
     }
 }
@@ -564,5 +584,36 @@ final class PendingRequestTable<ID: Hashable & Sendable>: Sendable {
             state.ordered.removeAll()
             return (immediate, ordered)
         }
+    }
+}
+
+enum RateLimitResetParser {
+    /// Extracts a reset timestamp from provider error text when present (PRV-09).
+    static func parseResetAt(from message: String?, reference: Date = Date()) -> Date? {
+        guard let message, !message.isEmpty else { return nil }
+        let durationPatterns = [
+            #"(?:try again|retry|reset)\s+(?:in|after)\s+(?:(\d+)\s*h(?:ours?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?\s*(?:(\d+)\s*s(?:ec(?:onds?)?)?)?"#,
+            #"retry[-_ ]after\s*[:=]\s*(\d+(?:\.\d+)?)"#,
+        ]
+        if let regex = try? NSRegularExpression(pattern: durationPatterns[0], options: .caseInsensitive),
+           let match = regex.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)) {
+            func value(_ index: Int) -> TimeInterval {
+                let range = match.range(at: index)
+                guard range.location != NSNotFound, let swiftRange = Range(range, in: message),
+                      let parsed = Double(message[swiftRange]) else { return 0 }
+                return parsed
+            }
+            let total = value(1) * 3600 + value(2) * 60 + value(3)
+            if total > 0 { return reference.addingTimeInterval(total) }
+        }
+        if let regex = try? NSRegularExpression(pattern: durationPatterns[1], options: .caseInsensitive),
+           let match = regex.firstMatch(in: message, range: NSRange(message.startIndex..., in: message)) {
+            let range = match.range(at: 1)
+            if range.location != NSNotFound, let swiftRange = Range(range, in: message),
+               let seconds = Double(message[swiftRange]), seconds > 0 {
+                return reference.addingTimeInterval(seconds)
+            }
+        }
+        return CodexApprovalAndResetSupport.parseResetAt(fromMessage: message, reference: reference)
     }
 }

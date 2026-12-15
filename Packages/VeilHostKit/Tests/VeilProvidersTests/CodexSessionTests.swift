@@ -109,11 +109,14 @@ final class FakeCodexServer: Sendable {
             if case let .requestOpened(request) = event.event {
                 #expect(request.command == "pnpm test")
                 #expect(request.nativeItemID == "c1")
-                try await session.respond(nativeRequestID: request.nativeID, kind: request.kind, decision: RequestDecision(kind: .accept, optionID: "accept"))
+                let delivery = try await session.deliverDecision(requestID: RequestID("req_1"), nativeRequestID: request.nativeID,
+                                                                  kind: request.kind, decision: .init(kind: .accept, optionID: "accept"))
+                #expect(delivery == .sent)
             }
             if case .turnCompleted = event.event { break }
         }
         let kinds = collected.map(\.event)
+        #expect(kinds.filter { $0 == .decisionConfirmed(RequestID("req_1")) }.count == 1)
         #expect(kinds.contains(.textDelta(nativeItemID: "m1", kind: .assistantMessage, text: "Running ")))
         // The completed message repeats streamed text, so it is not re-sent.
         #expect(kinds.contains(.itemCompleted(AgentItem(nativeID: "m1", kind: .assistantMessage, status: .completed, text: nil))))

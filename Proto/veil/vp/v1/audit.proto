@@ -1,0 +1,26 @@
+syntax = "proto3";
+package veil.vp.v1;
+option swift_prefix = "VP";
+
+// APR-05. No request bodies, user answers, feedback, URLs or raw arguments.
+message AuditQuery {
+  uint64 before = 1;
+  uint32 limit = 2;
+}
+
+message AuditEntry {
+  uint64 seq = 1;
+  int64 time_ms = 2;
+  string source = 3;
+  string thread_id = 4;
+  string request_id = 5;
+  string kind = 6;
+  string risk = 7;
+  string outcome = 8;
+  string command_summary = 9;
+  string previous = 10;
+}
+message AuditPage {
+  repeated AuditEntry entries = 1;
+  uint64 next = 2;
+}

@@ -1,0 +1,94 @@
+syntax = "proto3";
+package veil.vp.v1;
+option swift_prefix = "VP";
+
+// DEV-01. Local viewer only. Device handles are opaque, daemon-scoped, and
+// never accepted as executable paths, UDIDs or ADB arguments.
+enum MobileKind {
+  MOBILE_KIND_UNSPECIFIED = 0;
+  MOBILE_KIND_SIMULATOR = 1;
+  MOBILE_KIND_IOS = 2;
+  MOBILE_KIND_AVD = 3;
+  MOBILE_KIND_EMULATOR = 4;
+  MOBILE_KIND_ANDROID = 5;
+}
+
+message MobileDevice {
+  string id = 1;
+  MobileKind kind = 2;
+  string name = 3;
+  string version = 4;
+  string state = 5;
+  bool owned = 6;
+  repeated string issues = 7;
+  uint64 memory_bytes = 8;
+}
+message MobileInventory {
+  repeated MobileDevice devices = 1;
+  repeated string issues = 2;
+}
+
+message MobileWatch {
+  string id = 1;
+  string viewer = 2;
+}
+message MobileFrame {
+  bytes png = 1;
+  bool controller = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  string frame_id = 5;
+  // A nonempty value means the viewer is watching an agent, not sending input.
+  string agent_thread_id = 6;
+}
+
+enum MobileOperation {
+  MOBILE_OPERATION_UNSPECIFIED = 0;
+  MOBILE_OPERATION_BOOT = 1;
+  MOBILE_OPERATION_SHUTDOWN = 2;
+  MOBILE_OPERATION_TAP = 3;
+  MOBILE_OPERATION_SWIPE = 4;
+  MOBILE_OPERATION_HOME = 5;
+  MOBILE_OPERATION_BACK = 6;
+  MOBILE_OPERATION_RECENTS = 7;
+  MOBILE_OPERATION_APPEARANCE_LIGHT = 8;
+  MOBILE_OPERATION_APPEARANCE_DARK = 9;
+  MOBILE_OPERATION_OPEN_URL = 10;
+  MOBILE_OPERATION_TEXT = 11;
+  MOBILE_OPERATION_LAUNCH = 12;
+  MOBILE_OPERATION_INSTALL = 13;
+  MOBILE_OPERATION_REVERSE = 14;
+  MOBILE_OPERATION_REVERSE_REMOVE = 15;
+  MOBILE_OPERATION_RELEASE = 16;
+  MOBILE_OPERATION_MEDIA = 17;
+  MOBILE_OPERATION_GRANT = 18;
+  MOBILE_OPERATION_TAKEOVER = 19;
+  // DEV-03/05. Person-only simulator actions, never grantable via MCP.
+  MOBILE_OPERATION_FONT_SIZE = 20;
+  MOBILE_OPERATION_SET_LOCATION = 21;
+  MOBILE_OPERATION_CLEAR_LOCATION = 22;
+  MOBILE_OPERATION_ROTATION = 23;
+  MOBILE_OPERATION_NETWORK = 24;
+  MOBILE_OPERATION_TEST_PUSH = 25;
+  MOBILE_OPERATION_APP_PERMISSION = 26;
+  // DEV-03/04/11/12, I18N-07. Additional local-viewer operations.
+  MOBILE_OPERATION_TERMINATE = 27;
+  MOBILE_OPERATION_HARDWARE_KEY = 28;
+  MOBILE_OPERATION_PASTE_TEXT = 29;
+}
+message MobileAction {
+  string id = 1;
+  MobileOperation operation = 2;
+  string viewer = 3;
+  string frame_id = 4;
+  uint32 x = 5;
+  uint32 y = 6;
+  uint32 end_x = 7;
+  uint32 end_y = 8;
+  uint32 duration_ms = 9;
+  string argument = 10;
+  string thread_id = 11;
+  uint32 port = 12;
+  string bundle_id = 13;
+  string permission_service = 14;
+}

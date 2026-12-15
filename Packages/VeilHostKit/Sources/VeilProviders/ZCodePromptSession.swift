@@ -166,8 +166,15 @@ struct ZCodePromptStream {
         id.wholeMatch(of: /sess_[A-Za-z0-9_-]{1,120}/) != nil
     }
 
-    mutating func consume(_ line: Data) throws -> [SessionEvent] {
-        guard let frame = try? JSONDecoder().decode(Frame.self, from: line) else { return [] }
+    mutating func consume(_ raw: Data) throws -> [SessionEvent] {
+        // A frame cut mid-character is repaired once and read from that copy.
+        var line = raw
+        var decoded = try? JSONDecoder().decode(Frame.self, from: raw)
+        if decoded == nil, let repaired = LenientJSON.repair(raw) {
+            line = repaired
+            decoded = try? JSONDecoder().decode(Frame.self, from: repaired)
+        }
+        guard let frame = decoded else { return [] }
         switch frame.type {
         case "session.updated":
             // Diagnostics may precede the first turn or belong to another one.

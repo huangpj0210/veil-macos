@@ -1,20 +1,28 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 import VeilProtocol
 import VeilUI
 
 /// Host daemon status, login-item registration (HOST-01), and sanitized diagnostics (OPS-02).
 struct SettingsHostSection: View {
     @Environment(HostStore.self) private var host
+    @Environment(\.openURL) private var openURL
+    let settings: VPHostSettings?
+    let save: (VPHostSettings) -> Void
     @State private var loginError = false
     @State private var registeringLoginItem = false
     @State private var copiedSocket = false
     @State private var copiedDoctor = false
     @State private var copiedSummary = false
+    @State private var copiedCheckID: String?
     @State private var runningDoctor = false
     @State private var doctorChecks: [VPDiagnosticCheck]?
     @State private var doctorError: VPVeilError?
+    @State private var refreshingManifest = false
+    @State private var manifestStatus: VPProviderManifestRefreshResponse?
+    @State private var showHistoryImport = false
 
     private static let doctorCommand = "veil doctor"
 
@@ -85,6 +93,7 @@ struct SettingsHostSection: View {
                 }
             }
 
+            if host.isConnected, let settings { PowerSettings(settings: settings, save: save) }
             if HostLauncher.isBundled {
                 SettingsCard(
                     title: "settings.login_item",
@@ -142,6 +151,71 @@ struct SettingsHostSection: View {
                 }
             }
 
+            if host.isConnected { AuditSettings() }
+
+            SettingsCard(
+                title: "settings.updates",
+                subtitle: "settings.updates.explain",
+                scope: .device
+            ) {
+                ReleaseCheckRow()
+
+                Divider().overlay(VeilTheme.separator)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("settings.manifest.title")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeilTheme.primaryText)
+                        if let manifestStatus {
+                            Text("settings.manifest.status \(Int(manifestStatus.entryCount))")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VeilTheme.secondaryText)
+                        } else {
+                            Text("settings.manifest.desc")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VeilTheme.secondaryText)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        Task { await refreshManifest() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if refreshingManifest {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text("settings.manifest.refresh")
+                        }
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .disabled(refreshingManifest || host.connection != .connected)
+                }
+
+                Divider().overlay(VeilTheme.separator)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("settings.history_import.title")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(VeilTheme.primaryText)
+                        Text("settings.history_import.desc")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                    }
+                    Spacer(minLength: 8)
+                    Button("settings.history_import.open") {
+                        showHistoryImport = true
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .disabled(host.connection != .connected)
+                }
+            }
+            .sheet(isPresented: $showHistoryImport) {
+                HistoryImportSheet()
+                    .environment(host)
+            }
+
             SettingsCard(
                 title: "settings.diagnostics",
                 subtitle: "settings.diagnostics.explain",
@@ -176,6 +250,9 @@ struct SettingsHostSection: View {
                     .buttonStyle(SecondaryCapsuleStyle())
                 }
 
+                DiagnosticExport(collect: { await runDoctor(); return buildSanitizedSummary() })
+                    .disabled(runningDoctor)
+
                 if let doctorError {
                     Text(verbatim: ErrorText.describe(doctorError))
                         .font(.system(size: 12))
@@ -198,8 +275,11 @@ struct SettingsHostSection: View {
                                     Text(verbatim: ErrorText.describe(check.problem))
                                         .font(.system(size: 11.5))
                                         .foregroundStyle(VeilTheme.secondaryText)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
                                         .truncationMode(.tail)
+                                }
+                                if check.status != .ok, check.status != .skipped {
+                                    doctorFixButton(for: check)
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -264,10 +344,11 @@ struct SettingsHostSection: View {
 
     private func runDoctor() async {
         runningDoctor = true
+        doctorChecks = nil
         doctorError = nil
         do {
             let response: VPDoctorRunResponse = try await host.request(.doctorRun, VPEmpty())
-            doctorChecks = response.checks
+            doctorChecks = response.checks + [permissionsCheck()]
         } catch let error as VPRemoteError {
             doctorError = error.error
         } catch {
@@ -276,16 +357,46 @@ struct SettingsHostSection: View {
         runningDoctor = false
     }
 
+    private func permissionsCheck() -> VPDiagnosticCheck {
+        let notifOK = host.notificationStatus == .authorized || host.notificationStatus == .provisional
+        let loginOK = HostLauncher.status == .enabled
+        let status: VPCheckStatus = (notifOK && loginOK) ? .ok : .warning
+        var check = VPDiagnosticCheck.with {
+            $0.id = "base.permissions"
+            $0.status = status
+            $0.details = [
+                "notifications": notifOK ? "ok" : "missing",
+                "login_item": loginOK ? "ok" : "off",
+            ]
+        }
+        if status != .ok {
+            check.problem = VPVeilError(code: "doctor.permissions_incomplete", recovery: [.doctorFix("base.permissions")])
+        }
+        return check
+    }
+
     private func buildSanitizedSummary() -> String {
         var lines = [
             "host_connection=\(host.connection)",
-            "host_name=\(host.hostName.isEmpty ? "unknown" : host.hostName)",
+            "app_version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")",
+            "os=\(ProcessInfo.processInfo.operatingSystemVersionString)",
             "host_version=\(host.hostVersion.isEmpty ? "unknown" : host.hostVersion)",
-            "socket_path=\(host.socketPath)",
+            "vp=\(VPProtocol.current.major).\(VPProtocol.current.minor)",
         ]
+        if let settings {
+            lines += [
+                "concurrency=\(settings.globalConcurrency)",
+                "project_concurrency=\(settings.perProjectConcurrency)",
+                "browser_access=\(settings.browserAccess.rawValue)",
+                "device_access=\(settings.deviceAccess.rawValue)",
+                "sleep_policy=\(settings.sleepPolicy.rawValue)",
+            ]
+        }
         if let doctorChecks {
             for check in doctorChecks {
-                lines.append("check.\(check.id)=\(check.status)")
+                let name = check.id.hasPrefix("provider.") ? "provider." + (check.details["driver"] ?? "unknown") : check.id
+                let label = name.utf8.count <= 80 && name.allSatisfy { $0.isLetter || $0.isNumber || "._-".contains($0) }
+                lines.append("check.\(label ? name : "other")=\(check.status)")
             }
         }
         return lines.joined(separator: "\n")
@@ -301,7 +412,91 @@ struct SettingsHostSection: View {
         case "base.git": return String(localized: "diagnostics.check.git")
         case "base.shell_environment": return String(localized: "diagnostics.check.shell")
         case "base.disk": return String(localized: "diagnostics.check.disk")
+        case "base.guardrails": return String(localized: "diagnostics.check.guardrails")
+        case "base.xcode": return String(localized: "diagnostics.check.xcode")
+        case "base.android_sdk": return String(localized: "diagnostics.check.android_sdk")
+        case "base.browser_kernel": return String(localized: "diagnostics.check.browser_kernel")
+        case "base.network": return String(localized: "diagnostics.check.network")
+        case "base.permissions": return String(localized: "diagnostics.check.permissions")
         default: return check.id
+        }
+    }
+
+    @ViewBuilder
+    private func doctorFixButton(for check: VPDiagnosticCheck) -> some View {
+        let copied = copiedCheckID == check.id
+        switch check.id {
+        case "base.git":
+            Button(copied ? LocalizedStringKey("settings.copied") : LocalizedStringKey("diagnostics.fix.copy_install")) {
+                copyCheckCommand("xcode-select --install", id: check.id)
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.shell_environment":
+            Button("diagnostics.fix.retry") { Task { await runDoctor() } }
+                .buttonStyle(SecondaryCapsuleStyle())
+        case "base.disk":
+            Button("diagnostics.fix.open_settings") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.Storage") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.guardrails":
+            if let path = check.details["path"], !path.isEmpty {
+                Button("diagnostics.fix.reveal") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                }
+                .buttonStyle(SecondaryCapsuleStyle())
+            }
+        case "base.xcode":
+            Button(copied ? LocalizedStringKey("settings.copied") : LocalizedStringKey("diagnostics.fix.copy_install")) {
+                let cmd = check.details["path"] == nil ? "xcode-select --install" : "xcodebuild -downloadPlatform iOS"
+                copyCheckCommand(cmd, id: check.id)
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.android_sdk":
+            Button("diagnostics.fix.open_download") {
+                if let url = URL(string: "https://developer.android.com/studio") { openURL(url) }
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.browser_kernel":
+            Button(copied ? LocalizedStringKey("settings.copied") : LocalizedStringKey("diagnostics.fix.copy_build")) {
+                copyCheckCommand("make browser", id: check.id)
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.network":
+            Button("diagnostics.fix.open_network") {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        case "base.permissions":
+            Button("diagnostics.fix.grant_permissions") {
+                Task {
+                    if host.notificationStatus == .notDetermined {
+                        await host.notifier.requestAuthorization()
+                    } else if host.notificationStatus == .denied,
+                              let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    if HostLauncher.status != .enabled {
+                        _ = try? await HostLauncher.register()
+                    }
+                    await runDoctor()
+                }
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        default:
+            EmptyView()
+        }
+    }
+
+    private func copyCheckCommand(_ command: String, id: String) {
+        copyToPasteboard(command)
+        copiedCheckID = id
+        resetFlagAfterDelay {
+            if copiedCheckID == id { copiedCheckID = nil }
         }
     }
 
@@ -326,6 +521,15 @@ struct SettingsHostSection: View {
     private func copyToPasteboard(_ string: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+    }
+
+    private func refreshManifest() async {
+        guard !refreshingManifest else { return }
+        refreshingManifest = true
+        defer { refreshingManifest = false }
+        if let response: VPProviderManifestRefreshResponse = await host.call(.providerManifestRefresh, VPProviderManifestRefreshRequest()) {
+            manifestStatus = response
+        }
     }
 
     private func resetFlagAfterDelay(_ action: @escaping @MainActor () -> Void) {

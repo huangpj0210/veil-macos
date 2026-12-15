@@ -127,10 +127,10 @@ extension BrowserService {
 
     /// T1, waiting out a person's implicit control within the call's limit (T4).
     @discardableResult
-    func acquire(_ thread: ThreadID, deadline: ContinuousClock.Instant) async throws -> BrowserSpaceRecord {
+    func acquire(_ thread: ThreadID, page: SurfaceID? = nil, deadline: ContinuousClock.Instant) async throws -> BrowserSpaceRecord {
         while true {
             do {
-                _ = try await processor.submit(.browser(.acquire(thread: thread)))
+                let grant = try await processor.submit(.browser(.acquire(thread: thread, page: page)))
                 guard let space = await processor.read({ $0.browserSpaces[thread] }) else { throw StepFailure("page_unresponsive") }
                 if space.controller.isExplicitHuman || space.waitingHandback {
                     throw await refuse(thread, "browser.control_taken", space)
@@ -140,7 +140,10 @@ extension BrowserService {
                     try await Task.sleep(for: .milliseconds(50))
                     continue
                 }
-                state.withLock { _ = $0.cancelled.remove(thread) }
+                state.withLock { state in
+                    state.lastGrantSeq[thread] = max(state.lastGrantSeq[thread, default: 0], grant.seq)
+                    state.cancelled.remove(thread)
+                }
                 return space
             } catch let error as DomainError where error.code == "browser.human_active" {
                 guard ContinuousClock.now < deadline else { throw StepFailure("human_active") }
@@ -165,7 +168,7 @@ extension BrowserService {
         }
         let short = code == "browser.control_taken" ? "control_taken" : "space_ended"
         var details: [String: JSON] = [:]
-        if short == "control_taken", let resolvedSpace, case let .human(_, hold) = resolvedSpace.controller {
+        if short == "control_taken", let resolvedSpace, case let .human(hold) = resolvedSpace.controller {
             details["hold"] = JSON(hold.rawValue)
             details["since"] = JSON(ISO8601DateFormatter().string(from: resolvedSpace.since))
         }
@@ -173,42 +176,19 @@ extension BrowserService {
         return Refusal(result: .failure(short, details))
     }
 
-    // MARK: Pages
-
-    func spacePages(_ thread: ThreadID) async -> [BrowserPageRecord] {
-        await processor.read { state in
-            state.browserPages.values.filter { $0.threadID == thread && $0.status == .open }.sorted { ($0.label?.count ?? 0, $0.label ?? "") < ($1.label?.count ?? 0, $1.label ?? "") }
+    /// The main frame once the first navigation commits, waiting a bounded time for pages
+    /// still showing the opaque pre-commit document. Calls that touch page state before the
+    /// initial commit would otherwise run in (or fail against) the wrong document (§7.1.5).
+    func committedMainFrame(_ live: LivePage, timeout: Duration = .seconds(5), actingFor thread: ThreadID? = nil) async -> FrameRecord? {
+        if let main = live.driver.mainFrame { return main }
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if Task.isCancelled { break }
+            if let thread, state.withLock({ $0.cancelled.contains(thread) }) { return nil }
+            try? await Task.sleep(for: .milliseconds(50))
+            if let main = live.driver.mainFrame { return main }
         }
-    }
-
-    func pageList(_ pages: [BrowserPageRecord], active: SurfaceID? = nil) -> JSON {
-        .array(pages.map { page in
-            var entry: [String: JSON] = ["page": JSON(page.label ?? ""), "title": JSON(page.title), "url": JSON(page.url), "origin": JSON(page.origin.rawValue)]
-            if let mark = page.lifecycleMark { entry["mark"] = JSON(mark.rawValue) }
-            if page.ephemeral { entry["ephemeral"] = true }
-            if page.id == active { entry["active"] = true }
-            return .object(entry)
-        })
-    }
-
-    /// The page a call names, or the most recently used one.
-    func target(_ thread: ThreadID, _ arguments: JSON) async throws -> (BrowserPageRecord, LivePage) {
-        try await assertAgentMayReturn(thread)
-        let pages = await spacePages(thread)
-        let record: BrowserPageRecord?
-        if let rawPage = arguments["page"], !rawPage.isNull {
-            guard let label = rawPage.string else {
-                throw StepFailure("invalid_argument", ["field": "page", "expected": "a page label string"])
-            }
-            record = pages.first { $0.label == label }
-        } else {
-            record = pages.max { $0.updatedAt < $1.updatedAt }
-        }
-        guard let record else {
-            try await assertAgentMayReturn(thread)
-            throw StepFailure("page_closed", ["pages": pageList(pages)])
-        }
-        return (record, try await ensureLive(record.id))
+        return live.driver.mainFrame
     }
 
     func header(_ thread: ThreadID, page: BrowserPageRecord, epoch: UInt64) async -> String {
@@ -230,233 +210,6 @@ extension BrowserService {
     }
 
     // MARK: Tools
-
-    func open(_ thread: ThreadID, _ arguments: JSON) async throws -> BrowserToolResult {
-        let deadline = ContinuousClock.now + .seconds(60)
-        if let rawArg = arguments["url"], !rawArg.isNull, rawArg.string == nil {
-            throw StepFailure("invalid_argument", ["field": "url", "expected": "a string URL"])
-        }
-        let lifecycle = arguments["lifecycle"]?.string ?? "default"
-        guard ["default", "ephemeral", "deliverable", "handoff"].contains(lifecycle) else {
-            throw StepFailure("invalid_argument", ["field": "lifecycle", "expected": "default, ephemeral, deliverable or handoff"])
-        }
-        let showPanel = arguments["show"]?.bool
-        let raw = arguments["url"]?.string ?? ""
-        let url = raw.isEmpty ? "about:blank" : (Self.normalizedURL(raw) ?? raw)
-        try await checkSite(url, thread: thread)
-        let pages = await spacePages(thread)
-        guard pages.count < Self.pageBudget else { throw StepFailure("page_budget_reached", ["pages": pageList(pages)]) }
-        let space = try await acquire(thread, deadline: deadline)
-        let surface = SurfaceID.make()
-        _ = try await processor.submit(.browser(.pageOpened(BrowserPageSeed(id: surface, threadID: thread, origin: .agent, url: url,
-                                                                            ephemeral: lifecycle == "ephemeral"))))
-        if lifecycle == "deliverable" || lifecycle == "handoff" {
-            let mark: PageLifecycleMark = lifecycle == "deliverable" ? .deliverable : .handoff
-            _ = try? await processor.submit(.browser(.markPage(page: surface, mark: mark, ephemeral: nil)))
-        }
-        let capture = await consoleCapture(url, thread: thread)
-        let live = try await materialize(surface, url: "about:blank", consoleCapture: capture, policy: await policy(for: thread, controller: space.controller),
-                                         threadID: thread, initialSize: resolvedInitialViewport(for: thread))
-        beginPageActivity(thread, on: live, space: space)
-        defer { endPageActivity(thread, on: live) }
-        var receipt: [String: JSON] = [:]
-        if url != "about:blank" {
-            let isCancelled: @Sendable () -> Bool = { [weak self] in self?.state.withLock { $0.cancelled.contains(thread) } ?? true }
-            do {
-                receipt = try await load(live, url: url, waitUntil: "load", isCancelled: isCancelled)
-            } catch is ActionCancelled {
-                throw await refuse(thread, "browser.control_taken", await processor.read { $0.browserSpaces[thread] })
-            }
-        }
-        guard let record = await processor.read({ $0.browserPages[surface] }) else { throw StepFailure("page_closed") }
-        if let showPanel { await setPresent(showPanel, thread: thread, surface: surface) }
-        try await assertAgentMayReturn(thread, requireAgent: true)
-        let snapshot = try await snapshotText(thread, page: record, live: live, options: SnapshotOptions(), epoch: space.epoch)
-        let webmcpNotice = await checkWebMcpChanged(live: live, pageLabel: record.label ?? "")
-        try await assertAgentMayReturn(thread, requireAgent: true)
-        var out: [String: JSON] = ["ok": true, "page": JSON(record.label ?? ""), "epoch": JSON(Int(space.epoch)),
-                                   "navigation": .object(receipt), "snapshot": JSON(snapshot)]
-        if let webmcpNotice { out["notices"] = .array([webmcpNotice]) }
-        return BrowserToolResult(.object(out), text: snapshot)
-    }
-
-    func consoleCapture(_ url: String, thread: ThreadID) async -> Bool {
-        guard let host = URL(string: url)?.host?.lowercased() else { return false }
-        if Self.isLoopbackHost(host) { return true }
-        guard let context = await context(thread) else { return false }
-        return Self.siteMatches(host, declared: context.declaredSites)
-    }
-
-    /// Loads a URL and waits for the load state; an uncommitted navigation is stopped at the limit so the page stays usable (§7.1.6).
-    func load(_ live: LivePage, url: String, waitUntil: String, limit: Duration = .seconds(15), isCancelled: @Sendable () -> Bool = { false }) async throws -> [String: JSON] {
-        if isCancelled() { throw ActionCancelled() }
-        let baseline = live.driver.navigationBaseline()
-        let before = baseline.mainNavigations
-        let startSeq = baseline.seq
-        let result: JSON
-        do {
-            result = try await live.driver.call("Page.navigate", ["url": JSON(url)], timeout: limit)
-        } catch CDPError.timeout {
-            _ = try? await live.driver.call("Page.stopLoading", timeout: .seconds(2))
-            throw StepFailure("page_unresponsive", ["committed": false, "url": JSON(live.driver.url)])
-        }
-        if let error = result["errorText"]?.string, !error.isEmpty {
-            let blocked = live.driver.observations(after: startSeq).contains { if case .navigationBlocked = $0.kind { true } else { false } }
-            throw StepFailure(blocked ? "site_not_allowed" : "navigation_failed", ["reason": JSON(error), "url": JSON(url)])
-        }
-        let targetLoader = result["loaderId"]?.string
-        let expectation: PageDriver.NavigationExpectation = if let targetLoader, !targetLoader.isEmpty, targetLoader != baseline.loader {
-            .loader(targetLoader)
-        } else {
-            .sameDocument
-        }
-        try await waitForLoad(live, waitUntil: waitUntil, expectation: expectation, after: baseline, limit: limit, isCancelled: isCancelled)
-        return ["url": JSON(live.driver.mainFrame?.url ?? url), "committed": JSON(live.driver.mainNavigations > before || result["loaderId"] != nil)]
-    }
-
-    func waitForLoad(_ live: LivePage, waitUntil: String, expectation: PageDriver.NavigationExpectation,
-                     after baseline: PageDriver.NavigationBaseline, limit: Duration,
-                     isCancelled: @Sendable () -> Bool = { false }) async throws {
-        let deadline = ContinuousClock.now + limit
-        while ContinuousClock.now < deadline {
-            if isCancelled() { throw ActionCancelled() }
-            let progress = live.driver.navigationProgress(waitUntil: waitUntil, expectation: expectation, after: baseline)
-            if progress.ready { return }
-            if live.driver.dialog != nil { return }
-            try await Task.sleep(for: .milliseconds(50))
-            if isCancelled() { throw ActionCancelled() }
-        }
-        let progress = live.driver.navigationProgress(waitUntil: waitUntil, expectation: expectation, after: baseline)
-        if progress.ready || live.driver.dialog != nil { return }
-        let currentURL = live.driver.mainFrame?.url ?? live.driver.url
-        if !progress.committed {
-            _ = try? await live.driver.call("Page.stopLoading", timeout: .seconds(2))
-            throw StepFailure("page_unresponsive", ["committed": false, "url": JSON(currentURL)])
-        }
-        throw StepFailure("timeout", ["waitUntil": JSON(waitUntil), "committed": true, "url": JSON(currentURL), "title": JSON(live.driver.title)])
-    }
-
-    func navigate(_ thread: ThreadID, _ arguments: JSON) async throws -> BrowserToolResult {
-        let deadline = ContinuousClock.now + .seconds(60)
-        let action: String?
-        if let rawAction = arguments["action"], !rawAction.isNull {
-            guard let value = rawAction.string, ["back", "forward", "reload"].contains(value) else {
-                throw StepFailure("invalid_argument", ["field": "action", "expected": "back, forward or reload"])
-            }
-            action = value
-        } else {
-            action = nil
-        }
-        if let rawURL = arguments["url"], !rawURL.isNull, rawURL.string == nil {
-            throw StepFailure("invalid_argument", ["field": "url", "expected": "url, or action back, forward or reload"])
-        }
-        let waitUntil: String
-        if let rawWait = arguments["waitUntil"], !rawWait.isNull {
-            guard let value = rawWait.string, ["domcontentloaded", "load", "networkidle"].contains(value) else {
-                throw StepFailure("invalid_argument", ["field": "waitUntil", "expected": "domcontentloaded, load or networkidle"])
-            }
-            waitUntil = value
-        } else {
-            waitUntil = "load"
-        }
-        var url = arguments["url"]?.string.flatMap { Self.normalizedURL($0) ?? $0 }
-        let targetURL: String?
-        if action == nil {
-            guard let resolved = url, !resolved.isEmpty else {
-                throw StepFailure("invalid_argument", ["field": "url", "expected": "url, or action back, forward or reload"])
-            }
-            targetURL = resolved
-        } else {
-            targetURL = nil
-        }
-        let (record, live) = try await target(thread, arguments)
-        if let targetURL { try await checkSite(targetURL, thread: thread) }
-        let space = try await acquire(thread, deadline: deadline)
-        beginPageActivity(thread, on: live, space: space)
-        defer { endPageActivity(thread, on: live) }
-        let isCancelled: @Sendable () -> Bool = { [weak self] in self?.state.withLock { $0.cancelled.contains(thread) } ?? true }
-        var receipt: [String: JSON] = [:]
-        do {
-            switch action {
-            case "reload":
-                let baseline = live.driver.navigationBaseline()
-                _ = try await live.driver.call("Page.reload", timeout: .seconds(15))
-                try await waitForLoad(live, waitUntil: waitUntil, expectation: .newDocument, after: baseline, limit: .seconds(15), isCancelled: isCancelled)
-                receipt = ["url": JSON(live.driver.mainFrame?.url ?? live.driver.url)]
-            case "back", "forward":
-                let history = try await live.driver.call("Page.getNavigationHistory", timeout: .seconds(5))
-                let index = (history["currentIndex"]?.int ?? 0) + (action == "back" ? -1 : 1)
-                guard let entry = history["entries"]?[index], let id = entry["id"]?.int else { throw StepFailure("navigation_failed", ["reason": "no_history"]) }
-                url = entry["url"]?.string
-                if let historyURL = url {
-                    try await checkSite(historyURL, thread: thread)
-                    if isCancelled() { throw ActionCancelled() }
-                    try await assertAgentMayReturn(thread, requireAgent: true)
-                    await live.driver.setConsoleCapture(await consoleCapture(historyURL, thread: thread))
-                }
-                if isCancelled() { throw ActionCancelled() }
-                try await assertAgentMayReturn(thread, requireAgent: true)
-                let baseline = live.driver.navigationBaseline()
-                _ = try await live.driver.call("Page.navigateToHistoryEntry", ["entryId": JSON(id)], timeout: .seconds(15))
-                try await waitForLoad(live, waitUntil: waitUntil, expectation: .historyChange, after: baseline, limit: .seconds(15), isCancelled: isCancelled)
-                receipt = ["url": JSON(url ?? live.driver.mainFrame?.url ?? live.driver.url)]
-            default:
-                guard let targetURL else {
-                    throw StepFailure("invalid_argument", ["field": "url", "expected": "url, or action back, forward or reload"])
-                }
-                await live.driver.setConsoleCapture(await consoleCapture(targetURL, thread: thread))
-                receipt = try await load(live, url: targetURL, waitUntil: waitUntil, isCancelled: isCancelled)
-            }
-        } catch is ActionCancelled {
-            throw await refuse(thread, "browser.control_taken", await processor.read { $0.browserSpaces[thread] })
-        }
-        try await assertAgentMayReturn(thread, requireAgent: true)
-        let snapshot = try await snapshotText(thread, page: record, live: live, options: SnapshotOptions(), epoch: space.epoch)
-        let webmcpNotice = await checkWebMcpChanged(live: live, pageLabel: record.label ?? "")
-        try await assertAgentMayReturn(thread, requireAgent: true)
-        var out: [String: JSON] = ["ok": true, "page": JSON(record.label ?? ""), "epoch": JSON(Int(space.epoch)),
-                                   "navigation": .object(receipt), "snapshot": JSON(snapshot)]
-        if let webmcpNotice { out["notices"] = .array([webmcpNotice]) }
-        return BrowserToolResult(.object(out), text: snapshot)
-    }
-
-    func pagesTool(_ thread: ThreadID, _ arguments: JSON) async throws -> BrowserToolResult {
-        try await allowRead(thread)
-        var closeLabels: [String] = []
-        if let rawClose = arguments["close"], !rawClose.isNull {
-            guard let items = rawClose.array else {
-                throw StepFailure("invalid_argument", ["field": "close", "expected": "an array of page labels"])
-            }
-            for item in items {
-                guard let label = item.string else {
-                    throw StepFailure("invalid_argument", ["field": "close", "expected": "an array of page labels"])
-                }
-                closeLabels.append(label)
-            }
-        }
-        var pages = await spacePages(thread)
-        if arguments["mark"] != nil && !arguments["mark"]!.isNull {
-            _ = try await acquire(thread, deadline: .now + .seconds(30))
-            try await applyPageLifecycleMarks(thread: thread, arguments: arguments, pages: pages)
-            pages = await spacePages(thread)
-            try await assertAgentMayReturn(thread, requireAgent: true)
-        }
-        if !closeLabels.isEmpty {
-            try await acquire(thread, deadline: .now + .seconds(30))
-            for label in closeLabels {
-                try await assertAgentMayReturn(thread, requireAgent: true)
-                guard let page = pages.first(where: { $0.label == label }) else { throw StepFailure("page_closed", ["page": JSON(label), "pages": pageList(pages)]) }
-                guard page.origin == .agent else { throw StepFailure("invalid_argument", ["field": "close", "expected": "labels of pages you opened; pages people opened stay"]) }
-                _ = try await processor.submit(.browser(.pageClosed(page: page.id)))
-            }
-            pages = await spacePages(thread)
-            try await assertAgentMayReturn(thread, requireAgent: true)
-        }
-        try await assertAgentMayReturn(thread)
-        let epoch = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
-        let active = pages.max { $0.updatedAt < $1.updatedAt }?.id
-        return BrowserToolResult(["ok": true, "epoch": JSON(Int(epoch)), "pages": pageList(pages, active: active)])
-    }
 
     func snapshotTool(_ thread: ThreadID, _ arguments: JSON) async throws -> BrowserToolResult {
         try await allowRead(thread)
@@ -537,7 +290,7 @@ extension BrowserService {
         }
         let (record, live) = try await target(thread, arguments)
         let before = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
-        let space = try await acquire(thread, deadline: deadline)
+        let space = try await acquire(thread, page: record.id, deadline: deadline)
         func snapshot() async -> (text: String, isDiff: Bool, unchanged: Bool)? {
             guard wantSnapshot != "none" else { return nil }
             let scope: SnapshotScope = wantSnapshot == "page" ? .page : .viewport
@@ -553,8 +306,7 @@ extension BrowserService {
         let allowEval = await context(thread)?.allowEval ?? false
         let floor = live.driver.currentSeq
         let serviceFloor = state.withLock { $0.floors[live.surface] ?? 0 }
-        let kernel = state.withLock { $0.kernel }
-        let size = live.size
+        let kernel = kernel(for: live)
         let isCancelled: @Sendable () -> Bool = { [weak self] in self?.state.withLock { $0.cancelled.contains(thread) } ?? true }
         let broadcastCue: @Sendable (OverlayCue) -> Void = { [weak self] cue in
             guard let self else { return }
@@ -564,6 +316,8 @@ extension BrowserService {
             } ?? space
             guard !self.state.withLock({ $0.cancelled.contains(thread) }),
                   current.controller == .agent(thread), !current.waitingHandback else { return }
+            // The viewer can resize between steps of the same batch.
+            let size = live.size
             let normalized: OverlayCue = switch cue {
             case let .cursor(x, y, kind, label, moveSeq): .cursor(x: x / Double(size.width), y: y / Double(size.height), kind: kind, label: label, moveSeq: moveSeq)
             case let .pulse(x, y, kind): .pulse(x: x / Double(size.width), y: y / Double(size.height), kind: kind)
@@ -584,7 +338,9 @@ extension BrowserService {
             clipboardRead: { [clipboard] in clipboard.read(thread: thread) },
             downloadsDirectory: threadDownloadsDirectory(thread),
             allowDownloadSite: { [weak self] url in try await self?.checkDownloadSite(url, thread: thread, page: record.id) },
-            onDownloadSaved: { [weak self] name, path, url, bytes in self?.recordToolDownload(name: name, path: path, url: url, bytes: bytes) },
+            onDownloadSaved: { [weak self] name, path, url, bytes in
+                if !record.incognito { self?.recordToolDownload(name: name, path: path, url: url, bytes: bytes) }
+            },
             isCancelled: isCancelled,
             allowExpressions: allowEval,
             batchStartSeq: max(floor, serviceFloor),
@@ -624,6 +380,7 @@ extension BrowserService {
                 failure = (index, StepFailure("dialog_open", ["type": JSON(dialog.type), "message": JSON(String(dialog.message.prefix(200)))]))
                 break
             }
+            let stepArgs: JSON
             if kind == "upload", let files = args["files"]?.array?.compactMap(\.string) {
                 guard let workspace = await context(thread)?.workspacePath else { failure = (index, StepFailure("invalid_argument", ["field": "files"])); break }
                 let root = URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path
@@ -638,36 +395,14 @@ extension BrowserService {
                 }
                 var copy = args.object ?? [:]
                 copy["files"] = .array(resolved.map { JSON.string($0) })
-                let seq = live.driver.currentSeq
-                let started = ContinuousClock.now
-                do {
-                    var receipt = try await runner.run(kind, .object(copy), deadline: deadline)
-                    if isCancelled() { return await stoppedResult(step: index) }
-                    try await assertAgentMayReturn(thread, requireAgent: true)
-                    _ = try? await live.driver.call("Runtime.evaluate", ["expression": "0"], timeout: .seconds(1))
-                    if isCancelled() { return await stoppedResult(step: index) }
-                    try await assertAgentMayReturn(thread, requireAgent: true)
-                    receipt.merge(await observations(live, after: seq, thread: thread)) { $1 }
-                    let stepMs = Self.millis(since: started)
-                    receipt["step"] = JSON(index)
-                    receipt["ok"] = true
-                    receipt["ms"] = JSON(stepMs)
-                    receipts.append(.object(receipt))
-                    recordStepMarker(actRecording, step: index, action: kind, label: args["label"]?.string, ok: true, ms: stepMs)
-                } catch is ActionCancelled {
-                    return await stoppedResult(step: index)
-                } catch let error as Refusal {
-                    throw error
-                } catch let error as StepFailure {
-                    recordStepMarker(actRecording, step: index, action: kind, label: args["label"]?.string, ok: false, ms: Self.millis(since: started))
-                    failure = (index, error); break
-                }
-                continue
+                stepArgs = .object(copy)
+            } else {
+                stepArgs = args
             }
             let seq = live.driver.currentSeq
             let started = ContinuousClock.now
             do {
-                var receipt = try await runner.run(kind, args, deadline: deadline)
+                var receipt = try await runner.run(kind, stepArgs, deadline: deadline)
                 if isCancelled() { return await stoppedResult(step: index) }
                 try await assertAgentMayReturn(thread, requireAgent: true)
                 // One round trip: a popup is created before the page answers, so its event arrives first (§7.1.4).
@@ -689,7 +424,7 @@ extension BrowserService {
                 recordStepMarker(actRecording, step: index, action: kind, label: args["label"]?.string, ok: false, ms: Self.millis(since: started))
                 failure = (index, error)
                 break
-            } catch CDPError.dialogOpen {
+            } catch CDPError.dialogOpen where kind != "upload" {
                 if isCancelled() { return await stoppedResult(step: index) }
                 try await assertAgentMayReturn(thread, requireAgent: true)
                 var receipt = await observations(live, after: seq, thread: thread)
@@ -701,7 +436,7 @@ extension BrowserService {
                 recordStepMarker(actRecording, step: index, action: kind, label: args["label"]?.string, ok: true, ms: stepMs)
                 break
             }
-            if live.driver.dialog != nil { break }
+            if kind != "upload", live.driver.dialog != nil { break }
         }
 
         try await assertAgentMayReturn(thread, requireAgent: true)
@@ -714,9 +449,7 @@ extension BrowserService {
         }
         let diagnostics = self.diagnostics(live, after: max(floor, state.withLock { $0.floors[live.surface] } ?? 0))
         if !diagnostics.isEmpty { body["diagnostics"] = .object(diagnostics) }
-        var notices: [JSON] = []
-        let pages = await spacePages(thread)
-        if pages.count >= Self.pageBudget - 2 { notices.append(["code": "page_budget_near", "pages": JSON(pages.count), "budget": JSON(Self.pageBudget)]) }
+        var notices = await pageBudgetNotices(thread)
         if let webmcpNotice = await checkWebMcpChanged(live: live, pageLabel: record.label ?? "") { notices.append(webmcpNotice) }
         if !notices.isEmpty { body["notices"] = .array(notices) }
         let snap = await snapshot()
@@ -752,7 +485,8 @@ extension BrowserService {
             switch observation.kind {
             case let .navigated(url): receipt["navigated"] = ["url": JSON(url)]
             case let .popup(page, url):
-                let surface = state.withLock { $0.byKernel[page]?.surface }
+                let key = State.KernelPageKey(stamp: live.kernelStamp, page: page)
+                let surface = state.withLock { $0.byKernel[key]?.surface }
                 var label: String?
                 for _ in 0..<40 {
                     label = await processor.read { state in surface.flatMap { state.browserPages[$0]?.label } }

@@ -20,6 +20,11 @@ public struct ScrollViewportMetrics: Equatable, Sendable {
         max(0, contentHeight - viewportHeight)
     }
 
+    /// Ignore elastic overscroll and stale offsets while a lazy stack is resizing.
+    fileprivate var boundedMinY: CGFloat {
+        min(scrollRange, max(0, visibleMinY))
+    }
+
     /// Distance from the bottom edge of the visible viewport to the end of content.
     public var distanceFromBottom: CGFloat {
         max(0, contentHeight - visibleMaxY)
@@ -174,14 +179,15 @@ public struct AutoScrollTracker: Sendable {
         let movedDown: Bool
 
         if let previous {
-            let minYDelta = metrics.visibleMinY - previous.visibleMinY
+            let minYDelta = metrics.boundedMinY - previous.boundedMinY
             let distDelta = metrics.distanceFromBottom - previous.distanceFromBottom
             contentOrRangeChanged = abs(metrics.scrollRange - previous.scrollRange) > 0.5
                 || abs(metrics.contentHeight - previous.contentHeight) > 0.5
-            // Require both upward viewport shift AND growing bottom gap so composer
-            // shrinkage, window expansion, and bottom rubber-band snap-back never disengage.
-            userScrolledUp = minYDelta < -upwardScrollTolerance && distDelta > upwardScrollTolerance
-            movedDown = minYDelta > upwardScrollTolerance
+            // A whole wheel interaction can be just one quantized point. Applying
+            // the layout tolerance to it would snap back at the end of every step.
+            let tolerance = isUserInteracting ? 0 : upwardScrollTolerance
+            userScrolledUp = minYDelta < -tolerance && distDelta > tolerance
+            movedDown = minYDelta > tolerance
         } else {
             contentOrRangeChanged = false
             userScrolledUp = false

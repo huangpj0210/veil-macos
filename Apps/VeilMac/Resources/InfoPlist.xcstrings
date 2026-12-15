@@ -1,0 +1,181 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSDocumentsFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil uses your selected projects in Documents to run agents and show changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要访问你在“文稿”中选择的项目，以运行智能体并显示更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要存取你在「文件」中選擇的專案，以執行智慧代理並顯示變更。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil はエージェントの実行と変更の表示のために、書類内で選択したプロジェクトにアクセスします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil은 에이전트를 실행하고 변경 사항을 표시하기 위해 문서에서 선택한 프로젝트에 접근합니다."
+          }
+        }
+      }
+    },
+    "NSDesktopFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil uses your selected projects in Desktop to run agents and show changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要访问你在“桌面”中选择的项目，以运行智能体并显示更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要存取你在「桌面」中選擇的專案，以執行智慧代理並顯示變更。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil はエージェントの実行と変更の表示のために、デスクトップ内で選択したプロジェクトにアクセスします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil은 에이전트를 실행하고 변경 사항을 표시하기 위해 데스크탑에서 선택한 프로젝트에 접근합니다."
+          }
+        }
+      }
+    },
+    "NSDownloadsFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil uses your selected projects in Downloads to run agents and show changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要访问你在“下载”中选择的项目，以运行智能体并显示更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要存取你在「下載」中選擇的專案，以執行智慧代理並顯示變更。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil はエージェントの実行と変更の表示のために、ダウンロード内で選択したプロジェクトにアクセスします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil은 에이전트를 실행하고 변경 사항을 표시하기 위해 다운로드에서 선택한 프로젝트에 접근합니다."
+          }
+        }
+      }
+    },
+    "NSNetworkVolumesUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil uses your selected projects in network volumes to run agents and show changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要访问你在“网络宗卷”中选择的项目，以运行智能体并显示更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要存取你在「網路卷宗」中選擇的專案，以執行智慧代理並顯示變更。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil はエージェントの実行と変更の表示のために、ネットワークボリューム内で選択したプロジェクトにアクセスします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil은 에이전트를 실행하고 변경 사항을 표시하기 위해 네트워크 볼륨에서 선택한 프로젝트에 접근합니다."
+          }
+        }
+      }
+    },
+    "NSRemovableVolumesUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil uses your selected projects in removable volumes to run agents and show changes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要访问你在“可移动宗卷”中选择的项目，以运行智能体并显示更改。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil 需要存取你在「卸除式卷宗」中選擇的專案，以執行智慧代理並顯示變更。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil はエージェントの実行と変更の表示のために、リムーバブルボリューム内で選択したプロジェクトにアクセスします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Veil은 에이전트를 실행하고 변경 사항을 표시하기 위해 이동식 볼륨에서 선택한 프로젝트에 접근합니다."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

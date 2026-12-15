@@ -130,11 +130,12 @@ public struct PiDriver: ProviderDriver {
             throw ProviderFailure(VPErrorCode.providerProcessExited, ["driver": kind, "reason": "spawn"])
         }
         request.processObserver?.started(process.stamp, kind: kind, owner: request.sessionID.rawValue)
-        Task.detached { for await _ in process.stderr {} }
-        let trace = ProtocolTrace.open(in: request.traceDirectory, driver: kind, owner: request.sessionID.rawValue)
+        let stderrTail = StderrTailBuffer()
+        stderrTail.drain(process.stderr)
+        let trace = ProtocolTrace.open(in: request.traceDirectory, diagnostics: request.diagnostics, driver: kind, owner: request.sessionID.rawValue)
         let connection = PiConnection(process: process, trace: trace)
         let session = PiSession(connection: connection, process: process, overlay: overlay,
-                                nativeID: nativeID, workspace: workspace, request: request)
+                                nativeID: nativeID, workspace: workspace, request: request, stderrTail: stderrTail)
         do {
             try await session.initialize(readingCommands: true)
             return session
@@ -224,6 +225,7 @@ final class PiConnection: Sendable {
     private let continuation: AsyncStream<JSONValue>.Continuation
     private let channel: NDJSONChannel
     private let requests = PendingRequestTable<String>(makeID: { "pi-\($0)" }, closedError: { Failure.closed })
+    let frameHealth = FrameHealth(driver: "pi")
 
     init(input: AsyncStream<Data>, writer: @escaping @Sendable (Data) -> Bool, trace: ProtocolTrace? = nil,
          onMaxLineExceeded: (@Sendable () -> Void)? = nil) {
@@ -245,13 +247,13 @@ final class PiConnection: Sendable {
     }
 
     private func handle(_ line: Data) {
-        guard let frame = try? JSONValue.parse(line) else { return }
+        guard let frame = frameHealth.parse(line) else { return }
         if frame["type"]?.string == "response", let id = frame["id"]?.string, !id.hasPrefix("pi-async-") {
             if frame["success"]?.bool == true {
                 requests.resolve(id, returning: frame["data"] ?? .null)
             } else {
                 let command = frame["command"]?.string ?? ""
-                let message = frame["error"]?.string ?? frame["error"].flatMap { PiMapping.compactJSON($0) } ?? "rpc_error"
+                let message = frame["error"]?.string ?? frame["error"].flatMap { ProviderMapping.compactJSON($0) } ?? "rpc_error"
                 requests.fail(id, throwing: Failure.remote(command: command, message: message))
             }
             return
@@ -374,7 +376,7 @@ final class PiSession: ProviderSession {
     let state = OSAllocatedUnfairLock(initialState: State())
 
     init(connection: PiConnection, process: ChildProcess?, overlay: PiOverlay?,
-         nativeID: String, workspace: String, request: SessionRequest) {
+         nativeID: String, workspace: String, request: SessionRequest, stderrTail: StderrTailBuffer? = nil) {
         self.connection = connection
         self.process = process
         self.overlay = overlay
@@ -387,7 +389,9 @@ final class PiSession: ProviderSession {
             for await frame in connection.frames { handle(frame) }
             let status = await process?.wait()
             exitReporter?.report()
-            exited(DomainError(VPErrorCode.providerProcessExited, ["driver": "pi", "status": status.map(String.init) ?? "closed"]))
+            await stderrTail?.settle()
+            exited(ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": "pi", "status": status.map(String.init) ?? "closed"])))
         }
     }
 
@@ -601,9 +605,10 @@ final class PiSession: ProviderSession {
     }
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
-        guard let pending = state.withLock({ $0.pendingUI.removeValue(forKey: nativeRequestID) }) else { return }
+        guard let pending = state.withLock({ $0.pendingUI.removeValue(forKey: nativeRequestID) }) else { throw DecisionSendError.notPending }
         pending.timer?.cancel()
-        connection.write(PiMapping.extensionUIResponse(id: nativeRequestID, method: pending.method, decision: decision))
+        guard connection.write(PiMapping.extensionUIResponse(id: nativeRequestID, method: pending.method, decision: decision))
+        else { throw DecisionSendError.incompleteWrite }
     }
 
     func compact() async throws {

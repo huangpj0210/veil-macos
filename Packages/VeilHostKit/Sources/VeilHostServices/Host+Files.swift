@@ -144,6 +144,8 @@ extension HostContext {
             DomainError(VPErrorCode.workspaceFileNotFound, ["path": path])
         case .isDirectory:
             DomainError(VPErrorCode.workspaceFileIsDirectory, ["path": path])
+        case .notRegularFile:
+            DomainError(VPErrorCode.workspaceFileNotRegular, ["path": path])
         case let .tooLarge(size, limit):
             DomainError(VPErrorCode.workspaceFileTooLarge, [
                 "path": path,

@@ -29,6 +29,17 @@ public struct WaitJobRecord: Codable, Sendable, Equatable, Identifiable {
     public var wallDeadlineAt: Date
     public var exitCode: Int32?
     public var summary: String?
+    // Optional for snapshots from hosts predating durable wake delivery.
+    var pendingWakeID: CommandID?
+
+    var receipt: String {
+        var text = "[veil_wait] job=\(id) kind=\(kind.rawValue) label=\(label) state=\(state.rawValue)"
+        if kind == .exec, exitCode != nil || state == .timedOut {
+            text += " exit=\(exitCode.map(String.init) ?? "timeout")"
+        }
+        if let summary, !summary.isEmpty { text += "\n" + summary }
+        return text
+    }
 }
 
 public enum WaitStartResult: Sendable, Equatable {
@@ -53,19 +64,101 @@ actor WaitManager {
     private let taskBoard: TaskBoard
     private let observer: any ProcessObserver
     private let armingWindow: Duration
-    private let wakeThread: @Sendable (ThreadID, String) async -> Void
+    private let wakeThread: @Sendable (ThreadID, String, CommandID) async throws -> Void
+    private let persistencePath: String?
     private let log = Logger(subsystem: "com.veildawn.veil.veild", category: "wait")
     private var jobs: [String: ActiveJob] = [:]
+    private var delivering = Set<String>()
+    private var retryTask: Task<Void, Never>?
+    private var recovered = false
     private var stopped = false
 
     init(processor: CommandProcessor, taskBoard: TaskBoard, observer: any ProcessObserver,
-         armingWindow: Duration = .seconds(8),
-         wakeThread: @escaping @Sendable (ThreadID, String) async -> Void) {
+         armingWindow: Duration = .seconds(8), persistencePath: String? = nil,
+         wakeThread: @escaping @Sendable (ThreadID, String, CommandID) async throws -> Void) {
         self.processor = processor
         self.taskBoard = taskBoard
         self.observer = observer
         self.armingWindow = armingWindow
+        self.persistencePath = persistencePath
         self.wakeThread = wakeThread
+    }
+
+    /// Checkpoint only durable transitions. In particular a short inline exec
+    /// has not armed a wait and must not generate a wake on restart.
+    @discardableResult
+    private func persistJobs() -> Bool {
+        guard !stopped else { return false }
+        guard let persistencePath else { return true }
+        let records = jobs.values.compactMap { job -> WaitJobRecord? in
+            if job.record.kind == .exec, job.record.state == .running, job.task == nil { return nil }
+            return job.record
+        }.sorted { $0.createdAt < $1.createdAt }
+        do {
+            try JSONEncoder().encode(records).write(to: URL(fileURLWithPath: persistencePath), options: .atomic)
+            return true
+        } catch {
+            log.error("wait persistence failed")
+            scheduleRetry()
+            return false
+        }
+    }
+
+    private func scheduleRetry() {
+        guard !stopped, retryTask == nil else { return }
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            await self?.retryPending()
+        }
+    }
+
+    private func retryPending() async {
+        retryTask = nil
+        guard persistJobs() else { return }
+        for id in jobs.values.filter({ $0.record.pendingWakeID != nil }).map(\.record.id) {
+            await deliverPending(id)
+        }
+    }
+
+    /// The terminal state and command ID are durable before sending. If the host
+    /// exits before acknowledging, the engine reuses the original command receipt.
+    private func deliverPending(_ id: String) async {
+        guard !stopped, let record = jobs[id]?.record, let commandID = record.pendingWakeID,
+              let target = ThreadID(validating: record.ownerThreadID), delivering.insert(id).inserted else { return }
+        defer { delivering.remove(id) }
+        do {
+            try await wakeThread(target, record.receipt, commandID)
+        } catch {
+            log.error("wait wake failed, retaining pending receipt")
+            scheduleRetry()
+            return
+        }
+        jobs[id]?.record.pendingWakeID = nil
+        persistJobs()
+    }
+
+    func recoverInterruptedJobs() async {
+        guard !recovered, !stopped, let persistencePath else { return }
+        recovered = true
+        guard FileManager.default.fileExists(atPath: persistencePath) else { return }
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: persistencePath))
+            let records = try JSONDecoder().decode([WaitJobRecord].self, from: data)
+            var pending: [String] = []
+            for var record in records {
+                if record.state == .running {
+                    record.state = .failed
+                    record.summary = "host restarted before the wait settled; re-arm if still needed"
+                    record.pendingWakeID = .make()
+                }
+                jobs[record.id] = ActiveJob(record: record)
+                if record.pendingWakeID != nil { pending.append(record.id) }
+            }
+            guard !pending.isEmpty, persistJobs() else { return }
+            for id in pending { await deliverPending(id) }
+        } catch {
+            log.error("wait recovery failed")
+        }
     }
 
     func list(threadID: String? = nil, all: Bool = false) -> [WaitJobRecord] {
@@ -170,6 +263,7 @@ actor WaitManager {
             )
         }
         jobs[jobID]?.task = monitor
+        persistJobs()
         return .armed(record)
     }
 
@@ -192,7 +286,7 @@ actor WaitManager {
     private func evictOldTerminalJobsIfNeeded(limit: Int = 500) {
         guard jobs.count >= limit else { return }
         let terminal = jobs.values
-            .filter { $0.record.state != .running }
+            .filter { $0.record.state != .running && $0.record.pendingWakeID == nil }
             .sorted { $0.record.createdAt < $1.record.createdAt }
         let excess = jobs.count - limit + 1
         for job in terminal.prefix(excess) {
@@ -252,16 +346,10 @@ actor WaitManager {
         }
         job.process = nil
         job.task = nil
-        jobs[jobID] = job
-
         // Exit code 80 means the waiter already read the result; do not wake.
-        if !timedOut, exitCode == 80 { return }
-        guard let target = ThreadID(validating: job.record.ownerThreadID) else { return }
-        let receipt = """
-        [veil_wait] job=\(job.record.id) kind=exec label=\(job.record.label) state=\(job.record.state.rawValue) exit=\(exitCode.map(String.init) ?? "timeout")
-        \(job.record.summary ?? "")
-        """.trimmingCharacters(in: .whitespacesAndNewlines)
-        await wakeThread(target, receipt)
+        if timedOut || exitCode != 80 { job.record.pendingWakeID = .make() }
+        jobs[jobID] = job
+        if persistJobs() { await deliverPending(jobID) }
     }
 
     func startReply(threadID: ThreadID, targets: [ThreadID], timeout: Duration = .seconds(1800),
@@ -281,11 +369,13 @@ actor WaitManager {
             exitCode: nil, summary: nil
         )
         let sub = processor.bus.subscribe()
+        evictOldTerminalJobsIfNeeded()
         jobs[jobID] = ActiveJob(record: record, task: nil, process: nil, progressFile: nil, listenerID: nil, busSubscriptionID: sub.id)
         let monitor = Task { [weak self] in
             _ = await self?.monitorReply(jobID: jobID, targets: Set(targets), stream: sub.stream, subID: sub.id, timeoutSec: timeoutSec)
         }
         jobs[jobID]?.task = monitor
+        persistJobs()
         return record
     }
 
@@ -307,7 +397,7 @@ actor WaitManager {
                         switch event.payload {
                         case let .thread(thread) where targets.contains(thread.id):
                             sawProgress = true
-                            if thread.status == .idle || thread.status == .needsReview || thread.status == .failed
+                            if thread.status == .idle || thread.status == .failed
                                 || thread.status == .limited || thread.status == .interrupted
                                 || thread.status == .waitingApproval || thread.status == .waitingAnswer {
                                 return "thread=\(thread.id.rawValue) status=\(thread.status.rawValue)"
@@ -377,7 +467,9 @@ actor WaitManager {
             createdAt: now, deadlineAt: now.addingTimeInterval(timeoutSec), wallDeadlineAt: now.addingTimeInterval(timeoutSec),
             exitCode: nil, summary: nil
         )
-        jobs[jobID] = ActiveJob(record: record, task: nil, process: nil, progressFile: nil, listenerID: nil, busSubscriptionID: nil)
+        evictOldTerminalJobsIfNeeded()
+        jobs[jobID] = ActiveJob(record: record)
+        persistJobs()
 
         if initial.status == .done || initial.status == .blocked || initial.status == .canceled {
             let summary = "task=\(taskID) status=\(initial.status.rawValue)"
@@ -441,7 +533,8 @@ actor WaitManager {
             exitCode: nil, summary: nil
         )
         evictOldTerminalJobsIfNeeded()
-        jobs[jobID] = ActiveJob(record: record, task: nil, process: nil, progressFile: nil, listenerID: nil, busSubscriptionID: nil)
+        jobs[jobID] = ActiveJob(record: record)
+        persistJobs()
 
         let baselineDone = (try? await taskBoard.list(parentID: laneID, includeFinished: true).filter { $0.status == .done }.count) ?? 0
         let listenerID = await taskBoard.addListener { [weak self] event in
@@ -500,15 +593,14 @@ actor WaitManager {
         job.task = nil
         job.listenerID = nil
         job.busSubscriptionID = nil
+        job.record.pendingWakeID = .make()
         jobs[jobID] = job
+        let persisted = persistJobs()
 
         task?.cancel()
         if let listenerID { await taskBoard.removeListener(listenerID) }
         if let subID { processor.bus.unsubscribe(subID) }
-
-        guard let target = ThreadID(validating: job.record.ownerThreadID) else { return }
-        let receipt = "[veil_wait] job=\(job.record.id) kind=\(job.record.kind.rawValue) label=\(job.record.label) state=\(state.rawValue)\n\(summary)"
-        await wakeThread(target, receipt)
+        if persisted { await deliverPending(jobID) }
     }
 
     func cancel(jobID: String) async -> Bool {
@@ -524,6 +616,7 @@ actor WaitManager {
         job.listenerID = nil
         job.busSubscriptionID = nil
         jobs[jobID] = job
+        persistJobs()
 
         if let listenerID { await taskBoard.removeListener(listenerID) }
         if let subID { processor.bus.unsubscribe(subID) }
@@ -537,11 +630,16 @@ actor WaitManager {
         guard var job = jobs[jobID], job.record.state == .running else { return false }
         job.record.ownerThreadID = targetThreadID.rawValue
         jobs[jobID] = job
+        persistJobs()
         return true
     }
 
     func stop() async {
         stopped = true
+        // Shutdown is not cancellation: leave the running states on disk so a
+        // restart can report the interruption instead of swallowing it.
+        retryTask?.cancel()
+        retryTask = nil
         let runningIDs = jobs.values.filter { $0.record.state == .running }.map(\.record.id)
         for id in runningIDs {
             _ = await cancel(jobID: id)

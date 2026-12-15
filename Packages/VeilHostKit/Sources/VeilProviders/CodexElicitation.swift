@@ -215,7 +215,8 @@ enum CodexMcpElicitation {
             options: options(params),
             sourceLabel: appName(params),
             autoApproveAfterGuardrails: isAutoApprovable(params),
-            builtinVeilMCP: isBuiltinVeilMCPTool(params)
+            builtinVeilMCP: isBuiltinVeilMCPTool(params),
+            stageReportApproval: isBuiltinVeilMCPTool(params) && params["_meta"]?["tool_name"]?.string == "veil_stage_report"
         )
     }
 

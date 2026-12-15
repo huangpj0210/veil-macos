@@ -177,7 +177,7 @@ enum PiMapping {
         let joined = parts.joined()
         if !joined.isEmpty { return joined }
         if let structured = result["structuredContent"], !structured.isNull {
-            return structured["result"]?.string ?? compactJSON(structured)
+            return structured["result"]?.string ?? ProviderMapping.compactJSON(structured)
         }
         return nil
     }
@@ -214,7 +214,7 @@ enum PiMapping {
             let details = CommandDetails(command: command, cwd: cwd,
                                          exitCode: exitCode,
                                          durationMillis: durationMs,
-                                         outputSummary: output.map { summarize($0) },
+                                         outputSummary: output.map { ProviderMapping.summarize($0) },
                                          outputBytes: output.map { UInt64($0.utf8.count) })
             return AgentItem(nativeID: toolCallID, kind: .command, status: status, command: details,
                              commandFullOutput: completed ? output : nil)
@@ -235,8 +235,8 @@ enum PiMapping {
         default:
             let parsed = parseMCPToolName(toolName)
             let details = ToolCallDetails(server: parsed.server, tool: parsed.tool,
-                                          argumentsSummary: args.flatMap(compactJSON),
-                                          resultSummary: output.map { summarize($0, keep: 3) })
+                                          argumentsSummary: args.flatMap(ProviderMapping.compactJSON),
+                                          resultSummary: output.map { ProviderMapping.summarize($0, keep: 3) })
             return AgentItem(nativeID: toolCallID, kind: .toolCall, status: status, toolCall: details)
         }
     }
@@ -282,9 +282,8 @@ enum PiMapping {
             return .failed(DomainError(VPErrorCode.providerNotLoggedIn, ["driver": "pi", "need": "model_provider"],
                                        recovery: [.runSetup(instance: instance, driver: "pi")]))
         }
-        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
-            || lower.contains("quota") || lower.contains("overloaded") {
-            return .limited(resetAt: nil)
+        if lower.contains("429") || ProviderFailureClassifier.isRateLimit(lower) {
+            return .limited(resetAt: RateLimitResetParser.parseResetAt(from: errorMessage))
         }
         if lower.contains("404") || lower.contains("model not found") || lower.contains("unknown model") {
             return .failed(DomainError(VPErrorCode.providerModelUnavailable, ["driver": "pi", "model": model ?? ""]))
@@ -374,18 +373,6 @@ enum PiMapping {
             return false
         }
         return lines.count > headerIndex + 1
-    }
-
-    static func summarize(_ output: String, keep: Int = 5) -> String {
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-        guard lines.count > keep * 2 + 1 else { return String(output.prefix(4000)) }
-        return (lines.prefix(keep) + ["…"] + lines.suffix(keep)).joined(separator: "\n")
-    }
-
-    static func compactJSON(_ value: JSONValue) -> String? {
-        guard !value.isNull, let data = try? value.serialized() else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return text.count > 400 ? String(text.prefix(399)) + "…" : text
     }
 
     /// Note: `PiConnection` resolves `command()` with `frame["data"]` directly,

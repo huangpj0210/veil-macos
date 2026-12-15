@@ -110,6 +110,7 @@ actor TerminalService {
         threadID: String?,
         cwd: String,
         shell requestedShell: String?,
+        action: VPProjectAction? = nil,
         rows rawRows: UInt16,
         cols rawCols: UInt16,
         environment baseEnvironment: [String: String],
@@ -128,9 +129,9 @@ actor TerminalService {
 
         let rows = Self.clampRows(rawRows == 0 ? 30 : rawRows)
         let cols = Self.clampCols(rawCols == 0 ? 100 : rawCols)
-        let shell = Self.resolveShell(requestedShell)
+        let shell = action == nil ? Self.resolveShell(requestedShell) : "/bin/zsh"
         let shellName = (shell as NSString).lastPathComponent
-        let arguments = Self.shellArguments(for: shellName)
+        let arguments = action.map { ["-lc", $0.command] } ?? Self.shellArguments(for: shellName)
 
         var env = baseEnvironment
         env["TERM"] = "xterm-256color"
@@ -162,7 +163,7 @@ actor TerminalService {
         let session = Session(
             id: terminalID,
             threadID: threadID,
-            title: shellName,
+            title: action?.name ?? shellName,
             cwd: cwd,
             shell: shell,
             rows: rows,
@@ -654,55 +655,71 @@ final class TerminalStreams: Sendable {
     }
 }
 
-extension HostContext {
-    func terminalCall(_ op: VPOperation, payload: Data, origin: Origin) async throws -> [UInt8] {
-        switch op {
-        case .terminalList:
-            let request = try VPTerminalListRequest(serializedBytes: payload)
-            let filter: String? = request.threadID.isEmpty ? nil : try Self.threadID(request.threadID).rawValue
-            let terminals = await terminals.list(threadID: filter)
-            return try Self.encode(VPTerminalListResponse.with { $0.terminals = terminals })
+/// The VP calls of one feature, with exactly the host services they use.
+struct TerminalRoutes {
+    let appVersion: String
+    let environment: EnvironmentBox
+    let observer: any ProcessObserver
+    let store: EngineStore
+    let terminals: TerminalService
 
-        case .terminalOpen:
-            let request = try VPTerminalOpenRequest(serializedBytes: payload)
-            let threadID: ThreadID? = request.threadID.isEmpty ? nil : try Self.threadID(request.threadID)
-            let cwd = try await resolveTerminalDirectory(requested: request.cwd, threadID: threadID, origin: origin)
-            let shell = request.shell.isEmpty ? nil : request.shell
-            let info = try await terminals.open(
-                threadID: threadID?.rawValue,
-                cwd: cwd,
-                shell: shell,
-                rows: UInt16(clamping: request.rows),
-                cols: UInt16(clamping: request.cols),
-                environment: environment.current,
-                appVersion: appVersion,
-                observer: observer
-            )
-            return try Self.encode(VPTerminalOpenResponse.with { $0.terminal = info })
+    init(_ host: HostContext) {
+        appVersion = host.appVersion
+        environment = host.environment
+        observer = host.observer
+        store = host.store
+        terminals = host.terminals
+    }
 
-        case .terminalClose:
-            let request = try VPTerminalCloseRequest(serializedBytes: payload)
-            guard !request.terminalID.isEmpty else {
-                throw DomainError(VPErrorCode.invalidArgument, ["field": "terminal_id"])
-            }
-            try await terminals.close(terminalID: request.terminalID)
-            return try Self.encode(VPEmpty())
+    /// Routes for terminalClose, terminalList, terminalOpen, terminalResize.
+    static func register(_ routes: inout HostRouter.Builder) {
+        routes.on(.terminalList) { host, request, call in try await Self(host).handleTerminalList(request, call) }
+        routes.on(.terminalOpen) { host, request, call in try await Self(host).handleTerminalOpen(request, call) }
+        routes.on(.terminalClose) { host, request, call in try await Self(host).handleTerminalClose(request, call) }
+        routes.on(.terminalResize) { host, request, call in try await Self(host).handleTerminalResize(request, call) }
+    }
 
-        case .terminalResize:
-            let request = try VPTerminalResizeRequest(serializedBytes: payload)
-            guard !request.terminalID.isEmpty else {
-                throw DomainError(VPErrorCode.invalidArgument, ["field": "terminal_id"])
-            }
-            try await terminals.resize(
-                terminalID: request.terminalID,
-                rows: UInt16(clamping: request.rows),
-                cols: UInt16(clamping: request.cols)
-            )
-            return try Self.encode(VPEmpty())
+    func handleTerminalList(_ request: VPTerminalListRequest, _ call: CallContext) async throws -> VPTerminalListResponse {
+        let filter: String? = request.threadID.isEmpty ? nil : try HostContext.threadID(request.threadID).rawValue
+        let terminals = await terminals.list(threadID: filter)
+        return VPTerminalListResponse.with { $0.terminals = terminals }
+    }
 
-        default:
-            throw DomainError(VPErrorCode.protocolWrongShape, ["op": op.rawValue])
+    func handleTerminalOpen(_ request: VPTerminalOpenRequest, _ call: CallContext) async throws -> VPTerminalOpenResponse {
+        let threadID: ThreadID? = request.threadID.isEmpty ? nil : try HostContext.threadID(request.threadID)
+        let cwd = try await resolveTerminalDirectory(requested: request.cwd, threadID: threadID, origin: .local)
+        let shell = request.shell.isEmpty ? nil : request.shell
+        let info = try await terminals.open(
+            threadID: threadID?.rawValue,
+            cwd: cwd,
+            shell: shell,
+            rows: UInt16(clamping: request.rows),
+            cols: UInt16(clamping: request.cols),
+            environment: environment.current,
+            appVersion: appVersion,
+            observer: observer
+        )
+        return VPTerminalOpenResponse.with { $0.terminal = info }
+    }
+
+    func handleTerminalClose(_ request: VPTerminalCloseRequest, _ call: CallContext) async throws -> VPEmpty {
+        guard !request.terminalID.isEmpty else {
+            throw DomainError(VPErrorCode.invalidArgument, ["field": "terminal_id"])
         }
+        try await terminals.close(terminalID: request.terminalID)
+        return VPEmpty()
+    }
+
+    func handleTerminalResize(_ request: VPTerminalResizeRequest, _ call: CallContext) async throws -> VPEmpty {
+        guard !request.terminalID.isEmpty else {
+            throw DomainError(VPErrorCode.invalidArgument, ["field": "terminal_id"])
+        }
+        try await terminals.resize(
+            terminalID: request.terminalID,
+            rows: UInt16(clamping: request.rows),
+            cols: UInt16(clamping: request.cols)
+        )
+        return VPEmpty()
     }
 
     private func resolveTerminalDirectory(requested: String, threadID: ThreadID?, origin: Origin) async throws -> String {
@@ -713,16 +730,6 @@ extension HostContext {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: canonical, isDirectory: &isDir), isDir.boolValue else {
                 throw DomainError(VPErrorCode.projectNotDirectory, ["path": canonical])
-            }
-            if case .local = origin {
-                return canonical
-            }
-            let allowed = (try? store.projects())?.contains { proj in
-                let root = PathTools.canonical(proj.rootPath) ?? proj.rootPath
-                return canonical == root || canonical.hasPrefix(root.hasSuffix("/") ? root : root + "/")
-            } ?? false
-            guard allowed else {
-                throw DomainError(VPErrorCode.notAuthorized, ["op": VPOperation.terminalOpen.rawValue])
             }
             return canonical
         }

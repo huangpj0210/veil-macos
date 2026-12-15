@@ -1,4 +1,3 @@
-#if os(macOS)
 import AppKit
 import os
 import QuartzCore
@@ -77,7 +76,6 @@ public struct MetalTerminalView: NSViewRepresentable {
 
 private final class RenderSignal: Sendable {
     private let dirtyFlag = OSAllocatedUnfairLock(initialState: false)
-    private let wakePending = OSAllocatedUnfairLock(initialState: false)
     private let onWake: @MainActor @Sendable () -> Void
 
     init(onWake: @escaping @MainActor @Sendable () -> Void) {
@@ -85,19 +83,14 @@ private final class RenderSignal: Sendable {
     }
 
     func trigger() {
-        dirtyFlag.withLock { $0 = true }
-        let shouldWake = wakePending.withLock { pending -> Bool in
+        let shouldWake = dirtyFlag.withLock { pending -> Bool in
             guard !pending else { return false }
             pending = true
             return true
         }
         if shouldWake {
             let wake = onWake
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.wakePending.withLock { $0 = false }
-                MainActor.assumeIsolated { wake() }
-            }
+            DispatchQueue.main.async { wake() }
         }
     }
 
@@ -132,9 +125,10 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     private var displayLink: CADisplayLink?
     private nonisolated(unsafe) var screenObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var visibilityObserver: NSObjectProtocol?
     private var renderSignal: RenderSignal?
     private var blinkTimer: Timer?
-    private var scrollAccumulator: CGFloat = 0
+    private var pointer = TerminalPointer()
     private var lastGridSize: (rows: Int, cols: Int) = (0, 0)
     private var markedTextStorage = NSMutableAttributedString()
     private var trackingArea: NSTrackingArea?
@@ -203,12 +197,14 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-            self.screenObserver = nil
-        }
+        removeWindowObservers()
         if let window {
             syncPalette()
+            visibilityObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshVisibility() }
+            }
             screenObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeScreenNotification,
                 object: window,
@@ -224,8 +220,7 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
             }
             setupDisplayLink()
             updateDrawableMetrics()
-            updateBlinkTimer()
-            scheduleRender()
+            refreshVisibility()
             requestFocusIfNeeded()
         } else {
             teardownDisplayLink()
@@ -274,13 +269,17 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     func teardown() {
         session.setFrameDirtyHandler(nil)
-        if let screenObserver {
-            NotificationCenter.default.removeObserver(screenObserver)
-            self.screenObserver = nil
-        }
+        removeWindowObservers()
         teardownDisplayLink()
         blinkTimer?.invalidate()
         blinkTimer = nil
+    }
+
+    private func removeWindowObservers() {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        visibilityObserver = nil
+        screenObserver = nil
     }
 
     func configure(
@@ -295,8 +294,11 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         var needsDraw = false
         if session !== newSession {
             session.setFrameDirtyHandler(nil)
+            pointer = TerminalPointer()
+            isDraggingSelection = false
+            unmarkText()
             session = newSession
-            renderState.scrollOffset = 0
+            renderState.viewport.followOutput()
             renderState.selection = nil
             renderState.hoveredLinkRange = nil
             hoveredURL = nil
@@ -314,13 +316,12 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         if isActive != newActive {
             isActive = newActive
             isHidden = !newActive
-            updateBlinkTimer()
+            refreshVisibility()
             if newActive {
                 updateDrawableMetrics()
                 needsDraw = true
                 requestFocusIfNeeded()
             } else {
-                displayLink?.isPaused = true
                 if window?.firstResponder === self {
                     window?.makeFirstResponder(nil)
                 }
@@ -414,6 +415,7 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     private func teardownDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
+        _ = renderSignal?.consumeDirty()
     }
 
     private func scheduleRender() {
@@ -421,12 +423,20 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func wakeDisplayLink() {
-        guard isActive else { return }
+        guard isActive, window?.occlusionState.contains(.visible) == true else { return }
         if let link = displayLink {
             link.isPaused = false
         } else {
+            _ = renderSignal?.consumeDirty()
             renderNow()
         }
+    }
+
+    private func refreshVisibility() {
+        displayLink?.isPaused = true
+        _ = renderSignal?.consumeDirty()
+        updateBlinkTimer()
+        if isActive { scheduleRender() }
     }
 
     @objc private func displayLinkTick() {
@@ -440,15 +450,20 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func renderNow() {
-        guard let metal = layer as? CAMetalLayer, let renderer else { return }
-        renderer.draw(layer: metal, session: session, renderState: renderState)
+        guard isActive, window?.occlusionState.contains(.visible) == true,
+              let metal = layer as? CAMetalLayer, let renderer else { return }
+        let frame = session.withEmulator { TerminalFrame($0, viewport: renderState.viewport) }
+        updateBlinkTimer(visibleCursor: frame.blinksInViewport)
+        if !renderer.draw(layer: metal, session: session, frame: frame, renderState: renderState),
+           displayLink != nil { scheduleRender() }
     }
 
-    private func updateBlinkTimer() {
+    private func updateBlinkTimer(visibleCursor: Bool = false) {
+        let shouldBlink = visibleCursor && isActive && renderState.isFocused && !hasMarkedText()
+        guard (blinkTimer != nil) != shouldBlink else { return }
         blinkTimer?.invalidate()
         blinkTimer = nil
-        let shouldBlink = isActive && renderState.isFocused && window != nil &&
-            session.withEmulator { $0.cursorVisible && $0.cursorStyle.isBlinking }
+        renderState.cursorBlinkOn = true
         guard shouldBlink else { return }
         blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.53, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -473,13 +488,13 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
                 return true
             case "v":
                 if let text = NSPasteboard.general.string(forType: .string) {
-                    renderState.scrollOffset = 0
+                    renderState.viewport.followOutput()
                     session.sendPaste(text)
                 }
                 return true
             case "k":
                 session.clearScrollbackAndScreen()
-                renderState.scrollOffset = 0
+                renderState.viewport.followOutput()
                 renderState.selection = nil
                 return true
             case "a":
@@ -531,7 +546,7 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
                 else if v == 0x20 { ctrlByte = 0x00 }
                 else if v == 0x2F { ctrlByte = 0x1F }
                 if let byte = ctrlByte {
-                    renderState.scrollOffset = 0
+                    renderState.viewport.followOutput()
                     var bytes: [UInt8] = mods.contains(.option) ? [0x1B, byte] : [byte]
                     session.sendRaw(Data(bytes))
                     bytes.removeAll()
@@ -542,9 +557,9 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
         // Special keys
         switch event.keyCode {
-        case 36, 76: renderState.scrollOffset = 0; session.sendSpecialKey(.enter, modifiers: termMods); return
-        case 51: renderState.scrollOffset = 0; session.sendSpecialKey(.backspace, modifiers: termMods); return
-        case 48: renderState.scrollOffset = 0; session.sendSpecialKey(.tab, modifiers: termMods); return
+        case 36, 76: renderState.viewport.followOutput(); session.sendSpecialKey(.enter, modifiers: termMods); return
+        case 51: renderState.viewport.followOutput(); session.sendSpecialKey(.backspace, modifiers: termMods); return
+        case 48: renderState.viewport.followOutput(); session.sendSpecialKey(.tab, modifiers: termMods); return
         case 53: session.sendSpecialKey(.escape, modifiers: termMods); return
         case 126: session.sendSpecialKey(.up, modifiers: termMods); return
         case 125: session.sendSpecialKey(.down, modifiers: termMods); return
@@ -579,7 +594,7 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         if mods.contains(.option) && !mods.contains(.command),
            let chars = event.charactersIgnoringModifiers, chars.count == 1,
            let scalar = chars.unicodeScalars.first, scalar.isASCII {
-            renderState.scrollOffset = 0
+            renderState.viewport.followOutput()
             session.sendRaw(Data([0x1B] + Array(chars.utf8)))
             return
         }
@@ -595,8 +610,8 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         else if let attr = string as? NSAttributedString { str = attr.string }
         else { return }
         markedTextStorage = NSMutableAttributedString()
-        renderState.markedText = ""
-        renderState.scrollOffset = 0
+        renderState.composition = TerminalComposition()
+        renderState.viewport.followOutput()
         session.sendText(str)
         scheduleRender()
     }
@@ -609,17 +624,18 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         } else if let str = string as? String {
             markedTextStorage = NSMutableAttributedString(string: str)
         }
-        renderState.markedText = markedTextStorage.string
+        renderState.viewport.followOutput()
+        renderState.composition = TerminalComposition(markedTextStorage.string, selection: selectedRange)
         scheduleRender()
     }
 
     public func unmarkText() {
         markedTextStorage = NSMutableAttributedString()
-        renderState.markedText = ""
+        renderState.composition = TerminalComposition()
         scheduleRender()
     }
 
-    public func selectedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+    public func selectedRange() -> NSRange { renderState.composition.selection }
 
     public func markedRange() -> NSRange {
         markedTextStorage.length > 0 ? NSRange(location: 0, length: markedTextStorage.length) : NSRange(location: NSNotFound, length: 0)
@@ -627,14 +643,22 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     public func hasMarkedText() -> Bool { markedTextStorage.length > 0 }
 
-    public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+    public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        guard range.location >= 0, range.location < markedTextStorage.length, range.length > 0 else { return nil }
+        let available = NSRange(location: range.location, length: min(range.length, markedTextStorage.length - range.location))
+        actualRange?.pointee = available
+        return markedTextStorage.attributedSubstring(from: available)
+    }
 
     public func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
 
     public func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let window, let renderer else { return .zero }
         let m = renderer.atlas.metrics
-        let (row, col) = session.withEmulator { ($0.cursorRow, $0.cursorCol) }
+        let (row, cursor, cols) = session.withEmulator { ($0.cursorRow, $0.cursorCol, $0.cols) }
+        let composition = renderState.composition
+        let start = composition.startColumn(cursor: cursor, columns: cols)
+        let col = min(cols - 1, start + composition.column(atUTF16: range.location))
         let localRect = NSRect(
             x: renderer.paddingXPt + CGFloat(col) * m.cellWidthPt,
             y: renderer.paddingYPt + CGFloat(row) * m.cellHeightPt,
@@ -652,7 +676,7 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     public override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let mods = terminalModifiers(from: event.modifierFlags)
-        let (screenRow, col, absRow) = cellCoordinates(for: event)
+        let (screenRow, col, absRow, origin) = cellCoordinates(for: event)
 
         if event.modifierFlags.contains(.command),
            let url = session.withEmulator({ $0.extractURL(at: TerminalPoint(row: absRow, col: col)) }) {
@@ -660,18 +684,20 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
 
-        if session.withEmulator({ $0.mouseMode != .none }) && !event.modifierFlags.contains(.option) {
-            session.sendMouse(button: 0, col: col, row: screenRow, pressed: true, modifiers: mods)
+        if pointer.press(button: 0, col: col, row: screenRow, modifiers: mods, session: session) {
+            isDraggingSelection = false
             return
         }
 
-        let pt = TerminalPoint(row: absRow, col: col)
+        let pt = TerminalPoint(row: origin + absRow, col: col)
         if event.clickCount == 2 {
-            renderState.selection = session.withEmulator { $0.activeGrid.wordRange(at: pt) }
+            renderState.selection = session.withEmulator {
+                $0.activeGrid.wordRange(at: .init(row: absRow, col: col))?.shiftingRows(by: origin)
+            }
             isDraggingSelection = false
         } else if event.clickCount >= 3 {
             let maxCol = session.withEmulator { $0.cols - 1 }
-            renderState.selection = TerminalSelection(anchor: TerminalPoint(row: absRow, col: 0), active: TerminalPoint(row: absRow, col: maxCol))
+            renderState.selection = TerminalSelection(anchor: .init(row: pt.row, col: 0), active: .init(row: pt.row, col: maxCol))
             isDraggingSelection = false
         } else {
             renderState.selection = TerminalSelection(anchor: pt, active: pt)
@@ -681,30 +707,59 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        let (screenRow, col, absRow) = cellCoordinates(for: event)
-        if session.withEmulator({ $0.mouseMode == .buttonEvent || $0.mouseMode == .anyEvent }) && !event.modifierFlags.contains(.option) {
-            session.sendMouse(button: 0, col: col, row: screenRow, pressed: true, motion: true, modifiers: terminalModifiers(from: event.modifierFlags))
+        let (screenRow, col, absRow, origin) = cellCoordinates(for: event)
+        if pointer.drag(button: 0, col: col, row: screenRow, modifiers: terminalModifiers(from: event.modifierFlags), session: session) {
             return
         }
         guard isDraggingSelection else { return }
-        renderState.selection?.active = TerminalPoint(row: absRow, col: col)
+        renderState.selection?.active = TerminalPoint(row: origin + absRow, col: col)
         scheduleRender()
     }
 
     public override func mouseUp(with event: NSEvent) {
-        let (screenRow, col, _) = cellCoordinates(for: event)
-        if session.withEmulator({ $0.mouseMode != .none }) && !event.modifierFlags.contains(.option) {
-            session.sendMouse(button: 0, col: col, row: screenRow, pressed: false, modifiers: terminalModifiers(from: event.modifierFlags))
-            return
-        }
+        releaseMouse(button: 0, event: event)
         isDraggingSelection = false
     }
 
+    public override func rightMouseDown(with event: NSEvent) {
+        if !pressMouse(button: 2, event: event) { super.rightMouseDown(with: event) }
+    }
+
+    public override func rightMouseDragged(with event: NSEvent) { dragMouse(button: 2, event: event) }
+    public override func rightMouseUp(with event: NSEvent) { releaseMouse(button: 2, event: event) }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber != 2 || !pressMouse(button: 1, event: event) { super.otherMouseDown(with: event) }
+    }
+
+    public override func otherMouseDragged(with event: NSEvent) {
+        if event.buttonNumber == 2 { dragMouse(button: 1, event: event) }
+    }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2 { releaseMouse(button: 1, event: event) }
+    }
+
+    private func pressMouse(button: Int, event: NSEvent) -> Bool {
+        let (row, col, _, _) = cellCoordinates(for: event)
+        let sent = pointer.press(button: button, col: col, row: row, modifiers: terminalModifiers(from: event.modifierFlags), session: session)
+        if sent { window?.makeFirstResponder(self) }
+        return sent
+    }
+
+    private func dragMouse(button: Int, event: NSEvent) {
+        let (row, col, _, _) = cellCoordinates(for: event)
+        _ = pointer.drag(button: button, col: col, row: row, modifiers: terminalModifiers(from: event.modifierFlags), session: session)
+    }
+
+    private func releaseMouse(button: Int, event: NSEvent) {
+        let (row, col, _, _) = cellCoordinates(for: event)
+        pointer.release(button: button, col: col, row: row, modifiers: terminalModifiers(from: event.modifierFlags), session: session)
+    }
+
     public override func mouseMoved(with event: NSEvent) {
-        let (screenRow, col, absRow) = cellCoordinates(for: event)
-        if session.withEmulator({ $0.mouseMode == .anyEvent }) {
-            session.sendMouse(button: 3, col: col, row: screenRow, pressed: true, motion: true, modifiers: terminalModifiers(from: event.modifierFlags))
-        }
+        let (screenRow, col, absRow, _) = cellCoordinates(for: event)
+        pointer.hover(col: col, row: screenRow, modifiers: terminalModifiers(from: event.modifierFlags), session: session)
         if event.modifierFlags.contains(.command),
            let url = session.withEmulator({ $0.extractURL(at: TerminalPoint(row: absRow, col: col)) }) {
             if hoveredURL != url {
@@ -718,40 +773,25 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        let (screenRow, col, _) = cellCoordinates(for: event)
-        let (mouseMode, altScreen, scrollbackCount) = session.withEmulator {
-            ($0.mouseMode, $0.usingAlternateScreen, $0.activeGrid.scrollbackCount)
+        let (row, col, _, _) = cellCoordinates(for: event)
+        let mode: TerminalWheel.Mode = session.withEmulator { emu in
+            if emu.mouseMode != .none && !event.modifierFlags.contains(.option) { return .mouse }
+            return emu.usingAlternateScreen ? .arrows : .history
         }
-        if mouseMode != .none {
-            let btn = event.scrollingDeltaY > 0 ? 64 : 65
-            if abs(event.scrollingDeltaY) > 0.5 {
-                session.sendMouse(button: btn, col: col, row: screenRow, pressed: true, modifiers: terminalModifiers(from: event.modifierFlags))
-            }
-            return
-        }
-        if altScreen {
-            let lines = Int(event.scrollingDeltaY / 6.0)
-            if lines != 0 {
-                let key: TerminalSpecialKey = lines > 0 ? .up : .down
-                for _ in 0..<min(5, abs(lines)) { session.sendSpecialKey(key) }
-            }
-            return
-        }
-
-        let cellH = renderer?.atlas.metrics.cellHeightPt ?? 17
-        let deltaLines: Int
-        if event.hasPreciseScrollingDeltas {
-            scrollAccumulator += event.scrollingDeltaY
-            let steps = Int(scrollAccumulator / cellH)
-            scrollAccumulator -= CGFloat(steps) * cellH
-            deltaLines = steps
-        } else {
-            deltaLines = Int(event.scrollingDeltaY.rounded())
-        }
-        guard deltaLines != 0 else { return }
-        let next = min(scrollbackCount, max(0, renderState.scrollOffset + deltaLines))
-        if next != renderState.scrollOffset {
-            renderState.scrollOffset = next
+        let lines = pointer.wheel.consume(
+            delta: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas,
+            lineHeight: renderer?.atlas.metrics.cellHeightPt ?? 17, mode: mode,
+            began: event.phase.contains(.began)
+        )
+        guard lines != 0 else { return }
+        switch mode {
+        case .mouse:
+            session.sendMouse(button: lines > 0 ? 64 : 65, col: col, row: row, pressed: true,
+                              modifiers: terminalModifiers(from: event.modifierFlags), repeatCount: min(5, abs(lines)))
+        case .arrows:
+            for _ in 0..<min(5, abs(lines)) { session.sendSpecialKey(lines > 0 ? .up : .down) }
+        case .history:
+            session.withEmulator { renderState.viewport.scroll(by: lines, in: $0.activeGrid) }
             scheduleRender()
         }
     }
@@ -773,46 +813,49 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     // MARK: Helpers
 
-    private func cellCoordinates(for event: NSEvent) -> (screenRow: Int, col: Int, absRow: Int) {
-        guard let renderer else { return (0, 0, 0) }
+    private func cellCoordinates(for event: NSEvent) -> (screenRow: Int, col: Int, absRow: Int, origin: Int) {
+        guard let renderer else { return (0, 0, 0, 0) }
         let pt = convert(event.locationInWindow, from: nil)
         let m = renderer.atlas.metrics
-        let (rows, cols, scrollback) = session.withEmulator { ($0.rows, $0.cols, $0.activeGrid.scrollbackCount) }
+        let (rows, cols, startAbs, origin) = session.withEmulator {
+            ($0.rows, $0.cols, renderState.viewport.firstRow(in: $0.activeGrid), $0.activeGrid.firstRowID)
+        }
         let rawCol = Int(floor((pt.x - renderer.paddingXPt) / max(1, m.cellWidthPt)))
         let rawRow = Int(floor((pt.y - renderer.paddingYPt) / max(1, m.cellHeightPt)))
         let col = min(cols - 1, max(0, rawCol))
         let screenRow = min(rows - 1, max(0, rawRow))
-        let startAbs = max(0, scrollback - min(scrollback, renderState.scrollOffset))
-        return (screenRow, col, startAbs + screenRow)
+        return (screenRow, col, startAbs + screenRow, origin)
     }
 
     private func scrollByPages(_ direction: Int) {
-        let (rows, scrollback) = session.withEmulator { ($0.rows, $0.activeGrid.scrollbackCount) }
-        let step = max(1, rows - 2) * (-direction)
-        renderState.scrollOffset = min(scrollback, max(0, renderState.scrollOffset + step))
+        session.withEmulator {
+            renderState.viewport.scroll(by: max(1, $0.rows - 2) * (-direction), in: $0.activeGrid)
+        }
         scheduleRender()
     }
 
-    private func scrollToAbsoluteRow(_ absRow: Int) {
-        let (rows, scrollback) = session.withEmulator { ($0.rows, $0.activeGrid.scrollbackCount) }
-        let desiredTop = max(0, min(scrollback, absRow - rows / 3))
-        renderState.scrollOffset = max(0, scrollback - desiredTop)
+    private func scrollToAbsoluteRow(_ rowID: Int) {
+        session.withEmulator {
+            let grid = $0.activeGrid
+            renderState.viewport.scroll(to: rowID - grid.firstRowID - grid.rows / 3, in: grid)
+        }
     }
 
     private func copySelection() {
         guard let sel = renderState.selection, !sel.isEmpty else { return }
-        let text = session.withEmulator { $0.activeGrid.text(in: sel) }
+        let grid = session.withEmulator { $0.activeGrid }
+        let text = grid.text(in: sel.shiftingRows(by: -grid.firstRowID))
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
 
     private func selectAllText() {
-        let (totalLines, cols) = session.withEmulator { ($0.activeGrid.totalLines, $0.cols) }
+        let (totalLines, cols, origin) = session.withEmulator { ($0.activeGrid.totalLines, $0.cols, $0.activeGrid.firstRowID) }
         guard totalLines > 0 else { return }
         renderState.selection = TerminalSelection(
-            anchor: TerminalPoint(row: 0, col: 0),
-            active: TerminalPoint(row: totalLines - 1, col: max(0, cols - 1))
+            anchor: TerminalPoint(row: origin, col: 0),
+            active: TerminalPoint(row: origin + totalLines - 1, col: max(0, cols - 1))
         )
         scheduleRender()
     }
@@ -831,4 +874,3 @@ public final class TerminalNSView: NSView, @preconcurrency NSTextInputClient {
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
-#endif

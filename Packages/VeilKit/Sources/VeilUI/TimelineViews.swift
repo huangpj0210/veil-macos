@@ -39,6 +39,10 @@ public enum TimelineRow: Identifiable, Equatable, Sendable {
 }
 
 extension VPItem {
+    /// Providers can attach proposed paths and line counts before approval.
+    /// Keep them on the activity for inspection, but only report applied changes.
+    public var isAppliedFileChange: Bool { kind == .fileChange && status == .completed }
+
     /// Web tools such as weather lookups can share the search item kind
     /// without providing a query. This also applies to saved conversations.
     public var webSearchDetail: String? {
@@ -87,6 +91,7 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
         var latestOutcomeFailed = false
         var latestToolFailed = false
         var editedPaths: [String] = []
+        var incompleteEditCount = 0
         var declinedCount = 0
         var hasFailure = false
         var lastItemEffectiveFailure = false
@@ -125,8 +130,12 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
                     nonReasoningAllRead = false
                     nonReasoningAllSearch = false
                 case .fileChange:
-                    for change in item.fileChanges where seenEdited.insert(change.path).inserted {
-                        editedPaths.append(change.path)
+                    if item.isAppliedFileChange {
+                        for change in item.fileChanges where !change.path.isEmpty && seenEdited.insert(change.path).inserted {
+                            editedPaths.append(change.path)
+                        }
+                    } else if item.status == .interrupted || item.status == .failed {
+                        incompleteEditCount += 1
                     }
                     nonReasoningAllWebOrBrowser = false
                     nonReasoningAllRead = false
@@ -134,7 +143,7 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
                 case .toolCall:
                     toolCount += 1
                     let cat = ToolCallPresentation.category(for: item.toolCall)
-                    if !(cat == .browser || cat == .webFetch) { nonReasoningAllWebOrBrowser = false }
+                    if !(cat == .browser || cat == .webFetch || cat == .webSearch) { nonReasoningAllWebOrBrowser = false }
                     if cat != .read { nonReasoningAllRead = false }
                     if !(cat == .fileSearch || cat == .codeSearch) { nonReasoningAllSearch = false }
                     switch cat {
@@ -154,9 +163,12 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
                         fileSearchCount += 1
                     case .codeSearch:
                         codeSearchCount += 1
+                    case .webSearch:
+                        webActionCount += 1
+                        if ToolCallPresentation.webSearchQuery(for: item.toolCall) != nil { searchCount += 1 }
                     case .webFetch:
                         webFetchCount += 1
-                    case .host, .external:
+                    case .host, .builtin, .external:
                         otherToolCount += 1
                     }
                 case .webSearch:
@@ -263,6 +275,7 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
     var latestOutcomeFailed: Bool { digest.latestOutcomeFailed }
     public var latestToolFailed: Bool { digest.latestToolFailed }
     public var editedPaths: [String] { digest.editedPaths }
+    var incompleteEditCount: Int { digest.incompleteEditCount }
     public var declinedCount: Int { digest.declinedCount }
     public var hasFailure: Bool { digest.hasFailure }
     /// The step the agent reports as running right now, if any.
@@ -520,6 +533,13 @@ public struct AssistantMessageView: View {
         self.retryActions = retryActions
     }
 
+    /// Chats show this same action set in a popover instead of beneath every bubble.
+    public var footer: some View {
+        AssistantMessageFooter(text: item.text, meta: meta, onFork: onFork,
+                               onOpenTurnDiff: onOpenTurnDiff, onRollbackTurn: onRollbackTurn,
+                               retryActions: retryActions)
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             MarkdownView(item.text).equatable()
@@ -532,9 +552,7 @@ public struct AssistantMessageView: View {
                 .buttonStyle(.plain)
             }
             if item.status != .inProgress, !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                AssistantMessageFooter(text: item.text, meta: meta, onFork: onFork,
-                                       onOpenTurnDiff: onOpenTurnDiff, onRollbackTurn: onRollbackTurn,
-                                       retryActions: retryActions)
+                footer
                     .padding(.top, 2)
             }
         }

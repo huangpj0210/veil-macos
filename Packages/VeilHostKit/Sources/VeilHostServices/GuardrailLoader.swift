@@ -13,7 +13,7 @@ enum GuardrailLoader {
     private static let maxFileBytes = 512 * 1024
 
     static func globalPath(dataDirectory: String) -> String {
-        (dataDirectory as NSString).appendingPathComponent("guardrails.json")
+        DataDirectory(dataDirectory).path(DataDirectory.guardrails)
     }
 
     static func projectPath(projectRoot: String) -> String {

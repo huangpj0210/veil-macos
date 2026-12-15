@@ -108,9 +108,14 @@ extension OpenCodeSession {
 
         case "session.status":
             let sessionID = props["sessionID"]?.string
-            let statusType = props["status"]?["type"]?.string
+            let status = props["status"]
+            let statusType = status?["type"]?.string
             if statusType == "idle", let sessionID {
                 handleSessionIdle(sessionID: sessionID)
+            } else if statusType == "retry", let sessionID {
+                handleSessionRetry(sessionID: sessionID, status: status)
+            } else if statusType == "busy", let sessionID {
+                settleRetryIfOpen(sessionID: sessionID, status: .completed)
             }
 
         case "session.idle":
@@ -275,8 +280,8 @@ extension OpenCodeSession {
         enum Action {
             case none
             case usage(turnID: String, usage: Usage, context: ContextUsage?)
-            case textPart(turnID: String, event: AgentEvent)
-            case toolPart(turnID: String, event: AgentEvent, delta: (id: String, chunk: String)?)
+            case textPart(turnID: String, event: AgentEvent, settleRetry: Bool)
+            case toolPart(turnID: String, event: AgentEvent, delta: (id: String, chunk: String)?, settleRetry: Bool)
         }
 
         let action = state.withLock { state -> Action in
@@ -328,20 +333,24 @@ extension OpenCodeSession {
                     }
                     turn.completedItemIDs.insert(partID)
                     turn.openPartIDs.remove(partID)
+                    let settleRetry = turn.retryOpen
+                    turn.retryOpen = false
                     state.activeTurn = turn
                     let item = AgentItem(nativeID: partID, kind: kind, status: .completed,
                                          text: text.isEmpty ? nil : text)
-                    return .textPart(turnID: turn.nativeTurnID, event: .itemCompleted(item))
+                    return .textPart(turnID: turn.nativeTurnID, event: .itemCompleted(item), settleRetry: settleRetry)
                 } else {
                     let wasOpen = turn.openPartIDs.contains(partID)
                     turn.openPartIDs.insert(partID)
+                    let settleRetry = turn.retryOpen
+                    turn.retryOpen = false
                     state.activeTurn = turn
                     if !wasOpen {
                         let item = AgentItem(nativeID: partID, kind: kind, status: .inProgress, text: text)
-                        return .textPart(turnID: turn.nativeTurnID, event: .itemStarted(item))
+                        return .textPart(turnID: turn.nativeTurnID, event: .itemStarted(item), settleRetry: settleRetry)
                     } else {
                         let item = AgentItem(nativeID: partID, kind: kind, status: .inProgress, text: text)
-                        return .textPart(turnID: turn.nativeTurnID, event: .itemUpdated(item))
+                        return .textPart(turnID: turn.nativeTurnID, event: .itemUpdated(item), settleRetry: settleRetry)
                     }
                 }
             }
@@ -382,11 +391,13 @@ extension OpenCodeSession {
                 }
                 let item = child.item
                 state.children[callID] = child.settled
+                let settleRetry = turn.retryOpen
+                turn.retryOpen = false
                 state.activeTurn = turn
                 let event: AgentEvent = item.status == .inProgress
                     ? (wasStarted ? .itemUpdated(item) : .itemStarted(item))
                     : .itemCompleted(item)
-                return .toolPart(turnID: turn.nativeTurnID, event: event, delta: nil)
+                return .toolPart(turnID: turn.nativeTurnID, event: event, delta: nil, settleRetry: settleRetry)
             }
 
             guard let item = OpenCodeMapping.toolItem(part: part, cwd: workspace) else {
@@ -415,8 +426,10 @@ extension OpenCodeSession {
                 turn.commandOutputLengths.removeValue(forKey: callID)
                 event = .itemCompleted(item)
             }
+            let settleRetry = turn.retryOpen
+            turn.retryOpen = false
             state.activeTurn = turn
-            return .toolPart(turnID: turn.nativeTurnID, event: event, delta: delta)
+            return .toolPart(turnID: turn.nativeTurnID, event: event, delta: delta, settleRetry: settleRetry)
         }
 
         switch action {
@@ -426,11 +439,13 @@ extension OpenCodeSession {
             ensureTurnStarted(nativeTurnID: turnID)
             emit(.usageUpdated(usage), turn: turnID)
             if let context { emit(.contextUpdated(context), turn: turnID) }
-        case let .textPart(turnID, event):
+        case let .textPart(turnID, event, settleRetry):
             ensureTurnStarted(nativeTurnID: turnID)
+            if settleRetry { emit(Self.settledRetryEvent(status: .completed), turn: turnID) }
             emit(event, turn: turnID)
-        case let .toolPart(turnID, event, delta):
+        case let .toolPart(turnID, event, delta, settleRetry):
             ensureTurnStarted(nativeTurnID: turnID)
+            if settleRetry { emit(Self.settledRetryEvent(status: .completed), turn: turnID) }
             emit(event, turn: turnID)
             if let delta {
                 emit(.commandOutputDelta(nativeItemID: delta.id, chunk: delta.chunk), turn: turnID)
@@ -487,7 +502,7 @@ extension OpenCodeSession {
             return
         }
 
-        let action = state.withLock { state -> (String, ItemKind)? in
+        let action = state.withLock { state -> (String, ItemKind, Bool)? in
             guard sessionID == state.nativeSessionID, var turn = state.activeTurn,
                   var part = turn.parts[partID],
                   let partType = part["type"]?.string,
@@ -505,12 +520,15 @@ extension OpenCodeSession {
             part = .object(obj)
             turn.parts[partID] = part
             turn.openPartIDs.insert(partID)
+            let settleRetry = turn.retryOpen
+            turn.retryOpen = false
             state.activeTurn = turn
             let kind: ItemKind = (partType == "text") ? .assistantMessage : .reasoning
-            return (turn.nativeTurnID, kind)
+            return (turn.nativeTurnID, kind, settleRetry)
         }
-        if let (turnID, kind) = action {
+        if let (turnID, kind, settleRetry) = action {
             ensureTurnStarted(nativeTurnID: turnID)
+            if settleRetry { emit(Self.settledRetryEvent(status: .completed), turn: turnID) }
             emit(.textDelta(nativeItemID: partID, kind: kind, text: delta), turn: turnID)
         }
     }
@@ -658,6 +676,56 @@ extension OpenCodeSession {
         }
     }
 
+    private func handleSessionRetry(sessionID: String, status: JSONValue?) {
+        let attempt = status?["attempt"]?.int ?? 0
+        var detail = OpenCodeMapping.readableErrorMessage(message: status?["message"]?.string, status: nil, body: nil) ?? ""
+        if detail.count > 240 { detail = String(detail.prefix(240)) }
+        var args: [String: String] = [:]
+        if !detail.isEmpty { args["detail"] = detail }
+        if attempt > 0 { args["attempt"] = String(attempt) }
+
+        let update = state.withLock { state -> (turnID: String, wasOpen: Bool)? in
+            guard sessionID == state.nativeSessionID, var turn = state.activeTurn, !turn.isCompaction else {
+                return nil
+            }
+            let wasOpen = turn.retryOpen
+            turn.retryOpen = true
+            state.activeTurn = turn
+            return (turn.nativeTurnID, wasOpen)
+        }
+        guard let update else { return }
+        ensureTurnStarted(nativeTurnID: update.turnID)
+        let item = AgentItem(
+            nativeID: "upstream-retry",
+            kind: .error,
+            status: .inProgress,
+            error: DomainError("provider.upstream_retrying", args)
+        )
+        emit(update.wasOpen ? .itemUpdated(item) : .itemStarted(item), turn: update.turnID)
+    }
+
+    private func settleRetryIfOpen(sessionID: String, status: ItemStatus) {
+        let turnID = state.withLock { state -> String? in
+            guard sessionID == state.nativeSessionID, var turn = state.activeTurn, turn.retryOpen else {
+                return nil
+            }
+            turn.retryOpen = false
+            state.activeTurn = turn
+            return turn.nativeTurnID
+        }
+        guard let turnID else { return }
+        emit(Self.settledRetryEvent(status: status), turn: turnID)
+    }
+
+    private static func settledRetryEvent(status: ItemStatus) -> AgentEvent {
+        .itemCompleted(AgentItem(
+            nativeID: "upstream-retry",
+            kind: .error,
+            status: status,
+            error: DomainError("provider.upstream_retrying", [:])
+        ))
+    }
+
     func finalizeTurn(expectedID: String, outcome: TurnOutcome) {
         let finalized = state.withLock { state -> (
             turnID: String,
@@ -672,6 +740,19 @@ extension OpenCodeSession {
             let needStart = !turn.turnStartedEmitted
             var openItems: [AgentItem] = []
             let itemStatus: ItemStatus = if case .interrupted = outcome { .interrupted } else { .completed }
+            if turn.retryOpen {
+                let retryStatus: ItemStatus = switch outcome {
+                case .completed: .completed
+                case .interrupted: .interrupted
+                case .failed, .limited: .failed
+                }
+                openItems.append(AgentItem(
+                    nativeID: "upstream-retry",
+                    kind: .error,
+                    status: retryStatus,
+                    error: DomainError("provider.upstream_retrying", [:])
+                ))
+            }
             for partID in turn.openPartIDs {
                 if let part = turn.parts[partID],
                    let item = Self.completedTextItem(from: part, status: itemStatus) {

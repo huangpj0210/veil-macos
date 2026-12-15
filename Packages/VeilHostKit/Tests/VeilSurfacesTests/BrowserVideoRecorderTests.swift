@@ -2,6 +2,7 @@
 @preconcurrency import CoreMedia
 @preconcurrency import CoreVideo
 import Foundation
+import os
 import Testing
 @testable import VeilSurfaces
 @preconcurrency import VideoToolbox
@@ -209,7 +210,42 @@ struct BrowserVideoRecorderTests {
         #expect(try await asset.load(.isPlayable))
     }
 
-    @Test func abortDeletesPartialFile() async throws {
+    @Test func takeoverMayReleaseLastOwnerBeforeWriterCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-takeover-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let encoder = try SyntheticH264Encoder(width: 320, height: 240)
+        for i in 0..<5 {
+            try encoder.encodeSolidFrame(width: 320, height: 240, ptsMicros: 1_000_000 + Int64(i) * 70_000,
+                                         red: 100, green: 100, blue: 200, forceKeyframe: i == 0)
+        }
+        weak var released: BrowserVideoRecorder?
+        do {
+            let recorder = try BrowserVideoRecorder(outputURL: directory.appendingPathComponent("partial.mp4"))
+            released = recorder
+            for frame in encoder.emitted { recorder.append(frame) }
+            let deadline = ContinuousClock.now + .seconds(3)
+            while recorder.currentFrameCount == 0 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            try #require(recorder.currentFrameCount > 0)
+            recorder.abort()
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while released != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(released == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("partial.mp4").path))
+        // AVFoundation may unlink its sibling staging file just after the writer
+        // is released. Use the same deadline and still require an empty directory.
+        var remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        while !remaining.isEmpty, remaining.allSatisfy({ $0.hasPrefix("partial.mp4.sb-") }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+            remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        }
+        #expect(remaining.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func abortDeletesPartialFile(afterFirstFrame: Bool) async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("veil-vrec-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let mp4 = tempDir.appendingPathComponent("aborted.mp4")
@@ -220,18 +256,125 @@ struct BrowserVideoRecorderTests {
                                        red: 100, green: 100, blue: 200, forceKeyframe: i == 0)
         }
 
-        let recorder = try BrowserVideoRecorder(outputURL: mp4, options: BrowserVideoOptions(fps: 15, maxWidth: 1280))
-        for frame in encoder.emitted { recorder.append(frame) }
-        try await Task.sleep(for: .milliseconds(80))
-        recorder.abort()
         let deadline = ContinuousClock.now + .seconds(2)
-        while FileManager.default.fileExists(atPath: mp4.path), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(25))
+        weak var released: BrowserVideoRecorder?
+        do {
+            let recorder = try BrowserVideoRecorder(outputURL: mp4, options: BrowserVideoOptions(fps: 15, maxWidth: 1280))
+            released = recorder
+            for frame in encoder.emitted { recorder.append(frame) }
+            if afterFirstFrame {
+                while recorder.currentFrameCount == 0, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try #require(recorder.currentFrameCount > 0)
+                try #require(FileManager.default.fileExists(atPath: mp4.path))
+            }
+            recorder.abort()
+            await #expect(throws: BrowserVideoError.aborted) {
+                _ = try await recorder.finish()
+            }
         }
 
+        // An in-flight decode may still create the file after abort returns.
+        // The serial teardown retains the recorder through cancellation and unlink.
+        while released != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(released == nil)
         #expect(!FileManager.default.fileExists(atPath: mp4.path))
-        await #expect(throws: BrowserVideoError.aborted) {
-            _ = try await recorder.finish()
+    }
+
+    /// Regression: abort() landing while finish() is finalizing used to delete the output
+    /// file under the in-flight finishWriting completion, yielding success-with-missing-file.
+    /// finish()'s block is enqueued synchronously before abort() runs here, so the abort
+    /// deterministically lands inside the finalization window: finish must win atomically.
+    @Test func abortDuringFinalizationNeverDeletesFinishedOutput() async throws {
+        for iteration in 0..<4 {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("veil-vrec-abort-race-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mp4 = tempDir.appendingPathComponent("abort-race-\(iteration).mp4")
+
+            let encoder = try SyntheticH264Encoder(width: 64, height: 64)
+            for i in 0..<4 {
+                try encoder.encodeSolidFrame(width: 64, height: 64, ptsMicros: 1_000_000 + Int64(i) * 70_000,
+                                             red: 120, green: 30, blue: 200, forceKeyframe: i == 0)
+            }
+            let recorder = try BrowserVideoRecorder(outputURL: mp4, options: BrowserVideoOptions(fps: 15, maxWidth: 64))
+            for frame in encoder.emitted { recorder.append(frame) }
+            try await Task.sleep(for: .milliseconds(50))
+
+            async let finishResult = recorder.finish(endUptimeMicros: 1_300_000)
+            // Give the finish task a moment to enter finalization so the abort lands inside
+            // the finishWriting window; if scheduling delays it further the abort simply wins
+            // instead, which the aborted branch below also covers.
+            try? await Task.sleep(for: .milliseconds(5))
+            recorder.abort()
+            do {
+                let result = try await finishResult
+                // finish won: the output must exist, match the reported size, and stay playable.
+                #expect(FileManager.default.fileExists(atPath: mp4.path), "finish succeeded but output missing (iteration \(iteration))")
+                let size = ((try? FileManager.default.attributesOfItem(atPath: mp4.path)[.size] as? NSNumber)?.intValue) ?? -1
+                #expect(size == result.bytes, "finish succeeded but size mismatch (iteration \(iteration))")
+                #expect(result.bytes > 0)
+                let asset = AVURLAsset(url: mp4)
+                #expect(try await asset.load(.isPlayable))
+            } catch BrowserVideoError.aborted {
+                // abort won before finalization started: the file must be gone.
+                #expect(!FileManager.default.fileExists(atPath: mp4.path), "aborted but output lingers (iteration \(iteration))")
+            }
+        }
+    }
+
+    /// Regression: frames that passed append()'s gate just before finish() set `closed`
+    /// could land on the serial queue after the finish teardown and lazily recreate the
+    /// writer, rewriting the finalized output file. After finish() returns the file must
+    /// stay byte-stable no matter how hard appends raced the finish.
+    @Test func appendFloodingFinishNeverMutatesFinalizedFile() async throws {
+        let encoder = try SyntheticH264Encoder(width: 64, height: 64)
+        for i in 0..<6 {
+            try encoder.encodeSolidFrame(width: 64, height: 64, ptsMicros: 1_000_000 + Int64(i) * 60_000,
+                                         red: 90, green: 60, blue: 160, forceKeyframe: i == 0)
+        }
+        let frames = encoder.emitted
+        #expect(!frames.isEmpty)
+
+        for iteration in 0..<3 {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("veil-vrec-race-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let mp4 = tempDir.appendingPathComponent("race-\(iteration).mp4")
+
+            let recorder = try BrowserVideoRecorder(outputURL: mp4, options: BrowserVideoOptions(fps: 15, maxWidth: 64))
+            let stop = OSAllocatedUnfairLock(initialState: false)
+            let flooders = (0..<4).map { _ in
+                Task.detached {
+                    var index = 0
+                    while !stop.withLock({ $0 }) {
+                        for _ in 0..<20 {
+                            recorder.append(frames[index % frames.count])
+                            index += 1
+                        }
+                        await Task.yield()
+                    }
+                }
+            }
+            // Let the flood saturate the serial queue, then finish mid-stream.
+            try await Task.sleep(for: .milliseconds(10))
+            let result = try await recorder.finish(endUptimeMicros: 1_400_000)
+            stop.withLock { $0 = true }
+            for flooder in flooders { _ = await flooder.value }
+
+            #expect(result.bytes > 0)
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: mp4.path),
+                  let sizeAfterFinish = (attrs[.size] as? NSNumber)?.intValue else {
+                Issue.record("output missing right after finish")
+                continue
+            }
+            // Drain any in-flight queue work, then verify the finalized file never changes.
+            try await Task.sleep(for: .milliseconds(100))
+            let sizeLater = ((try? FileManager.default.attributesOfItem(atPath: mp4.path)[.size] as? NSNumber)?.intValue) ?? -1
+            #expect(sizeLater == sizeAfterFinish, "finalized output mutated after finish (iteration \(iteration))")
+            let asset = AVURLAsset(url: mp4)
+            #expect(try await asset.load(.isPlayable))
         }
     }
 }

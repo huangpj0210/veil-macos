@@ -6,6 +6,7 @@ import VeilUI
 /// Unified top tab bar for the right-hand inspector sidebar.
 /// Displays New Tab, open tool tabs, and thread browser pages in a single row.
 struct InspectorTabBar: View {
+    @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
     @Environment(\.windowChrome) private var chrome
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -19,6 +20,7 @@ struct InspectorTabBar: View {
     let onSelectTab: (InspectorTab) -> Void
     let onCloseTab: (InspectorTab) -> Void
     let onAddNewTab: () -> Void
+    let onAddNewIncognitoTab: () -> Void
     let onMentionPage: (VPBrowserPage) -> Void
     let onToggleSidebar: () -> Void
 
@@ -32,62 +34,21 @@ struct InspectorTabBar: View {
             if showsWindowChromeControls {
                 HStack(spacing: 2) {
                     if window.route.isConversation {
-                        ChromeButton("sidebar.left", help: "sidebar.toggle") {
+                        RoundToolbarButton(icon: "sidebar.left", help: "sidebar.toggle") {
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { window.sidebarVisible = true }
                         }
                     }
-                    ChromeButton("chevron.left", help: "nav.back") { window.goBack() }.disabled(!window.canGoBack)
-                    ChromeButton("chevron.right", help: "nav.forward") { window.goForward() }.disabled(!window.canGoForward)
+                    RoundToolbarButton(icon: "chevron.left", help: "nav.back") { window.goBack() }.disabled(!window.canGoBack)
+                    RoundToolbarButton(icon: "chevron.right", help: "nav.forward") { window.goForward() }.disabled(!window.canGoForward)
                 }
                 .padding(.trailing, 4)
             }
 
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(deck.tabs) { tab in
-                            let rec = tab.surfaceID.map { browser.recordingState(for: $0) } ?? (false, 0)
-                            InspectorTabPill(
-                                tab: tab,
-                                active: tab.id == deck.activeTab?.id,
-                                page: tab.surfaceID.flatMap { browser.page(for: $0) },
-                                pendingURL: tab.surfaceID.flatMap { browser.pendingOpenURLs[$0] },
-                                isPendingOpen: tab.surfaceID.map { browser.pendingOpenSurfaces.contains($0) } ?? false,
-                                isRecording: rec.recording,
-                                recordingStartedAtMs: rec.startedAtMs,
-                                agentControlling: tab.surfaceID != nil && browser.space.controller == .agent && !browser.space.ended,
-                                terminalInfo: tab.terminalID.flatMap { terminal.info(for: $0) },
-                                terminalSnapshot: tab.terminalID.flatMap { terminal.snapshots[$0] },
-                                isClosing: tab.surfaceID.map { browser.closingSurfaces.contains($0) }
-                                    ?? tab.terminalID.map { terminal.closingTerminals.contains($0) }
-                                    ?? false,
-                                badgeCount: badgeCount(for: tab),
-                                reduceMotion: reduceMotion,
-                                onSelect: { onSelectTab(tab) },
-                                onClose: { onCloseTab(tab) },
-                                onMention: { page in onMentionPage(page) }
-                            )
-                            .id(tab.id)
-                        }
-                        if deck.showsAddTabButton {
-                            addTabButton
-                        }
-                    }
-                    .padding(.vertical, 1)
-                }
-                .scrollIndicators(.never)
-                .onChange(of: deck.activeTabID) { _, activeID in
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                        proxy.scrollTo(activeID)
-                    }
-                }
-            }
-
-            Spacer(minLength: 0)
+            tabRow
 
             HStack(spacing: 6) {
-                ChromeButton(
-                    window.isInspectorExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                RoundToolbarButton(
+                    icon: window.isInspectorExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                     help: window.isInspectorExpanded ? "inspector.restore" : "inspector.expand"
                 ) {
                     let shouldAnimate = !reduceMotion && deck.activeTab?.isBrowser != true
@@ -97,10 +58,9 @@ struct InspectorTabBar: View {
                 }
                 .accessibilityIdentifier("inspector.expand")
 
-                ChromeButton("sidebar.right", help: "menu.toggle_panel", active: true) {
+                RoundToolbarButton(icon: "sidebar.right", help: "menu.toggle_panel", selected: true) {
                     onToggleSidebar()
                 }
-                .accessibilityAddTraits(.isSelected)
                 .accessibilityIdentifier("thread.tools")
             }
         }
@@ -109,6 +69,103 @@ struct InspectorTabBar: View {
         .frame(maxWidth: .infinity)
         .frame(height: chrome.barHeight)
         .background(WindowDragArea())
+    }
+
+    private var tabRow: some View {
+        GeometryReader { proxy in
+            let available = proxy.size.width - (deck.showsAddTabButton ? 26 + InspectorTabLayout.gap : 0)
+            let overflow = InspectorTabLayout.needsScrolling(count: deck.tabs.count, width: available)
+            let active = deck.tabs.firstIndex { $0.id == deck.activeTabID } ?? 0
+            HStack(spacing: InspectorTabLayout.gap) {
+                if overflow {
+                    stepButton(forward: false, active: active)
+                    InspectorTabStrip(tabs: deck.tabs, active: active, select: onSelectTab, pill: tabPill)
+                        // Discard an in-flight preview if a poll inserts or
+                        // removes tabs. Title updates keep the same identity.
+                        .id(deck.tabs.map(\.id))
+                    stepButton(forward: true, active: active)
+                    tabMenu
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        fittedTabs.fixedSize(horizontal: true, vertical: false)
+                        fittedTabs
+                    }
+                }
+                if deck.showsAddTabButton { addTabButton }
+                if !overflow { Spacer(minLength: 0) }
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .frame(height: 30)
+    }
+
+    private var fittedTabs: some View {
+        HStack(spacing: InspectorTabLayout.gap) {
+            ForEach(deck.tabs) { tab in tabPill(tab) }
+        }
+    }
+
+    private func stepButton(forward: Bool, active: Int) -> some View {
+        let index = active + (forward ? 1 : -1)
+        let label: LocalizedStringKey = forward ? "inspector.tab.next" : "inspector.tab.previous"
+        return RoundToolbarButton(icon: forward ? "chevron.right" : "chevron.left", help: label, diameter: 22) {
+            if deck.tabs.indices.contains(index) { onSelectTab(deck.tabs[index]) }
+        }
+        .disabled(!deck.tabs.indices.contains(index))
+        .accessibilityIdentifier(forward ? "inspector.tab.next" : "inspector.tab.previous")
+    }
+
+    private var tabMenu: some View {
+        Menu {
+            ForEach(deck.tabs) { tab in
+                Button {
+                    onSelectTab(tab)
+                } label: {
+                    if tab.id == deck.activeTabID {
+                        Label { tabPill(tab).accessibilityText } icon: { Image(systemName: "checkmark") }
+                    } else {
+                        tabPill(tab).accessibilityText
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 24, height: 26)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(RoundToolbarButtonStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(Text("inspector.tab.all"))
+        .accessibilityLabel(Text("inspector.tab.all"))
+        .accessibilityIdentifier("inspector.tab.all")
+    }
+
+    private func tabPill(_ tab: InspectorTab) -> InspectorTabPill {
+        let rec = tab.surfaceID.map { browser.recordingState(for: $0) } ?? (false, 0)
+        return InspectorTabPill(
+            tab: tab,
+            active: tab.id == deck.activeTabID,
+            page: tab.surfaceID.flatMap { browser.page(for: $0) },
+            pendingURL: tab.surfaceID.flatMap { browser.pendingOpenURLs[$0] },
+            isPendingOpen: tab.surfaceID.map { browser.pendingOpenSurfaces.contains($0) } ?? false,
+            isPendingIncognito: tab.surfaceID.map { browser.pendingOpenIncognito.contains($0) } ?? false,
+            isRecording: rec.recording,
+            recordingStartedAtMs: rec.startedAtMs,
+            agentControlling: tab.surfaceID != nil && browser.space.controller == .agent && !browser.space.ended,
+            terminalInfo: tab.terminalID.flatMap { terminal.info(for: $0) },
+            terminalSnapshot: tab.terminalID.flatMap { terminal.snapshots[$0] },
+            isClosing: tab.surfaceID.map { browser.closingSurfaces.contains($0) }
+                ?? tab.terminalID.map { terminal.closingTerminals.contains($0) }
+                ?? false,
+            badgeCount: badgeCount(for: tab),
+            reduceMotion: reduceMotion,
+            onSelect: { onSelectTab(tab) },
+            onClose: { onCloseTab(tab) },
+            onMention: { page in onMentionPage(page) }
+        )
     }
 
     private func badgeCount(for tab: InspectorTab) -> Int {
@@ -120,17 +177,13 @@ struct InspectorTabBar: View {
     }
 
     private var addTabButton: some View {
-        Button(action: onAddNewTab) {
-            Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(VeilTheme.secondaryText)
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HoverHighlightStyle())
-        .help(Text("inspector.tab.new_tab"))
-        .accessibilityLabel(Text("inspector.tab.new_tab"))
+        RoundToolbarButton(icon: "plus", help: "inspector.tab.new_tab", diameter: 26, action: onAddNewTab)
         .accessibilityIdentifier("inspector.tab.add")
+        .contextMenu {
+            if host.isConnected {
+                Button("browser.open_new_incognito", action: onAddNewIncognitoTab)
+            }
+        }
     }
 }
 
@@ -140,6 +193,7 @@ private struct InspectorTabPill: View {
     let page: VPBrowserPage?
     let pendingURL: String?
     let isPendingOpen: Bool
+    let isPendingIncognito: Bool
     let isRecording: Bool
     let recordingStartedAtMs: Int64
     let agentControlling: Bool
@@ -153,11 +207,17 @@ private struct InspectorTabPill: View {
     let onMention: (VPBrowserPage) -> Void
 
     @State private var hovering = false
-    @State private var hoveringClose = false
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var isIncognito: Bool {
+        if let page { return page.incognito }
+        if tab.isOpeningIncognito { return true }
+        return isPendingIncognito
+    }
 
     private var browserDisplayTitle: String? {
         switch tab.content {
-        case let .browserOpening(url):
+        case let .browserOpening(url, _):
             if !url.isEmpty, url != "about:blank" {
                 return cleanedURL(url)
             }
@@ -187,34 +247,40 @@ private struct InspectorTabPill: View {
         return nil
     }
 
-    private var accessibilityText: Text {
+    var accessibilityText: Text { Text(verbatim: title) }
+
+    private var title: String {
         switch tab.content {
         case .newTab:
-            Text("inspector.tab.new_tab")
+            String(localized: "inspector.tab.new_tab")
         case let .tool(tool):
-            Text(tool.title)
+            tool.localizedTitle
         case .browserOpening, .browser:
             if let title = browserDisplayTitle {
-                Text(verbatim: title)
+                title
+            } else if isIncognito {
+                String(localized: "browser.incognito")
             } else {
-                Text("inspector.tab.browser")
+                String(localized: "inspector.tab.browser")
             }
         case .browserUnavailable:
-            Text("inspector.tab.browser")
+            String(localized: "inspector.tab.browser")
         case .terminalOpening:
-            Text("inspector.tab.terminal")
+            String(localized: "inspector.tab.terminal")
         case .terminal:
-            if let title = terminalDisplayTitle {
-                Text(verbatim: title)
-            } else {
-                Text("inspector.tab.terminal")
-            }
+            terminalDisplayTitle ?? String(localized: "inspector.tab.terminal")
         }
     }
 
-    private var tooltipText: String? {
+    private var tooltip: Text {
+        let name = title
+        guard let details = tooltipDetails, !details.isEmpty, details != name else { return Text(verbatim: name) }
+        return Text(verbatim: "\(name)\n\(details)")
+    }
+
+    private var tooltipDetails: String? {
         switch tab.content {
-        case let .browserOpening(url):
+        case let .browserOpening(url, _):
             return url == "about:blank" || url.isEmpty ? nil : url
         case .browser:
             guard let page else { return pendingURL }
@@ -240,9 +306,9 @@ private struct InspectorTabPill: View {
                     iconView
                         .frame(width: 14, height: 14)
 
-                    titleView
-                        .font(.system(size: 12, weight: active ? .medium : .regular))
-                        .foregroundStyle(active ? VeilTheme.primaryText : VeilTheme.secondaryText)
+                    accessibilityText
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(active || hovering ? VeilTheme.primaryText : VeilTheme.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -266,43 +332,41 @@ private struct InspectorTabPill: View {
 
                     Spacer(minLength: 0)
                 }
+                .frame(height: 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(tooltip)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(VeilTheme.secondaryText)
                     .frame(width: 18, height: 18)
-                    .background(hoveringClose ? VeilTheme.rowHover : Color.clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RoundToolbarButtonStyle())
             .disabled(isClosing)
             .opacity(active || hovering ? 1 : 0)
-            .onHover { hoveringClose = $0 }
             .help(Text("inspector.tab.close"))
             .accessibilityLabel(Text("inspector.tab.close"))
         }
         .padding(.leading, 8)
         .padding(.trailing, 4)
-        .frame(minWidth: 96, maxWidth: 200)
+        .frame(minWidth: InspectorTabLayout.minimumWidth, maxWidth: 200)
         .frame(height: 28)
         .background {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(active ? VeilTheme.surface : (hovering ? VeilTheme.rowHover : Color.clear))
+                .fill(active ? VeilTheme.link.opacity(hovering ? 0.15 : 0.11) : (hovering ? VeilTheme.surface : .clear))
         }
         .overlay {
-            if active {
+            if active && colorSchemeContrast == .increased {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(VeilTheme.border.opacity(0.6), lineWidth: 1)
+                    .strokeBorder(VeilTheme.link, lineWidth: 1)
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .onHover { hovering = $0 }
-        .help(tooltipText.map { Text(verbatim: $0) } ?? accessibilityText)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -317,7 +381,7 @@ private struct InspectorTabPill: View {
     }
 
     @ViewBuilder private var iconView: some View {
-        let iconColor = active ? VeilTheme.primaryText : VeilTheme.secondaryText
+        let iconColor = active ? VeilTheme.link : VeilTheme.secondaryText
         switch tab.content {
         case .newTab:
             Image(systemName: "plus")
@@ -337,7 +401,7 @@ private struct InspectorTabPill: View {
             } else if agentControlling {
                 AgentActivityPulseDot(size: 11, animated: !reduceMotion)
             } else {
-                Image(systemName: "globe")
+                Image(systemName: isIncognito ? "eye.slash" : "globe")
                     .font(.system(size: 11.5))
                     .foregroundStyle(iconColor)
             }
@@ -351,31 +415,6 @@ private struct InspectorTabPill: View {
             Image(systemName: "terminal")
                 .font(.system(size: 11.5))
                 .foregroundStyle(iconColor)
-        }
-    }
-
-    @ViewBuilder private var titleView: some View {
-        switch tab.content {
-        case .newTab:
-            Text("inspector.tab.new_tab")
-        case let .tool(tool):
-            Text(tool.title)
-        case .browserOpening, .browser:
-            if let title = browserDisplayTitle {
-                Text(verbatim: title)
-            } else {
-                Text("inspector.tab.browser")
-            }
-        case .browserUnavailable:
-            Text("inspector.tab.browser")
-        case .terminalOpening:
-            Text("inspector.tab.terminal")
-        case .terminal:
-            if let title = terminalDisplayTitle {
-                Text(verbatim: title)
-            } else {
-                Text("inspector.tab.terminal")
-            }
         }
     }
 

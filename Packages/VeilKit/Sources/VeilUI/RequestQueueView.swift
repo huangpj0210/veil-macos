@@ -1,11 +1,7 @@
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
-#if canImport(AppKit)
 import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 /// Presents open requests one at a time in a unified queue (with a source strip
 /// when multiple requests are active), supports collapsing `.question` cards to
@@ -189,12 +185,8 @@ public struct RequestDockView: View {
     }
 
     private func copyText(_ text: String) {
-        #if canImport(AppKit)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        #elseif canImport(UIKit)
-        UIPasteboard.general.string = text
-        #endif
     }
 }
 
@@ -292,12 +284,6 @@ public struct ResolvedQuestionReceiptView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
                     .lineLimit(expanded ? nil : 1)
-            }
-
-            if !request.resolution.deviceID.isEmpty {
-                Text("request.receipt.remote_device", bundle: .module)
-                    .font(.system(size: 11))
-                    .foregroundStyle(VeilTheme.tertiaryText)
             }
 
             if expanded {

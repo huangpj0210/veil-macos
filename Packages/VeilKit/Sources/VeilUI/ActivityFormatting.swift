@@ -2,11 +2,7 @@ import Foundation
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
-#if canImport(AppKit)
 import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 /// Shortens workspace and home paths for compact timeline rows.
 public enum ActivityPathFormatter {
@@ -31,10 +27,17 @@ public enum ActivityPathFormatter {
     }
 
     static func rootCandidates(for root: String) -> [String] {
-        if root.hasPrefix("/private/") {
-            return [root, String(root.dropFirst("/private".count))]
+        // Only these root-level macOS paths are stable symlinks into `/private`.
+        // Treating every `/private/...` path as aliased would make unrelated
+        // `/...` paths look workspace-relative.
+        for name in ["/tmp", "/var", "/etc"] {
+            if root == name || root.hasPrefix(name + "/") { return [root, "/private" + root] }
+            let privateName = "/private" + name
+            if root == privateName || root.hasPrefix(privateName + "/") {
+                return [root, String(root.dropFirst("/private".count))]
+            }
         }
-        return [root, "/private" + root]
+        return [root]
     }
 
     static func normalizedRoot(_ path: String?) -> String? {
@@ -80,7 +83,9 @@ public enum CommandPresentation {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let joined = lines.joined(separator: " ; ")
-        return collapseSpaces(joined)
+        // Approval and timeline rows are a review boundary: bidi/zero-width
+        // characters must not let the rendered command differ from what runs.
+        return HiddenControlVisuals.visualize(collapseSpaces(joined))
     }
 
     private static func unwrapQuotes(_ text: String) -> String {
@@ -391,11 +396,9 @@ struct AssistantMessageFooter: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 11.5, weight: .medium))
                     }
-                    #if os(macOS)
                     .menuStyle(.button)
                     .buttonStyle(MessageFooterIconButtonStyle())
                     .menuIndicator(.hidden)
-                    #endif
                     .fixedSize()
                     .help(Text(retryHelpKey, bundle: .module))
                     .accessibilityLabel(Text(retryHelpKey, bundle: .module))
@@ -547,12 +550,8 @@ private struct TurnUsagePopover: View {
 
 enum VeilClipboard {
     static func copy(_ text: String) {
-        #if canImport(AppKit)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        #elseif canImport(UIKit)
-        UIPasteboard.general.string = text
-        #endif
     }
 }
 

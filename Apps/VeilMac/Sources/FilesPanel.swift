@@ -9,7 +9,10 @@ import VeilUI
 /// `file.read`, `file.write`) so the host remains the single source of truth.
 struct FilesPanel: View {
     @Environment(HostStore.self) private var host
+    @Environment(WindowModel.self) private var window
     let thread: VPThreadSummary
+    @Binding var reviewComments: [ReviewComment]
+    @State private var commentingLine: DiffLineTarget?
     var isActive: Bool = true
     var initialQuery = ""
     var initialFilePath = ""
@@ -44,6 +47,8 @@ struct FilesPanel: View {
     @State private var decodedImage: DecodedFileImage?
     @State private var imageZoom: FileImageZoomMode = .fit
     @State private var imageViewportSize: CGSize = .zero
+    @State private var draftOwner = UUID()
+    @State private var quickLookURL: URL?
 
     private enum SVGDisplayMode: String {
         case preview
@@ -123,16 +128,16 @@ struct FilesPanel: View {
             }
         }
         .background(VeilTheme.background)
+        .veilQuickLookPreview($quickLookURL)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { panelWidth = $0 }
         .onAppear {
+            // Restore first so a deep link to another file goes through the unsaved-changes dialog.
+            restoreParkedDraft()
             applyInitialQuery()
             applyInitialFilePath()
         }
         .onChange(of: initialQuery) { applyInitialQuery() }
         .onChange(of: initialFilePath) { applyInitialFilePath() }
-        .onChange(of: thread.id) {
-            resetStateForThreadChange()
-        }
         .task(id: loadKey) {
             if !query.isEmpty {
                 try? await Task.sleep(for: .milliseconds(180))
@@ -140,6 +145,9 @@ struct FilesPanel: View {
             }
             await loadBrowser()
         }
+        .onDisappear { syncDraftToStore() }
+        .onChange(of: draftContent) { syncDraftToStore() }
+        .onChange(of: isEditing) { syncDraftToStore() }
         .confirmationDialog(
             "inspector.files.unsaved.title",
             isPresented: Binding(
@@ -362,6 +370,12 @@ struct FilesPanel: View {
                     requestReloadFile(path)
                 }
 
+                if !workspace.isEmpty {
+                    ChromeButton("eye", help: "inspector.files.quick_look") {
+                        quickLookURL = URL(fileURLWithPath: absolute)
+                    }
+                }
+
                 Menu {
                     if isShowingImagePreview, let decoded = decodedImage {
                         Button("inspector.files.copy_image") {
@@ -545,8 +559,17 @@ struct FilesPanel: View {
                 LightweightCodeTextView(
                     text: $draftContent,
                     isEditable: isEffectivelyEditing && !savingFile,
-                    focusToken: editorFocusToken
+                    focusToken: editorFocusToken,
+                    comment: { number, snippet in
+                        commentingLine = DiffLineTarget(path: path, side: "new", lineNumber: number, text: snippet)
+                    }
                 )
+                .popover(isPresented: Binding(get: { commentingLine != nil }, set: { if !$0 { commentingLine = nil } })) {
+                    if let target = commentingLine {
+                        InlineCommentEditor(target: target, reviewComments: $reviewComments) { commentingLine = nil }
+                    }
+                }
+                .onChange(of: path) { commentingLine = nil }
             }
         } else if loadingFile {
             ProgressView()
@@ -575,26 +598,6 @@ struct FilesPanel: View {
         let target = initialFilePath
         onConsumeInitialFilePath()
         requestOpenFile(target, startEditing: false)
-    }
-
-    private func resetStateForThreadChange() {
-        query = ""
-        workspace = ""
-        entriesByDir = [:]
-        expandedDirs = []
-        loadingDirs = []
-        searchPaths = []
-        listFailure = nil
-        selectedPath = nil
-        openedFile = nil
-        decodedImage = nil
-        imageZoom = .fit
-        svgDisplayMode = .preview
-        draftContent = ""
-        isEditing = false
-        fileFailure = nil
-        conflictError = false
-        savedBadge = false
     }
 
     private func enableEditing() {
@@ -669,6 +672,7 @@ struct FilesPanel: View {
     }
 
     private func clearSelection() {
+        if let selectedPath { window.fileDrafts.clear(threadID: thread.id, path: selectedPath, owner: draftOwner) }
         selectedPath = nil
         openedFile = nil
         decodedImage = nil
@@ -684,11 +688,43 @@ struct FilesPanel: View {
     private func revertDraft() {
         guard let openedFile else { return }
         draftContent = openedFile.content
+        syncDraftToStore()
         if openedFile.isSVGImage {
             decodedImage = DecodedFileImage.decode(from: openedFile, svgTextOverride: openedFile.content)
         }
         fileFailure = nil
         conflictError = false
+    }
+
+    /// Mirrors the dirty editing session into the window's store so it
+    /// survives the panel being destroyed on thread switches; the entry is
+    /// cleared as soon as the session is clean again.
+    private func syncDraftToStore() {
+        guard let path = selectedPath, let file = openedFile else { return }
+        if isDirty {
+            window.fileDrafts.park(threadID: thread.id, owner: draftOwner, snapshot: .init(
+                path: path, file: file, draft: draftContent,
+                isEditing: isEditing, svgSourceMode: svgDisplayMode == .source
+            ))
+        } else {
+            window.fileDrafts.clear(threadID: thread.id, path: path, owner: draftOwner)
+        }
+    }
+
+    /// Reopens a parked dirty session exactly as it was left. The parked file
+    /// snapshot stays the save base, so concurrent disk changes surface as
+    /// conflicts instead of silently overwriting.
+    private func restoreParkedDraft(path: String? = nil) {
+        guard selectedPath == nil, openedFile == nil,
+              let snapshot = window.fileDrafts.claim(threadID: thread.id, path: path, owner: draftOwner) else { return }
+        selectedPath = snapshot.path
+        openedFile = snapshot.file
+        draftContent = snapshot.draft
+        isEditing = snapshot.isEditing
+        svgDisplayMode = snapshot.svgSourceMode ? .source : .preview
+        if snapshot.file.isSVGImage {
+            decodedImage = DecodedFileImage.decode(from: snapshot.file, svgTextOverride: snapshot.draft)
+        }
     }
 
     private func toggleDirectory(_ path: String) {
@@ -767,6 +803,11 @@ struct FilesPanel: View {
     private func loadFile(path: String, startEditing: Bool) async {
         let wasSameFile = (selectedPath == path)
         let wasEditing = isEditing
+        if !wasSameFile {
+            clearSelection()
+            restoreParkedDraft(path: path)
+            if selectedPath != nil { return }
+        }
         selectedPath = path
         if !wasSameFile {
             isEditing = false
@@ -821,6 +862,7 @@ struct FilesPanel: View {
         guard isEffectivelyEditing, let path = selectedPath, let current = openedFile else {
             return false
         }
+        let submitted = draftContent
         savingFile = true
         fileFailure = nil
         conflictError = false
@@ -830,14 +872,15 @@ struct FilesPanel: View {
             let response: VPFileWriteResponse = try await host.request(.fileWrite, VPFileWriteRequest.with {
                 $0.threadID = thread.id
                 $0.path = path
-                $0.content = draftContent
+                $0.content = submitted
                 if !forceOverwrite {
                     $0.expectedSha256 = current.sha256
                 }
             })
+            guard selectedPath == path else { return false }
             let updated = VPFileReadResponse.with {
                 $0.path = response.path
-                $0.content = draftContent
+                $0.content = submitted
                 $0.sha256 = response.sha256
                 $0.sizeBytes = response.sizeBytes
                 $0.modifiedAtMs = response.modifiedAtMs
@@ -850,6 +893,8 @@ struct FilesPanel: View {
             if updated.isSVGImage {
                 decodedImage = DecodedFileImage.decode(from: updated, svgTextOverride: draftContent)
             }
+            syncDraftToStore()
+            guard !isDirty else { return false }
             showSavedBadge()
             return true
         } catch let error as VPRemoteError {
@@ -876,7 +921,7 @@ struct FilesPanel: View {
 
     private func openExternally(_ absolutePath: String) {
         guard !workspace.isEmpty, FileManager.default.fileExists(atPath: absolutePath) else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: absolutePath))
+        SafeExternalOpen.open(absolutePath)
     }
 
     private func copyToPasteboard(_ text: String) {

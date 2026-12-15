@@ -86,6 +86,8 @@ class Page : public CefClient,
   void AnswerPermission(int id, bool accept);
   void SetPolicy(bool allow_all, std::vector<std::string> hosts, std::vector<std::string> denied_hosts = {});
   void SendDevTools(const std::string& json);
+  void ShowDevTools(bool open);
+  void OnDevToolsWindowClosed();
   void Invalidate();
   void ClearPopup(int page_id);
   void DetachForShutdown();
@@ -208,12 +210,15 @@ class Page : public CefClient,
   void AckScreencast(int session_id);
   void FlushPendingAck(uint64_t generation);
   int SendInternalDevTools(const char* method, CefRefPtr<CefDictionaryValue> params);
+  void CloseDevToolsWindow();
   void OpenPage(const std::string& url);
   static int64_t Now();
 
   Options options_;
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<CefRegistration> devtools_;
+  void* devtools_window_ = nullptr;
+  void* devtools_delegate_ = nullptr;
   std::vector<std::string> pending_devtools_;
   NavigationPolicy policy_;
   bool visible_ = true;

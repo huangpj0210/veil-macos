@@ -3,7 +3,7 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
-/// MA-02: every thread across projects in four columns. Cards show the agent,
+/// MA-02: every thread across projects in three columns. Cards show the agent,
 /// model, how long the turn ran, what changed and what is waiting; requests
 /// can be answered on the card itself.
 struct BoardPage: View {
@@ -19,7 +19,7 @@ struct BoardPage: View {
 
     private static let gutter: CGFloat = 16
     private static let columnGap: CGFloat = 12
-    // Allow all four lanes to narrow before resorting to horizontal scrolling.
+    // Allow all three lanes to narrow before resorting to horizontal scrolling.
     private static let minimumWidth: CGFloat = {
         let count = CGFloat(BoardColumn.allCases.count)
         return count * 216 + (count - 1) * columnGap + 2 * gutter
@@ -133,7 +133,6 @@ struct BoardColumnView: View {
         switch column {
         case .needsYou: "board.column.needs_you"
         case .inProgress: "board.column.in_progress"
-        case .review: "board.column.review"
         case .done: "board.column.done"
         }
     }
@@ -142,7 +141,6 @@ struct BoardColumnView: View {
         switch column {
         case .needsYou: "board.empty.needs_you"
         case .inProgress: "board.empty.in_progress"
-        case .review: "board.empty.review"
         case .done: "board.empty.done"
         }
     }
@@ -151,7 +149,6 @@ struct BoardColumnView: View {
         switch column {
         case .needsYou: VeilTheme.warning
         case .inProgress: VeilTheme.badge
-        case .review: .purple
         case .done: VeilTheme.added
         }
     }
@@ -199,6 +196,15 @@ struct BoardCard: View {
                 if thread.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(VeilTheme.tertiaryText) }
             }
             StatusBadge(thread.status)
+            if !thread.completionSummary.isEmpty && !thread.status.isActive {
+                Text(verbatim: HiddenControlVisuals.visualize(thread.completionSummary))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            }
+            if let overlap = thread.workspaceOverlaps.first {
+                Label("workspace.overlap.card \(Int(overlap.paths))", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(VeilTheme.warning)
+                    .help(Text(verbatim: overlap.examplePath))
+            }
             VStack(alignment: .leading, spacing: 3) {
                 if let place { line(icon: thread.workspaceMode == .worktree ? "arrow.triangle.branch" : "folder", text: place) }
                 let selectedProvider = host.shell.providers[thread.selection.instanceID]

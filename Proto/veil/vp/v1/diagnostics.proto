@@ -1,0 +1,31 @@
+syntax = "proto3";
+package veil.vp.v1;
+option swift_prefix = "VP";
+
+// OPS-02. Local, explicitly enabled, temporary protocol metadata.
+// All labels are selected from a fixed vocabulary. No message bodies,
+// native identifiers, filenames, parameters or free-form errors.
+message TraceCapture {
+  bool enabled = 1;
+  bool clear = 2;
+}
+message TraceQuery {
+  bool include_frames = 1;
+}
+message TraceReport {
+  bool enabled = 1;
+  uint32 seconds_remaining = 2;
+  repeated TraceStream streams = 3;
+}
+message TraceStream {
+  uint32 ordinal = 1;
+  string driver = 2;
+  uint64 total = 3;
+  repeated TraceSample frames = 4;
+}
+message TraceSample {
+  uint32 offset_ms = 1;
+  bool outbound = 2;
+  uint32 byte_count = 3;
+  string category = 4;
+}

@@ -11,11 +11,7 @@ struct MCPInboundSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "arrow.up.forward.app")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(VeilTheme.accent)
-                    .frame(width: 34, height: 34)
-                    .background(VeilTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                MCPIcon(artwork: .mcpBuiltin, size: 34)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("mcp.inbound.sheet_title")
                         .font(.system(size: 15, weight: .semibold))

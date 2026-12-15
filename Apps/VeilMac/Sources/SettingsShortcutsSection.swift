@@ -2,7 +2,7 @@ import SwiftUI
 import VeilClientRuntime
 import VeilUI
 
-/// Menu bar status item preferences (MAC-02) and read-only keyboard shortcut reference (MAC-04).
+/// Menu bar status item preferences (MAC-02) and customizable keyboard shortcuts (MAC-04).
 struct SettingsShortcutsSection: View {
     @Environment(HostStore.self) private var host
     @AppStorage(MenuBarPreferences.showUsageAttentionKey) private var showUsageAttention = true
@@ -15,6 +15,7 @@ struct SettingsShortcutsSection: View {
     }
 
     private static let shortcuts: [ShortcutItem] = [
+        ShortcutItem(id: "title", titleKey: "palette.title", groupKey: "settings.shortcuts.group.navigation", keys: ["⌘", "K"]),
         ShortcutItem(id: "new_thread", titleKey: "menu.new_thread", groupKey: "settings.shortcuts.group.window", keys: ["⌘", "N"]),
         ShortcutItem(id: "new_window", titleKey: "menu.new_window", groupKey: "settings.shortcuts.group.window", keys: ["⇧", "⌘", "N"]),
         ShortcutItem(id: "find", titleKey: "menu.find", groupKey: "settings.shortcuts.group.conversation", keys: ["⌘", "F"]),
@@ -76,9 +77,11 @@ struct SettingsShortcutsSection: View {
                 }
             }
 
+            QuickEntrySettings()
+
             SettingsCard(
                 title: "settings.shortcuts.list",
-                subtitle: "settings.shortcuts.list.explain",
+                subtitle: "shortcut.customize",
                 scope: .device
             ) {
                 LazyVGrid(
@@ -101,16 +104,10 @@ struct SettingsShortcutsSection: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 6)
-                            HStack(spacing: 4) {
-                                ForEach(item.keys, id: \.self) { key in
-                                    Text(verbatim: key)
-                                        .font(.system(size: 11.5, weight: .medium).monospaced())
-                                        .foregroundStyle(VeilTheme.primaryText)
-                                        .frame(minWidth: 22, minHeight: 22)
-                                        .padding(.horizontal, 5)
-                                        .background(VeilTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(VeilTheme.border))
-                                }
+                            if item.id == "settings" {
+                                Text(verbatim: item.keys.joined()).monospaced()
+                            } else {
+                                ShortcutPicker(id: item.id)
                             }
                         }
                         .padding(.horizontal, 11)

@@ -14,6 +14,8 @@ public enum AgentEvent: Sendable, Equatable {
     case commandOutputDelta(nativeItemID: String, chunk: String)
     case planUpdated(PlanDetails)
     case requestOpened(AgentRequest)
+    /// Only emitted after matching the agent's acknowledgement to our own write.
+    case decisionConfirmed(RequestID)
     /// The agent withdrew a pending request (e.g. it was answered elsewhere).
     case requestWithdrawn(nativeRequestID: String)
     case usageUpdated(Usage)
@@ -93,10 +95,12 @@ public struct AgentRequest: Sendable, Equatable {
     public var sourceLabel: String?
     public var autoApproveAfterGuardrails: Bool
     public var builtinVeilMCP: Bool
+    public var stageReportApproval: Bool
 
     public init(nativeID: String, kind: RequestKind, nativeItemID: String? = nil, command: String? = nil, cwd: String? = nil,
                 reason: String? = nil, paths: [String] = [], options: [DecisionOption] = [], questions: [QuestionRecord] = [],
-                sourceLabel: String? = nil, autoApproveAfterGuardrails: Bool = false, builtinVeilMCP: Bool = false) {
+                sourceLabel: String? = nil, autoApproveAfterGuardrails: Bool = false, builtinVeilMCP: Bool = false,
+                stageReportApproval: Bool = false) {
         self.nativeID = nativeID
         self.kind = kind
         self.nativeItemID = nativeItemID
@@ -109,6 +113,7 @@ public struct AgentRequest: Sendable, Equatable {
         self.sourceLabel = sourceLabel
         self.autoApproveAfterGuardrails = autoApproveAfterGuardrails
         self.builtinVeilMCP = builtinVeilMCP
+        self.stageReportApproval = stageReportApproval
     }
 }
 

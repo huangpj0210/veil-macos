@@ -48,16 +48,7 @@ extension HostContext {
             guard let canonical = PathTools.canonical(request.path) else {
                 throw DomainError(VPErrorCode.projectPathNotFound, ["path": request.path])
             }
-            if case .local = origin {
-                directory = canonical
-            } else {
-                let allowed = (try? store.projects())?.contains { proj in
-                    let root = PathTools.canonical(proj.rootPath) ?? proj.rootPath
-                    return canonical == root || canonical.hasPrefix(root.hasSuffix("/") ? root : root + "/")
-                } ?? false
-                guard allowed else { throw DomainError(VPErrorCode.notAuthorized, ["op": VPOperation.gitWhy.rawValue]) }
-                directory = canonical
-            }
+            directory = canonical
         } else if !request.threadID.isEmpty {
             let threadID: ThreadID = try Self.id(request.threadID, "thread_id")
             guard let thread = try store.thread(threadID) else { throw DomainError(VPErrorCode.threadNotFound, ["thread": threadID.rawValue]) }
@@ -124,6 +115,8 @@ extension HostContext {
         guard case let .ready(path, _, isGit) = thread.workspace else {
             throw DomainError(VPErrorCode.threadWorkspaceNotReady, ["thread": threadID.rawValue])
         }
+        let actualPath = PathTools.canonical(path) ?? path
+        guard !activeRollbacks.withLock({ $0.workspaces.contains(actualPath) }) else { throw DomainError(VPErrorCode.threadBusy) }
         let info = await workspace().inspect(path)
         guard isGit || info.isRepository else {
             throw DomainError(VPErrorCode.workspaceNotGitRepo, ["path": path])
@@ -155,7 +148,7 @@ extension HostContext {
     }
 
     func gitStatus(_ request: VPGitStatusRequest) async throws -> VPGitStatusResponse {
-        let (_, path, baseBranch) = try await gitThreadWorkspace(request.threadID)
+        let (thread, path, baseBranch) = try await gitThreadWorkspace(request.threadID)
         do {
             let status = try await workspace().gitStatus(
                 workspace: path,
@@ -163,6 +156,9 @@ extension HostContext {
                 includePR: request.includePr,
                 environment: environment.current
             )
+            if request.includePr, status.hasGH {
+                try? store.indexPullRequest(thread: thread.id, label: status.pr.map { "#\($0.number) \($0.title) \($0.url)" })
+            }
             return .with {
                 $0.branch = status.branch
                 $0.baseBranch = status.baseBranch
@@ -233,6 +229,7 @@ extension HostContext {
                 noVerify: noVerify,
                 environment: environment.current
             )
+            try? store.indexPullRequest(thread: thread.id, label: "#\(pr.number) \(pr.title) \(pr.url)")
             return .with { $0.pr = Self.vpPullRequest(pr) }
         } catch {
             throw mapSourceControlError(error)
@@ -331,10 +328,15 @@ extension HostContext {
                 throw DomainError(VPErrorCode.threadNotFound, ["thread": threadID.rawValue])
             }
             let workspaceCanonical = thread.workspace.path.map { PathTools.canonical($0) ?? ($0 as NSString).standardizingPath }
-            activeRollbacks.withLock { state in
+            let reserved = activeRollbacks.withLock { state in
+                guard !state.threads.contains(threadID), workspaceCanonical.map({ !state.workspaces.contains($0) }) ?? true else {
+                    return false
+                }
                 state.threads.insert(threadID)
                 if let workspaceCanonical { state.workspaces.insert(workspaceCanonical) }
+                return true
             }
+            guard reserved else { throw DomainError(VPErrorCode.threadBusy, ["thread": threadID.rawValue]) }
             defer {
                 activeRollbacks.withLock { state in
                     state.threads.remove(threadID)
@@ -443,9 +445,6 @@ extension HostContext {
             }
             projectRoot = project.rootPath
         } else if !request.path.isEmpty {
-            guard case .local = origin else {
-                throw DomainError(VPErrorCode.notAuthorized, ["op": VPOperation.workspaceWorktrees.rawValue])
-            }
             guard let canonical = PathTools.canonical(request.path) else {
                 throw DomainError(VPErrorCode.projectPathNotFound, ["path": request.path])
             }
@@ -469,12 +468,12 @@ extension HostContext {
         }
         let threads = await processor.read { Array($0.threads.values) }
         var threadByPath: [String: ThreadID] = [:]
-        for thread in threads {
+        for thread in threads where thread.workspaceMode == .worktree || (thread.workspaceMode == .main && thread.parentThreadID == nil) {
             guard let path = thread.workspace.path else { continue }
             let canonical = PathTools.canonical(path) ?? (path as NSString).standardizingPath
             threadByPath[canonical] = thread.id
         }
-        return .with {
+        var response = VPWorkspaceWorktreesResponse.with {
             $0.worktrees = drifts.map { drift in
                 let canonical = PathTools.canonical(drift.path) ?? (drift.path as NSString).standardizingPath
                 return VPWorktreeInfo.with {
@@ -489,10 +488,17 @@ extension HostContext {
             }
             $0.recoveryRefs = refs
         }
+        if request.includeMaintenance, !request.projectID.isEmpty {
+            response = await maintenanceDetails(response, root: projectRoot, threads: threads)
+        }
+        return response
     }
 
     func workspaceCleanup(_ request: VPWorkspaceCleanupRequest, commandID: String, origin: Origin) async throws -> VPWorkspaceCleanupResponse {
         let threadID: ThreadID = try Self.id(request.threadID, "thread_id")
+        if request.onlyMerged {
+            return try await cleanMergedWorktree(threadID)
+        }
         guard let thread = await processor.read({ $0.threads[threadID] }) else {
             throw DomainError(VPErrorCode.threadNotFound, ["thread": threadID.rawValue])
         }
@@ -505,6 +511,10 @@ extension HostContext {
         guard thread.activeTurnID == nil, thread.settlingTurnID == nil, thread.queuedTurnIDs.isEmpty else {
             throw DomainError(VPErrorCode.invalidArgument, ["field": "thread_id"])
         }
+        let actualPath = PathTools.canonical(path) ?? path
+        try reserveWorkspaces([actualPath])
+        defer { _ = activeRollbacks.withLock { $0.workspaces.remove(actualPath) } }
+        try await requireIdle([actualPath])
         let label = "refs/veil/recovery/\(thread.id.rawValue)/\(Int64(Date().timeIntervalSince1970))"
         let result: WorktreeCleanupResult
         do {

@@ -28,6 +28,11 @@ public struct GitClient: Sendable {
         environment.removeValue(forKey: "GIT_DIR")
         environment.removeValue(forKey: "GIT_WORK_TREE")
         environment.removeValue(forKey: "GIT_INDEX_FILE")
+        // Inherited GIT_CONFIG_* injection (core.fsmonitor hooks and friends)
+        // must never reach host-run git; explicit extraEnvironment wins later.
+        for key in Array(environment.keys) where key.hasPrefix("GIT_CONFIG") {
+            environment.removeValue(forKey: key)
+        }
         self.environment = environment
     }
 

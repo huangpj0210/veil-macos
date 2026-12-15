@@ -7,6 +7,7 @@ public enum WorkspaceFileError: Error, Sendable, Equatable {
     case outsideWorkspace
     case notFound
     case isDirectory
+    case notRegularFile
     case tooLarge(size: UInt64, limit: Int)
     case conflict(actualSHA256: String)
     case ioFailure(String)
@@ -149,6 +150,9 @@ extension WorkspaceService {
             attrs = try FileManager.default.attributesOfItem(atPath: resolved.resolvedPath)
         } catch {
             throw WorkspaceFileError.ioFailure(error.localizedDescription)
+        }
+        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            throw WorkspaceFileError.notRegularFile
         }
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let modifiedAt = attrs[.modificationDate] as? Date
@@ -519,6 +523,13 @@ extension WorkspaceService {
 
     private func currentDiskSHA256IfExists(at path: String) throws -> String? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            throw WorkspaceFileError.ioFailure("stat failed for existing file")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw WorkspaceFileError.notRegularFile
+        }
         let data: Data
         do {
             data = try Data(contentsOf: URL(fileURLWithPath: path))

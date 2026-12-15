@@ -4,6 +4,26 @@ import VeilProtocol
 @testable import VeilUI
 
 @Suite struct LabelsTests {
+    @Test func receiptKindsAreLabelsInsteadOfPrompts() {
+        for kind in VPRequestKind.allCases {
+            let label = VeilLabels.receiptKind(kind)
+            #expect(!label.isEmpty && !label.contains(".kind."))
+            #expect(!label.contains("?") && !label.contains("？"))
+        }
+    }
+
+    @Test func handoffSummaryNamesOnlyTheResultsActuallyCarried() {
+        let errors = VeilLabels.string("switch.part.errors \(1)")
+        let commands = VeilLabels.string("switch.part.commands \(2)")
+        #expect(!errors.contains("switch.part.") && !errors.contains("%"))
+        let failure = AgentSwitchRowView.handoffSummary(["mode": "full", "commands": "0", "errors": "1"])
+        #expect(failure == VeilLabels.string("switch.carried \(errors)"))
+        let mixed = AgentSwitchRowView.handoffSummary(["mode": "resumed", "commands": "2", "errors": "1"])
+        #expect(mixed == VeilLabels.string("switch.resumed \(VeilLabels.list([commands, errors]))"))
+        let ordinary = AgentSwitchRowView.handoffSummary(["mode": "full", "commands": "2", "errors": "0"])
+        #expect(ordinary == VeilLabels.string("switch.carried \(commands)"))
+    }
+
     @Test func everyThreadStatusHasALabel() {
         let unknown = VeilLabels.string("thread.status.unknown")
         for status in VPThreadStatus.allCases where status != .unspecified {
@@ -26,6 +46,28 @@ import VeilProtocol
         let plain = VeilLabels.error(VPVeilError(code: "provider.model_unavailable", args: ["driver": "codex", "model": ""]))
         #expect(!plain.contains("%"))
         #expect(plain != VeilLabels.string("error.unknown"))
+    }
+
+    /// The host attaches what a CLI said before it died; the label shows it on
+    /// one line and falls back to the plain text when there is nothing.
+    @Test func exitAndProtocolErrorsShowTheAgentsOwnWords() {
+        let plainExit = VeilLabels.error(VPVeilError(code: "provider.process_exited", args: ["driver": "kimi", "status": "1"]))
+        #expect(plainExit == VeilLabels.string("error.provider.process_exited"))
+
+        let exit = VeilLabels.error(VPVeilError(code: "provider.process_exited",
+                                                args: ["driver": "kimi", "status": "1", "detail": "Error: config is not valid TOML\n  at line 3"]))
+        #expect(exit.contains("Error: config is not valid TOML at line 3"))
+        #expect(!exit.contains("%") && !exit.contains("\n"))
+        #expect(exit != plainExit)
+
+        let handshake = VeilLabels.error(VPVeilError(code: "provider.protocol_error",
+                                                     args: ["driver": "grok", "step": "initialize", "detail": "unknown subcommand 'acp'"]))
+        #expect(handshake.contains("unknown subcommand 'acp'"))
+        #expect(VeilLabels.error(VPVeilError(code: "provider.protocol_error", args: ["detail": "   "]))
+            == VeilLabels.string("error.provider.protocol_error"))
+
+        let long = VeilLabels.error(VPVeilError(code: "provider.process_exited", args: ["detail": String(repeating: "x", count: 900)]))
+        #expect(long.count < 400)
     }
 
     @Test func driversArePlainNames() {
@@ -112,5 +154,62 @@ import VeilProtocol
         // Empty model falls back to driver label when fallbackDriver is provided.
         let empty = VPModelSelection.with { $0.instanceID = "pin_devin" }
         #expect(VeilLabels.selectionModel(empty, in: nil, fallbackDriver: "devin") == VeilLabels.driver("devin"))
+    }
+
+    @Test func turnFailedIncludesDetailAndTranslatesKnownReasons() {
+        let withReason = VeilLabels.error(VPVeilError(
+            code: VPErrorCode.providerTurnFailed,
+            args: ["driver": "opencode", "reason": "Cannot connect to API: ECONNRESET"]
+        ))
+        #expect(withReason.contains("Cannot connect to API: ECONNRESET"))
+
+        let prefersMessage = VeilLabels.error(VPVeilError(
+            code: VPErrorCode.providerTurnFailed,
+            args: ["driver": "codex", "reason": "httpConnectionFailed", "message": "TLS handshake failed"]
+        ))
+        #expect(prefersMessage.contains("TLS handshake failed"))
+        #expect(!prefersMessage.contains("httpConnectionFailed"))
+
+        let base = VeilLabels.string("error.provider.turn_failed")
+        for noise in ["error", "unknown", "unknown_error", "opencode_error"] {
+            #expect(VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": noise])) == base)
+        }
+
+        let refusal = VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": "refusal"]))
+        #expect(refusal == VeilLabels.string("error.provider.turn_failed.refusal"))
+        let maxTokens = VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": "max_tokens"]))
+        #expect(maxTokens == VeilLabels.string("error.provider.turn_failed.max_tokens"))
+        let compact = VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": "compact_failed"]))
+        #expect(compact == VeilLabels.string("error.provider.turn_failed.compact_failed"))
+        let conn = VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": "httpConnectionFailed"]))
+        #expect(conn == VeilLabels.string("error.provider.turn_failed.connection_failed"))
+
+        let longMsg = String(repeating: "a", count: 350)
+        let clamped = VeilLabels.error(VPVeilError(code: VPErrorCode.providerTurnFailed, args: ["reason": longMsg]))
+        #expect(clamped.contains("…"))
+        #expect(!clamped.contains(longMsg))
+    }
+
+    @Test func upstreamRetryingFormatsWithOrWithoutMax() {
+        let zeroMax = VeilLabels.error(VPVeilError(
+            code: "provider.upstream_retrying",
+            args: ["attempt": "2", "max": "0", "detail": "ECONNRESET"]
+        ))
+        #expect(!zeroMax.contains("/0"))
+        #expect(zeroMax.contains("2"))
+        #expect(zeroMax.contains("ECONNRESET"))
+
+        let noMax = VeilLabels.error(VPVeilError(
+            code: "provider.upstream_retrying",
+            args: ["attempt": "2", "detail": "ECONNRESET"]
+        ))
+        #expect(noMax.contains("2"))
+        #expect(!noMax.contains("/"))
+
+        let bounded = VeilLabels.error(VPVeilError(
+            code: "provider.upstream_retrying",
+            args: ["attempt": "2", "max": "3", "detail": "timeout"]
+        ))
+        #expect(bounded.contains("(2/3)"))
     }
 }

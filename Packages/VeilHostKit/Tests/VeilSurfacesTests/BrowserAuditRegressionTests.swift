@@ -45,6 +45,88 @@ import VeilSystem
         await harness.shutdown()
     }
 
+    /// BRW-03: neither a slow navigation nor a live action may freeze the panel.
+    @Test func resizingWhileNavigatingAndActing() async throws {
+        guard let app = Kernel.appPath else { return }
+        let (release, gate) = AsyncStream<Void>.makeStream()
+        let loading = OSAllocatedUnfairLock(initialState: false)
+        let server = try LoopbackHTTPServer { request in
+            if request.path == "/slow" {
+                loading.withLock { $0 = true }
+                for await _ in release { break }
+                return .text(200, "done")
+            }
+            return .text(200, """
+                <!doctype html><title>Loading</title>
+                <style>#ready {display:none} @media (max-width:500px) {#ready {display:block}}</style>
+                <main id="ready">Narrow</main><img src="/slow">
+                """, type: "text/html")
+        }
+        defer { gate.finish(); server.stop() }
+        let harness = try await Harness(app: app)
+        defer { Task { await harness.shutdown() } }
+        let service = harness.service
+        let thread = harness.thread
+        let first = await harness.call("veil_browser_open", ["show": false])
+        try #require(!first.isError)
+        let page = try #require(await service.pages(in: thread).first)
+        let events = try await service.watch(page.surface, layer: true)
+
+        func expectLayout(width: Int, height: Int) async throws {
+            let limit = ContinuousClock.now + .seconds(2)
+            repeat {
+                let layout = try await page.driver.call("Page.getLayoutMetrics")["cssLayoutViewport"]
+                if layout?["clientWidth"]?.int == width, layout?["clientHeight"]?.int == height { return }
+                try await Task.sleep(for: .milliseconds(15))
+            } while ContinuousClock.now < limit
+            Issue.record("Page did not reach \(width)×\(height)")
+        }
+
+        let navigating = Task {
+            await harness.call("veil_browser_navigate", ["page": "p1", "url": JSON("http://127.0.0.1:\(server.port)/")])
+        }
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !loading.withLock({ $0 }), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(loading.withLock { $0 })
+        try await service.configure(page.surface, width: 740, height: 620, scale: 2, zoom: nil)
+        try await expectLayout(width: 740, height: 620)
+        gate.finish()
+        let navigated = await navigating.value
+        try #require(!navigated.isError)
+
+        // The wait can only succeed if Chromium reflows during the batch.
+        let acting = Task {
+            await harness.call("veil_browser_act", [
+                "page": "p1", "steps": [
+                    ["wait": ["for": "css=#ready", "timeoutMs": 5000]],
+                    ["pointer": ["action": "click", "x": 240, "y": 270]],
+                ], "snapshot": "none",
+            ])
+        }
+        let actionDeadline = ContinuousClock.now + .seconds(3)
+        while !service.state.withLock({ $0.acting.contains(thread) }), ContinuousClock.now < actionDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(service.state.withLock { $0.acting.contains(thread) })
+        for width in [960, 820, 480] {
+            try await service.configure(page.surface, width: width, height: 540, scale: 2, zoom: nil)
+            #expect(page.size.width == width && page.size.height == 540)
+        }
+        let acted = await acting.value
+        try #require(!acted.isError, "\(acted.json)")
+        try await expectLayout(width: 480, height: 540)
+        try await service.configure(page.surface, width: 940, height: 710, scale: 2, zoom: nil)
+        try await expectLayout(width: 940, height: 710)
+        await harness.shutdown()
+
+        var cues: [OverlayCue] = []
+        for await event in events {
+            if case let .overlay(overlay) = event, let cue = overlay.cue { cues.append(cue) }
+        }
+        #expect(cues.contains(.cursor(x: 0.5, y: 0.5, kind: "pointer", label: nil)))
+        #expect(cues.contains(.pulse(x: 0.5, y: 0.5, kind: "click")))
+    }
+
     @Test func navigateBindsLoadStateToCommittedDocumentAndFailsOnTimeout() async throws {
         guard let app = Kernel.appPath else { return }
         let gif1x1 = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
@@ -485,5 +567,166 @@ import VeilSystem
             #expect(read["attr"]?.string == expected)
         }
         await harness.shutdown()
+    }
+
+    @Test func threadPagesPersistDefaultProfileAndIncognitoIsolatesCookiesAndHistory() async throws {
+        guard let app = Kernel.appPath else { return }
+        let server = try LoopbackHTTPServer { req in
+            .text(200, "<!doctype html><html><head><title>Persist \(req.path)</title></head><body>\(req.path)</body></html>", type: "text/html")
+        }
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+
+        let root = NSTemporaryDirectory() + "veil-persist-incognito-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: root + "/project", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        func waitUntilLoaded(_ page: LivePage) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !page.driver.hasReachedLoadState("load") && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+            }
+        }
+
+        func makeEnvironment() async throws -> (processor: CommandProcessor, service: BrowserService, threadA: ThreadID, threadB: ThreadID) {
+            let store = try EngineStore(path: root + "/host.sqlite")
+            let access = SurfaceAccessStore(store: store)
+            try access.setModes(SurfaceAccessModes(browser: .allow, device: .ask))
+            let processor = try CommandProcessor(
+                store: store,
+                config: EngineConfig(worktreesRoot: root + "/wt", scratchRoot: root + "/scratch"),
+                bootID: UUID().uuidString,
+                effects: nil
+            )
+            let existing = await processor.read { Array($0.threads.keys).sorted { $0.rawValue < $1.rawValue } }
+            let threadA: ThreadID
+            let threadB: ThreadID
+            if existing.count >= 2 {
+                threadA = existing[0]
+                threadB = existing[1]
+            } else {
+                let instance = InstanceID.make()
+                let modes: Set<RuntimeMode> = [.supervised, .autoAcceptEdits, .auto, .fullAccess]
+                try await processor.submit(.upsertInstances([InstanceRecord(
+                    id: instance, driver: "replay", authMode: .vendorCLI, state: .ready,
+                    capabilities: Capabilities(permissionModes: modes), models: []
+                )]))
+                guard case let .project(projectID, _) = try await processor.submit(.addProject(rootPath: root + "/project", name: "fixture", git: GitInfo(isRepository: false))).result,
+                      case let .thread(first, _) = try await processor.submit(.createThread(NewThread(
+                          projectID: projectID, workspaceMode: .main, selection: ModelSelection(instance: instance), runtimeMode: .fullAccess
+                      ))).result,
+                      case let .thread(second, _) = try await processor.submit(.createThread(NewThread(
+                          projectID: projectID, workspaceMode: .main, selection: ModelSelection(instance: instance), runtimeMode: .fullAccess
+                      ))).result else {
+                    throw CancellationError()
+                }
+                threadA = first
+                threadB = second
+            }
+            let service = BrowserService(
+                configuration: BrowserKernelConfiguration(
+                    appPath: app,
+                    rootDirectory: root + "/browser",
+                    downloadsDirectory: root + "/downloads"
+                ),
+                processor: processor,
+                environment: { ProcessInfo.processInfo.environment },
+                accessStore: access
+            )
+            return (processor, service, threadA, threadB)
+        }
+
+        // 1. Thread A opens a default page and writes persistent cookie, session cookie, and localStorage.
+        let first = try await makeEnvironment()
+        let surfaceA = try await first.service.openForPerson(thread: first.threadA, url: base + "/persist")
+        let pageA = try #require(first.service.live(surfaceA))
+        try await waitUntilLoaded(pageA)
+        _ = try await pageA.driver.call("Runtime.evaluate", [
+            "expression": """
+            document.cookie = 'veil_sess=s1; path=/';
+            document.cookie = 'veil_perm=p1; max-age=3600; path=/';
+            localStorage.setItem('veil_persist_key', 'v1');
+            """,
+            "returnByValue": true,
+        ])
+        let historyDeadline = ContinuousClock.now + .seconds(2)
+        while !first.service.dataStore.listHistory().contains(where: { $0.url == base + "/persist" })
+                && ContinuousClock.now < historyDeadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(first.service.dataStore.listHistory().contains { $0.url == base + "/persist" })
+        await first.service.shutdown()
+
+        // 2. After restart, Thread B opens a default page and sees cookies (including session cookies) + localStorage.
+        let second = try await makeEnvironment()
+        defer { Task { await second.service.shutdown() } }
+        let surfaceB = try await second.service.openForPerson(thread: second.threadB, url: base + "/persist")
+        let pageB = try #require(second.service.live(surfaceB))
+        try await waitUntilLoaded(pageB)
+        let persistedEval = try await pageB.driver.call("Runtime.evaluate", [
+            "expression": "JSON.stringify({ cookie: document.cookie, ls: localStorage.getItem('veil_persist_key') })",
+            "returnByValue": true,
+        ])
+        let persistedText = try #require(persistedEval["result"]?["value"]?.string)
+        let persistedJSON = try JSON.parse(Data(persistedText.utf8))
+        let persistedCookie = persistedJSON["cookie"]?.string ?? ""
+        #expect(persistedCookie.contains("veil_perm=p1"), "persistedCookie=\(persistedCookie)")
+        #expect(persistedCookie.contains("veil_sess=s1"), "persistedCookie=\(persistedCookie)")
+        #expect(persistedJSON["ls"]?.string == "v1")
+
+        // 3. User-opened incognito page sees neither persistent state nor records browsing history.
+        let incog1Surface = try await second.service.openForPerson(thread: second.threadB, url: base + "/incog1", incognito: true)
+        let incog1Page = try #require(second.service.live(incog1Surface))
+        try await waitUntilLoaded(incog1Page)
+        let incog1Eval = try await incog1Page.driver.call("Runtime.evaluate", [
+            "expression": """
+            const before = { cookie: document.cookie, ls: localStorage.getItem('veil_persist_key') };
+            document.cookie = 'veil_incog=i1; max-age=3600; path=/';
+            localStorage.setItem('veil_incog_key', 'iv1');
+            JSON.stringify(before);
+            """,
+            "returnByValue": true,
+        ])
+        let incog1Before = try JSON.parse(Data(try #require(incog1Eval["result"]?["value"]?.string).utf8))
+        #expect(incog1Before["cookie"]?.string == "")
+        #expect(incog1Before["ls"]?.isNull == true)
+
+        // 4. Agent-opened incognito page is also isolated from both persistent profile and incog1, and skips history.
+        let incog2Tool = await second.service.callTool(
+            "veil_browser_open",
+            arguments: ["url": JSON(base + "/incog2"), "incognito": true, "show": false],
+            thread: second.threadB
+        )
+        #expect(incog2Tool.isError == false, "\(incog2Tool.json)")
+        #expect(incog2Tool.json["incognito"]?.bool == true)
+        let incog2Record = try #require(await second.processor.read { state in
+            state.browserPages.values.first { $0.threadID == second.threadB && $0.incognito && $0.url.hasSuffix("/incog2") }
+        })
+        let incog2Page = try #require(second.service.live(incog2Record.id))
+        let incog2Eval = try await incog2Page.driver.call("Runtime.evaluate", [
+            "expression": "JSON.stringify({ cookie: document.cookie, lsPersist: localStorage.getItem('veil_persist_key'), lsIncog: localStorage.getItem('veil_incog_key') })",
+            "returnByValue": true,
+        ])
+        let incog2JSON = try JSON.parse(Data(try #require(incog2Eval["result"]?["value"]?.string).utf8))
+        #expect(incog2JSON["cookie"]?.string == "")
+        #expect(incog2JSON["lsPersist"]?.isNull == true)
+        #expect(incog2JSON["lsIncog"]?.isNull == true)
+
+        // Neither incognito page wrote to browsing history or polluted the default profile.
+        try await Task.sleep(for: .milliseconds(100))
+        let historyURLs = Set(second.service.dataStore.listHistory().map(\.url))
+        #expect(!historyURLs.contains(base + "/incog1"))
+        #expect(!historyURLs.contains(base + "/incog2"))
+
+        let defaultCheckEval = try await pageB.driver.call("Runtime.evaluate", [
+            "expression": "JSON.stringify({ cookie: document.cookie, lsIncog: localStorage.getItem('veil_incog_key') })",
+            "returnByValue": true,
+        ])
+        let defaultCheckJSON = try JSON.parse(Data(try #require(defaultCheckEval["result"]?["value"]?.string).utf8))
+        let defaultCookie = try #require(defaultCheckJSON["cookie"]?.string)
+        #expect(!defaultCookie.contains("veil_incog=i1"))
+        #expect(defaultCheckJSON["lsIncog"]?.isNull == true)
+
+        await second.service.shutdown()
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import VeilEngine
-import VeilSurfaces
+@testable import VeilSurfaces
 import VeilSystem
 
 @Suite(.serialized) struct BrowserSettingsTests {
@@ -209,6 +209,163 @@ import VeilSystem
 
         await harness.shutdown()
     }
+
+    @Test func persistentSiteDataDeletionPreservesBrowserIdentityFilesAndRemovesOnlySymlink() throws {
+        let dir = NSTemporaryDirectory() + "veil-browser-profile-clean-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let profile = dir + "/profile-default"
+        try FileManager.default.createDirectory(atPath: profile + "/Cache", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: profile + "/Local Storage", withIntermediateDirectories: true)
+        for name in ["Cookies", "History", "History-wal", "Login Data", "Login Data-wal", "Preferences"] {
+            try Data("fixture".utf8).write(to: URL(fileURLWithPath: profile + "/" + name))
+        }
+        try Data("cached".utf8).write(to: URL(fileURLWithPath: profile + "/Cache/data"))
+        try FileManager.default.createDirectory(atPath: dir + "/Default/Cache", withIntermediateDirectories: true)
+        try Data("cached".utf8).write(to: URL(fileURLWithPath: dir + "/Default/Cache/data"))
+
+        #expect(BrowserService.removePersistentSiteData(rootDirectory: dir))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Cache"))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Local Storage"))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Cookies"))
+        #expect(!FileManager.default.fileExists(atPath: dir + "/Default/Cache"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/History"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/History-wal"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/Login Data"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/Login Data-wal"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/Preferences"))
+
+        let outside = dir + "/outside"
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: outside + "/do-not-delete.txt"))
+        try FileManager.default.removeItem(atPath: profile)
+        try FileManager.default.createSymbolicLink(atPath: profile, withDestinationPath: outside)
+        #expect(BrowserService.removePersistentSiteData(rootDirectory: dir))
+        #expect(!FileManager.default.fileExists(atPath: profile))
+        #expect(FileManager.default.fileExists(atPath: outside + "/do-not-delete.txt"))
+    }
+
+
+    @Test func cleanupPreservesUnknownFilesAndNeverFollowsAnIntermediateLink() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        let root = dir.appendingPathComponent("browser")
+        let profile = root.appendingPathComponent("profile-default")
+        let other = dir.appendingPathComponent("other/default")
+        for folder in [profile, other] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in ["Cookies", "Bookmarks", "unknown"] {
+                try Data("fixture".utf8).write(to: folder.appendingPathComponent(name))
+            }
+        }
+        try fm.createSymbolicLink(at: root.appendingPathComponent("profiles"),
+                                  withDestinationURL: other.deletingLastPathComponent())
+        try fm.createSymbolicLink(at: profile.appendingPathComponent("Cache"), withDestinationURL: other)
+        #expect(!BrowserService.removePersistentSiteData(rootDirectory: root.path))
+        #expect(!fm.fileExists(atPath: profile.appendingPathComponent("Cookies").path))
+        #expect(fm.fileExists(atPath: other.appendingPathComponent("Cookies").path))
+        #expect(fm.fileExists(atPath: profile.appendingPathComponent("Bookmarks").path))
+        #expect(fm.fileExists(atPath: profile.appendingPathComponent("unknown").path))
+    }
+
+    @Test func persistentHistoryDeletionRemovesChromiumHistoryArtifactsOnly() throws {
+        let dir = NSTemporaryDirectory() + "veil-browser-history-clean-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let profile = dir + "/profile-default"
+        try FileManager.default.createDirectory(atPath: profile + "/Cache", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: profile + "/Local Storage", withIntermediateDirectories: true)
+        for name in [
+            "History", "History-wal", "Favicons", "Favicons-shm", "Top Sites", "Top Sites-journal",
+            "Shortcuts", "Network Action Predictor", "Visited Links", "History Provider Cache",
+            "Cookies", "Login Data", "Login Data-wal", "Preferences",
+        ] {
+            try Data("fixture".utf8).write(to: URL(fileURLWithPath: profile + "/" + name))
+        }
+        try Data("cached".utf8).write(to: URL(fileURLWithPath: profile + "/Cache/data"))
+
+        #expect(BrowserService.removePersistentBrowserData(rootDirectory: dir, clearSiteData: false, clearHistory: true))
+        for name in [
+            "History", "History-wal", "Favicons", "Favicons-shm", "Top Sites", "Top Sites-journal",
+            "Shortcuts", "Network Action Predictor", "Visited Links", "History Provider Cache",
+        ] {
+            #expect(!FileManager.default.fileExists(atPath: profile + "/" + name), "\(name) must be removed")
+        }
+        for name in ["Cookies", "Login Data", "Login Data-wal", "Preferences", "Cache", "Local Storage"] {
+            #expect(FileManager.default.fileExists(atPath: profile + "/" + name), "\(name) must be preserved")
+        }
+
+        #expect(BrowserService.removePersistentBrowserData(rootDirectory: dir, clearSiteData: true, clearHistory: false))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Cookies"))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Cache"))
+        #expect(!FileManager.default.fileExists(atPath: profile + "/Local Storage"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/Login Data"))
+        #expect(FileManager.default.fileExists(atPath: profile + "/Preferences"))
+    }
+
+    @Test func clearSiteDataRemovesStorageEvenWhilePagesAreLive() async throws {
+        guard let app = Kernel.appPath else { return }
+        let server = try LoopbackHTTPServer { _ in
+            .text(200, "<!doctype html><title>Clear site data</title><main>Storage fixture</main>", type: "text/html")
+        }
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+
+        let harness = try await Harness(app: app, runtimeMode: .fullAccess)
+        defer { Task { await harness.shutdown() } }
+
+        let opened = await harness.call("veil_browser_open", ["url": JSON(base + "/")])
+        #expect(opened.isError == false, "\(opened.json)")
+        let write = await harness.call("veil_browser_eval", [
+            "script": "localStorage.setItem('veil-clear-fixture', 'present'); document.cookie = 'veil_clear_fixture=present; path=/'; return localStorage.getItem('veil-clear-fixture') + '|' + document.cookie;",
+        ])
+        #expect(write.isError == false, "\(write.json)")
+        #expect(write.json["value"]?.string?.contains("present") == true, "\(write.json)")
+
+        let cleared = await harness.service.clearData(
+            clearHistory: false,
+            clearDownloads: false,
+            clearSiteData: true,
+            deleteHistoryIDs: [],
+            deleteDownloadIDs: []
+        )
+        #expect(cleared.clearedSiteData == true)
+        #expect(FileManager.default.fileExists(atPath: harness.directory + "/browser/profile-default/History"))
+
+        // Purging storage underneath a live page is asynchronous in Chromium: the
+        // renderer's storage context takes a moment to invalidate, and an eval racing
+        // the purge can transiently error or read stale values. Poll until the readout
+        // converges instead of asserting on a single racing read.
+        let readoutScript = "return (localStorage.getItem('veil-clear-fixture') || '') + '|' + document.cookie;"
+        let read = await pollStorageReadout(harness: harness, script: readoutScript)
+        #expect(read?.json["value"]?.string == "|", "\(read?.json ?? .null)")
+
+        let rewrite = await harness.call("veil_browser_eval", [
+            "script": "localStorage.setItem('veil-clear-fixture', 'present-again'); document.cookie = 'veil_clear_fixture=present-again; path=/'; return true;",
+        ])
+        #expect(rewrite.isError == false, "\(rewrite.json)")
+        let clearedAgain = await harness.service.clearData(
+            clearHistory: false,
+            clearDownloads: false,
+            clearSiteData: true,
+            deleteHistoryIDs: [],
+            deleteDownloadIDs: []
+        )
+        #expect(clearedAgain.clearedSiteData == true)
+        let reread = await pollStorageReadout(harness: harness, script: readoutScript)
+        #expect(reread?.json["value"]?.string == "|", "\(reread?.json ?? .null)")
+
+        let clearedHistory = await harness.service.clearData(
+            clearHistory: true,
+            clearDownloads: false,
+            clearSiteData: false,
+            deleteHistoryIDs: [],
+            deleteDownloadIDs: []
+        )
+        #expect(clearedHistory.clearedSiteData == false)
+        #expect(!FileManager.default.fileExists(atPath: harness.directory + "/browser/profile-default/History"))
+        #expect(!FileManager.default.fileExists(atPath: harness.directory + "/browser/Default/History"))
+        await harness.shutdown()
+    }
 }
 
 private final class LocalAccessHarness: @unchecked Sendable {
@@ -270,5 +427,59 @@ private final class LocalAccessHarness: @unchecked Sendable {
     func shutdown() async {
         await service.shutdown()
         try? FileManager.default.removeItem(atPath: directory)
+    }
+}
+
+/// Polls a storage readout eval until it converges on the post-purge value. Clearing
+/// site data underneath a live page invalidates the renderer's storage context
+/// asynchronously, so a single read can race the purge and transiently error or read
+/// stale values — especially under parallel test load.
+private func pollStorageReadout(harness: Harness, script: String) async -> BrowserToolResult? {
+    let deadline = ContinuousClock.now + .seconds(5)
+    var last: BrowserToolResult?
+    while ContinuousClock.now < deadline {
+        let result = await harness.call("veil_browser_eval", ["script": JSON(script)])
+        last = result
+        if result.isError == false, result.json["value"]?.string == "|" { return result }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+    return last
+}
+
+extension BrowserSettingsTests {
+    @Test func profileSanitizationListAndRemoval() throws {
+        let dir = NSTemporaryDirectory() + "veil-profiles-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let store = try EngineStore(path: (dir as NSString).appendingPathComponent("host.sqlite"))
+        let settings = BrowserSettingsStore(store: store)
+        #expect(BrowserSettingsStore.sanitizeProfile("work") == "work")
+        #expect(BrowserSettingsStore.sanitizeProfile("dev_1-test") == "dev_1-test")
+        #expect(BrowserSettingsStore.sanitizeProfile("default") == nil)
+        #expect(BrowserSettingsStore.sanitizeProfile("ephemeral-1") == nil)
+        #expect(BrowserSettingsStore.sanitizeProfile("../escape") == nil)
+
+        settings.registerProfile("work")
+        settings.registerProfile("work")
+        settings.registerProfile("qa")
+        #expect(settings.listProfiles() == ["default", "work", "qa"])
+        #expect(settings.removeProfile("work") == "work")
+        #expect(settings.listProfiles() == ["default", "qa"])
+    }
+
+    @Test func emulationMediaFeaturesMapsColorSchemeAndReducedMotion() {
+        let options = BrowserService.EmulationOptions(
+            colorScheme: "dark",
+            touchEmulation: true,
+            timezoneID: "Asia/Shanghai",
+            locale: "zh-CN",
+            reducedMotion: true
+        )
+        let features = options.mediaFeatures()
+        #expect(features.count == 2)
+        #expect(features[0]["name"]?.string == "prefers-color-scheme")
+        #expect(features[0]["value"]?.string == "dark")
+        #expect(features[1]["name"]?.string == "prefers-reduced-motion")
+        #expect(features[1]["value"]?.string == "reduce")
     }
 }

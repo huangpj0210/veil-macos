@@ -265,7 +265,7 @@ import VeilProtocol
         #expect(h.thread(thread).group == .needsYou)
         #expect(h.thread(thread).pendingRequestCount == 1)
 
-        try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "accept"), signatureVerified: false))
+        try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "accept")))
         guard case let .deliverDecision(_, _, nativeID, kind, decision) = h.takeOutbox().first else { Issue.record("expected delivery"); return }
         #expect(nativeID == "r1")
         #expect(kind == .commandApproval)
@@ -273,7 +273,7 @@ import VeilProtocol
         #expect(h.turn(turnID).status == .running)
         #expect(h.thread(thread).pendingRequestCount == 0)
         #expect(throws: DomainError(VPErrorCode.requestAlreadyResolved, ["request": request.id.rawValue])) {
-            try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline), signatureVerified: false))
+            try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline)))
         }
 
         try h.agent(thread, turnID, .itemStarted(AgentItem(nativeID: "c1", kind: .command, command: CommandDetails(command: "pnpm install"))),
@@ -531,31 +531,11 @@ import VeilProtocol
         return h.state.requests.values.first!
     }
 
-    @Test func remoteHighRiskApprovalNeedsASignature() throws {
-        var h = Harness()
-        let request = try openRequest(&h, command: "rm -rf build")
-        #expect(request.risk == .high)
-        let phone = Origin.device(DeviceID("dev_01jf3q6z9ve2s8x4tqk5m7c0bd"))
-        #expect(throws: DomainError(VPErrorCode.requestSignatureRequired, ["request": request.id.rawValue])) {
-            try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept), signatureVerified: false), origin: phone)
-        }
-        try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept), signatureVerified: true), origin: phone)
-        #expect(h.state.requests[request.id]?.resolution?.deviceID == DeviceID("dev_01jf3q6z9ve2s8x4tqk5m7c0bd"))
-    }
-
-    @Test func declineIsAlwaysPossibleRemotely() throws {
-        var h = Harness()
-        let request = try openRequest(&h, command: "rm -rf build")
-        try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline, feedback: "no"), signatureVerified: true),
-                  origin: .device(DeviceID("dev_01jf3q6z9ve2s8x4tqk5m7c0bd")))
-        #expect(h.state.requests[request.id]?.status == .resolved)
-    }
-
     @Test func unknownNativeOptionIsRejected() throws {
         var h = Harness()
         let request = try openRequest(&h, command: "ls")
         #expect(throws: DomainError(VPErrorCode.requestUnknownOption, ["option": "nope"])) {
-            try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "nope"), signatureVerified: false))
+            try h.run(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "nope")))
         }
     }
 }
@@ -629,6 +609,8 @@ import VeilProtocol
         ("grep 'a|b;c' src", .low), ("git log main..HEAD", .low), ("cat ../secrets", .medium), ("echo 'unclosed", .high),
         ("echo 1&&rm -rf .", .high), ("cat a >&2&&rm -rf .", .high), ("git -c x=y reset --hard", .high),
         ("git branch -D main", .medium), ("find . -okdir rm -rf {} +", .high), ("cat <(rm -rf .)", .high),
+        ("fd -x rm", .high), ("fd --exec rm", .high), ("fd --exec-batch=rm", .high),
+        ("rg --pre cat TODO", .high), ("rg --pre=cat TODO", .high), ("fd -e swift", .low),
     ])
     func commands(command: String, expected: Risk) {
         #expect(RiskClassifier.classify(kind: .commandApproval, command: command, paths: [], workspace: "/Users/me/src/app") == expected)
@@ -653,7 +635,7 @@ import VeilProtocol
     }
 }
 
-@Suite struct ReviewTests {
+@Suite struct TurnChangeTests {
     /// Runs one turn to completion with the given turn statistics.
     private func finishTurn(_ h: inout Harness, files: Int) throws -> (ThreadID, TurnID) {
         let project = try h.addProject()
@@ -673,40 +655,30 @@ import VeilProtocol
         return (thread, turnID)
     }
 
-    @Test func finishedTurnWithChangesNeedsReviewUntilReviewed() throws {
+    @Test func finishedTurnWithChangesIsIdle() throws {
         var h = Harness()
-        let (thread, turn) = try finishTurn(&h, files: 2)
-        #expect(h.thread(thread).status == .needsReview)
-        #expect(h.thread(thread).group == .needsYou)
-        #expect(h.thread(thread).weakAttention)
-        #expect(h.thread(thread).unreviewedTurnID == turn)
-        // Weak attention: listed under "needs you" but not counted on badges.
-        #expect(h.state.counts.needsYou == 0)
-
-        try h.run(.markReviewed(threadID: thread))
+        let (thread, _) = try finishTurn(&h, files: 2)
         #expect(h.thread(thread).status == .idle)
         #expect(h.thread(thread).group == .inProgress)
-        #expect(try h.run(.markReviewed(threadID: thread)).events.isEmpty)
+        #expect(!h.thread(thread).weakAttention)
+        #expect(h.state.counts.needsYou == 0)
     }
 
     @Test func turnWithoutChangesIsSimplyIdle() throws {
         var h = Harness()
         let (thread, _) = try finishTurn(&h, files: 0)
         #expect(h.thread(thread).status == .idle)
-        #expect(h.thread(thread).unreviewedTurnID == nil)
     }
 
-    @Test func followUpOrDoneSettlesTheReview() throws {
+    @Test func followUpAndReopeningAfterChanges() throws {
         var h = Harness()
         let (thread, _) = try finishTurn(&h, files: 1)
         try h.run(.sendMessage(threadID: thread, message: MessageInput(text: "Now add tests"), delivery: .queue, route: nil))
-        #expect(h.thread(thread).unreviewedTurnID == nil)
         #expect(h.thread(thread).status == .starting)
 
         var other = Harness()
         let (second, _) = try finishTurn(&other, files: 1)
         try other.run(.setLifecycle(threadID: second, lifecycle: .done, pinned: nil))
-        #expect(other.thread(second).unreviewedTurnID == nil)
         try other.run(.setLifecycle(threadID: second, lifecycle: .active, pinned: nil))
         #expect(other.thread(second).status == .idle)
     }
@@ -740,7 +712,6 @@ import VeilProtocol
         #expect(!first.events.isEmpty)
         #expect(h.thread(thread).changeStats == live)
         #expect(h.thread(thread).status == .running)
-        #expect(h.thread(thread).unreviewedTurnID == nil)
         #expect(h.turn(turnID).changeStats == nil)
 
         // Identical stats emit no redundant event.

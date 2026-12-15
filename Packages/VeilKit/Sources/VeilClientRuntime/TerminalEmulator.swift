@@ -251,6 +251,9 @@ public final class TerminalEmulator {
             let b = buffer[i]
             if b < 0x20 || b == 0x7F || (b >= 0x80 && (b < 0xC2 || b > 0xF4)) { break }
             if pendingWrap {
+                // A multi-byte scalar may extend the last grapheme. Decode it
+                // (including across feeds) before deciding whether to wrap.
+                if b >= 0x80 { break }
                 if autoWrap {
                     wrapCurrentLine()
                 } else {
@@ -629,19 +632,23 @@ public final class TerminalEmulator {
             return
         }
 
-        if width == 2 && cols >= 2 && cursorCol == cols - 1 && autoWrap {
-            // Wide character doesn't fit at last column; leave space and wrap first.
-            mutateActiveLine(cursorRow) { line in
-                line.cells[cols - 1] = blankCell()
-            }
-            wrapCurrentLine()
-        } else if pendingWrap {
+        if pendingWrap {
             if autoWrap {
                 wrapCurrentLine()
             } else {
                 cursorCol = cols - 1
                 pendingWrap = false
             }
+        } else if width == 2 && cursorCol == cols - 1 && autoWrap {
+            // This gap occupies screen space but isn't a space in copied or searched text.
+            mutateActiveLine(cursorRow) { line in
+                let last = cols - 1
+                line.cells[last] = blankCell()
+                line.cells[last].flags |= TerminalCellFlags.wrapPadding.rawValue
+                line.graphemes?[UInt32(last)] = nil
+                line.hyperlinks?[UInt32(last)] = nil
+            }
+            wrapCurrentLine()
         }
 
         let row = cursorRow

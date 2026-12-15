@@ -437,6 +437,9 @@ enum OpenCodeMapping {
     // MARK: - Tool Items & Plan
 
     static func parseMCPToolName(_ name: String) -> (server: String?, tool: String) {
+        if name.hasPrefix("veil_veil_") {
+            return ("veil", String(name.dropFirst("veil_".count)))
+        }
         if name.hasPrefix("veil_") {
             return ("veil", name)
         }
@@ -493,7 +496,7 @@ enum OpenCodeMapping {
         }
 
         if isCommand {
-            let cmd = input?["command"]?.string ?? input?["cmd"]?.string ?? PiMapping.compactJSON(input ?? .null) ?? toolName
+            let cmd = input?["command"]?.string ?? input?["cmd"]?.string ?? ProviderMapping.compactJSON(input ?? .null) ?? toolName
             let startMs = state["time"]?["start"]?.int
             let endMs = state["time"]?["end"]?.int
             let durationMs: Int64? = (startMs != nil && endMs != nil && endMs! >= startMs!) ? (endMs! - startMs!) : nil
@@ -503,7 +506,7 @@ enum OpenCodeMapping {
                 cwd: cwd,
                 exitCode: itemStatus == .inProgress ? nil : exitCode,
                 durationMillis: durationMs,
-                outputSummary: outputText.map { PiMapping.summarize($0) },
+                outputSummary: outputText.map { ProviderMapping.summarize($0) },
                 outputBytes: outputText.map { UInt64($0.utf8.count) }
             )
             return AgentItem(
@@ -546,7 +549,7 @@ enum OpenCodeMapping {
             let details = ToolCallDetails(
                 tool: toolName,
                 argumentsSummary: query,
-                resultSummary: outputText.map { PiMapping.summarize($0, keep: 3) }
+                resultSummary: outputText.map { ProviderMapping.summarize($0, keep: 3) }
             )
             return AgentItem(nativeID: callID, kind: .webSearch, status: itemStatus, text: query, toolCall: details)
         }
@@ -556,8 +559,8 @@ enum OpenCodeMapping {
         let details = ToolCallDetails(
             server: parsed.server,
             tool: parsed.tool,
-            argumentsSummary: input.flatMap(PiMapping.compactJSON),
-            resultSummary: cleanedOutput.map { PiMapping.summarize($0, keep: 3) }
+            argumentsSummary: input.flatMap(ProviderMapping.compactJSON),
+            resultSummary: cleanedOutput.map { ProviderMapping.summarize($0, keep: 3) }
         )
         return AgentItem(nativeID: callID, kind: .toolCall, status: itemStatus, toolCall: details)
     }
@@ -623,7 +626,11 @@ enum OpenCodeMapping {
 
     static func readableErrorMessage(message: String?, status: Int?, body: String?) -> String? {
         let text = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !text.isEmpty, text.lowercased() != "<none>" { return text }
+        if !text.isEmpty, text.lowercased() != "<none>" {
+            let bunFetchHint = "For more information, pass `verbose: true` in the second argument to fetch()"
+            let cleaned = text.replacingOccurrences(of: bunFetchHint, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? text : cleaned
+        }
         if let body, let titleMatch = body.firstMatch(of: /(?is)<title[^>]*>([^<]*)<\/title>/) {
             let title = String(titleMatch.1).replacing(/\s+/, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !title.isEmpty {
@@ -657,8 +664,8 @@ enum OpenCodeMapping {
                 recovery: [.runSetup(instance: instance, driver: "opencode")]
             ))
         }
-        if statusCode == 429 || message.localizedCaseInsensitiveContains("rate limit") || message.localizedCaseInsensitiveContains("too many requests") {
-            return .limited(resetAt: nil)
+        if statusCode == 429 || ProviderFailureClassifier.isRateLimit(message.lowercased()) {
+            return .limited(resetAt: RateLimitResetParser.parseResetAt(from: message))
         }
         if statusCode == 404 || message.localizedCaseInsensitiveContains("model not found") {
             return .failed(DomainError(VPErrorCode.providerModelUnavailable, ["driver": "opencode", "model": model ?? ""]))

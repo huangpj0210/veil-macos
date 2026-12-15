@@ -54,6 +54,37 @@ private func makeTestRepo() async throws -> (WorkspaceService, String) {
         }
     }
 
+    @Test func restorationProtectsOccupiedPathsAndChangedBranches() async throws {
+        let (service, root) = try await makeTestRepo()
+        let directory = root + "-wt"
+        defer {
+            try? FileManager.default.removeItem(atPath: directory)
+            try? FileManager.default.removeItem(atPath: root)
+        }
+        let path = directory + "/review"
+        let branch = "veil/review-1"
+        try await service.createWorktree(projectRoot: root, path: path, branch: branch)
+        let head = try await service.cleanHead(path, branch: branch)
+        _ = try await service.removeWorktree(projectRoot: root, path: path, recoveryLabel: "clean", deleteBranch: false)
+
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        try "keep".write(toFile: path + "/existing.txt", atomically: true, encoding: .utf8)
+        await #expect(throws: GitError.self) {
+            try await service.restoreWorktree(root: root, path: path, branch: branch, head: head)
+        }
+        #expect(try String(contentsOfFile: path + "/existing.txt", encoding: .utf8) == "keep")
+        try FileManager.default.removeItem(atPath: path)
+        #expect(try await service.restoreWorktree(root: root, path: path, branch: branch, head: head))
+        #expect(try await service.restoreWorktree(root: root, path: path, branch: branch, head: head) == false)
+        _ = try await service.removeWorktree(projectRoot: root, path: path, recoveryLabel: "again", deleteBranch: false)
+        try await service.git.run(["commit", "--allow-empty", "-m", "later"], in: root)
+        try await service.git.run(["branch", "-f", branch, "HEAD"], in: root)
+        await #expect(throws: GitError.self) {
+            try await service.restoreWorktree(root: root, path: path, branch: branch, head: head)
+        }
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
     @Test func removeWorktreeGuardsPrimaryCheckoutSnapshotsDirtyAndRespectsBranches() async throws {
         let (service, root) = try await makeTestRepo()
 

@@ -199,6 +199,7 @@ public enum ScheduleFormatter {
         case .threadArchived: VeilLabels.string("schedule.pause_reason.thread_archived")
         case .awaitingUserAction: VeilLabels.string("schedule.pause_reason.awaiting_user")
         case .agentUnavailable: VeilLabels.string("schedule.pause_reason.agent_unavailable")
+        case .unattended: VeilLabels.string("schedule.pause_reason.unattended")
         default: VeilLabels.string("schedule.status.paused")
         }
     }

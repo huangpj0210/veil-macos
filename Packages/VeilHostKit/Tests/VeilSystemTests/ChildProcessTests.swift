@@ -44,9 +44,74 @@ import Testing
         #expect(output.stdout.hasSuffix("0123456789"))
     }
 
+    @Test func concurrentFastLargeOutputNeverLosesTheTail() async throws {
+        // Regression: the post-exit finish backstop once cancelled the read source
+        // before a starved read handler drained the pipe, truncating the tail of
+        // large fast output under parallel load (observed truncating `pi --list-models`).
+        let script = #"awk 'BEGIN{for(i=0;i<30000;i++)printf "0123456789"}'"#
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<24 {
+                group.addTask {
+                    guard let output = try? await CommandRunner.run("/bin/sh", ["-c", script], environment: [:], timeout: .seconds(10)) else {
+                        Issue.record("command failed to run")
+                        return
+                    }
+                    #expect(output.succeeded)
+                    #expect(output.stdout.count == 300_000)
+                    #expect(output.stdout.hasSuffix("0123456789"))
+                }
+            }
+        }
+    }
+
+    @Test func outputFinishesAfterChildExitEvenWhenAGrandchildHoldsThePipe() async throws {
+        let process = try ChildProcess(executable: "/bin/sh", arguments: ["-c", "sleep 2 &"], environment: [:], directory: nil, pipeStdin: false)
+        let output = Task { () -> Bool in
+            for await _ in process.stdout {}
+            return true
+        }
+        #expect(await process.wait() == 0)
+        let finished = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await output.value }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(1))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        #expect(finished)
+    }
+
+    @Test func terminateKillsSurvivingGroupMembersAfterTheLeaderHasExited() async throws {
+        let process = try ChildProcess(executable: "/bin/sh", arguments: ["-c", "sleep 10 & echo $!"], environment: [:], directory: nil, pipeStdin: false)
+        var output = Data()
+        for await chunk in process.stdout { output.append(chunk) }
+        let grandchild = Int32(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(grandchild != nil)
+        #expect(await process.wait() == 0)
+
+        await process.terminate(grace: .milliseconds(50))
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while kill(grandchild ?? 0, 0) == 0, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(kill(grandchild ?? 0, 0) != 0)
+    }
+
     @Test func workingDirectoryAndEnvironment() async throws {
         let output = try await CommandRunner.run("/bin/sh", ["-c", "pwd; echo $VEIL_X"], environment: ["VEIL_X": "42"], directory: "/private/tmp")
         #expect(output.stdout == "/private/tmp\n42\n")
+    }
+
+    @Test func staleMemberIdentityCannotAuthorizeSignallingAReusedGroup() throws {
+        let current = try #require(ProcessStamp.current(pid: getpid()))
+        var recycled = current
+        recycled.startMicros &+= 1
+        #expect(ChildProcess.verifiedSurvivors([recycled], leader: getpgrp()).isEmpty)
+        #expect(ChildProcess.verifiedSurvivors([current], leader: -1).isEmpty)
+        #expect(ChildProcess.verifiedSurvivors([], leader: getpgrp()).isEmpty)
     }
 
     @Test func reaperOnlyKillsMatchingStamps() async throws {

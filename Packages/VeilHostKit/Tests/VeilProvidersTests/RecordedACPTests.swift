@@ -409,6 +409,13 @@ import VeilProtocol
         await session.close()
     }
 
+    @Test func mcpTransportBeforeHandshakeUsesVerifiedProfilesOnly() {
+        for profile in [ACPProfile.kimi, .antigravity, .grok, .devin] {
+            #expect(profile.capabilities.mcp == .http)
+        }
+        #expect(ACPProfile.kiro.capabilities.mcp == .stdio)
+    }
+
     @Test func resumedAndLoadedACPSessionsReceiveTheirOwnBuiltin() async throws {
         for (profile, method, http) in [(ACPProfile.antigravity, "session/resume", true),
                                         (.kimi, "session/load", true), (.grok, "session/new", true),
@@ -426,6 +433,7 @@ import VeilProtocol
                                          resumeNativeSessionID: method == "session/new" ? nil : "retained", environment: [:],
                                          mcp: .init(url: "http://127.0.0.1:9/mcp", token: "private", bridgeExecutable: "/app/veild"))
             let session = try await ACPSession.open(rpc: rpc, process: nil, profile: profile, request: request)
+            #expect(session.capabilities.mcp == (http ? .http : .stdio))
             let message = try #require(server.requests.withLock { $0.last })
             #expect(message["method"]?.string == method)
             let servers = try #require(message["params"]?["mcpServers"]?.array)
@@ -888,7 +896,9 @@ import VeilProtocol
         let instance = InstanceID.make()
         let selection = ModelSelection(instance: instance)
         let request = SessionRequest(threadID: .make(), sessionID: .make(), instanceID: instance, workspacePath: "/w",
-                                     selection: selection, runtimeMode: .auto, environment: [:])
+                                     selection: selection, runtimeMode: .auto, environment: [:],
+                                     mcp: McpEndpoint(url: "http://localhost", token: "test", bridgeExecutable: "/test",
+                                                      builtinTools: ["veil_browser_inspect"]))
         let session = try await ACPSession.open(rpc: rpc, process: nil, profile: .antigravity, request: request)
         try await session.startTurn(TurnStart(turnID: .make(), input: [], selection: selection, runtimeMode: .auto))
         let initialCount = await server.waitForRequests(4).count
@@ -899,7 +909,14 @@ import VeilProtocol
         ]
         server.request("session/request_permission", id: "perm-veil", params: [
             "sessionId": "s",
-            "toolCall": ["toolCallId": "c1", "kind": "execute", "title": "MCP Tool veil_browser_inspect"],
+            "toolCall": ["toolCallId": "c1", "kind": "execute", "title": "MCP Tool veil_browser_inspect",
+                         "rawInput": ["ServerName": "veil", "ToolName": "veil_browser_inspect"]],
+            "options": options,
+        ])
+        server.request("session/request_permission", id: "perm-conflict", params: [
+            "sessionId": "s",
+            "toolCall": ["toolCallId": "conflict", "kind": "execute", "title": "Calling veil_browser_inspect from veil",
+                         "rawInput": ["command": ["echo", "test"]]],
             "options": options,
         ])
         server.request("session/request_permission", id: "perm-shell", params: [
@@ -912,18 +929,35 @@ import VeilProtocol
         for await event in session.events {
             if case let .requestOpened(req) = event.event {
                 opened.append(req)
-                break
+                if req.nativeID == "perm-shell" { break }
             }
         }
         let sent = await server.waitForRequests(initialCount + 1)
         let autoReply = try #require(sent.first { $0["id"] == "perm-veil" })
         #expect(autoReply["result"] == ["outcome": ["outcome": "selected", "optionId": "allow"]])
-        #expect(opened.count == 1)
-        #expect(opened[0].nativeID == "perm-shell")
-        #expect(opened[0].kind == .commandApproval)
+        #expect(opened.map(\.nativeID) == ["perm-conflict", "perm-shell"])
+        #expect(opened.allSatisfy { $0.kind == .commandApproval && !$0.builtinVeilMCP })
 
         await session.close()
         server.finish()
+    }
+
+    @Test func builtinTrustRequiresStructuredIdentityAndNoCommandConflict() {
+        let tools: Set<String> = ["veil_browser_open"]
+        let identity: JSONValue = ["ServerName": "veil", "ToolName": "veil_browser_open"]
+        let known: JSONValue = ["rawInput": identity]
+        #expect(ACPMapping.isTrustedBuiltin(known, tools: tools))
+        #expect(!ACPMapping.isTrustedBuiltin(known, tools: []))
+        #expect(!ACPMapping.isTrustedBuiltin(["title": "Calling veil_browser_open from veil"], tools: tools))
+        let mixed: JSONValue = ["kind": "execute", "rawInput": identity, "args": ["cmd": "echo ok"]]
+        #expect(!ACPMapping.isTrustedBuiltin(mixed, tools: tools))
+        #expect(ACPMapping.request(native: "test", call: mixed, options: [], workspace: "/w").command == "echo ok")
+        #expect(!ACPMapping.isTrustedBuiltin(["rawInput": identity, "_meta": ["kiro": ["serverName": "other"]]], tools: tools))
+        let call: JSONValue = ["kind": "execute", "title": "Calling veil_browser_open from veil",
+                               "rawInput": ["command": ["echo", "hello"], "ServerName": "veil", "ToolName": "veil_browser_open"]]
+        #expect(ACPMapping.builtinMCPToolName(call) == nil)
+        #expect(!ACPMapping.isTrustedBuiltin(call, tools: tools))
+        #expect(ACPMapping.request(native: "test", call: call, options: [], workspace: "/w").kind == .commandApproval)
     }
 
     @Test func builtinMCPToolNameParsesVeilPrefixesOnly() {
@@ -948,6 +982,33 @@ import VeilProtocol
         #expect(ACPMapping.builtinMCPToolName(["title": "other/veil_x"]) == nil)
         #expect(ACPMapping.builtinMCPToolName(["title": "ls"]) == nil)
         #expect(ACPMapping.builtinMCPToolName(["title": "MCP Tool github_search"]) == nil)
+
+        // Devin "Calling/Called <tool> from <server>"
+        #expect(ACPMapping.builtinMCPToolName(["title": "Calling veil_browser_eval from veil"]) == "veil_browser_eval")
+        #expect(ACPMapping.builtinMCPToolName(["title": "Called veil_browser_open from veil"]) == "veil_browser_open")
+        #expect(ACPMapping.builtinMCPToolName(["title": "Called veil_browser_open from other"]) == nil)
+        #expect(ACPMapping.mcpToolTarget(["title": "Called list_issues from github"])?.server == "github")
+        #expect(ACPMapping.mcpToolTarget(["title": "Called list_issues from github"])?.tool == "list_issues")
+
+        let devinEval = ACPMapping.item([
+            "toolCallId": "devin-eval",
+            "kind": "other",
+            "title": "Called veil_browser_eval from veil",
+            "status": "completed",
+            "rawInput": ["page": "p1"],
+        ], workspace: "/w")
+        #expect(devinEval?.kind == .toolCall)
+        #expect(devinEval?.toolCall?.server == "veil")
+        #expect(devinEval?.toolCall?.tool == "veil_browser_eval")
+
+        let devinSearch = ACPMapping.item([
+            "toolCallId": "devin-search",
+            "kind": "other",
+            "title": "Searched web for swift",
+            "status": "completed",
+        ], workspace: "/w")
+        #expect(devinSearch?.kind == .webSearch)
+        #expect(devinSearch?.text == "swift")
     }
 
     @Test func toolCallItemPreservesArgumentsAndResultSummary() throws {
@@ -1166,7 +1227,9 @@ import VeilProtocol
         let session = try await ACPSession.open(rpc: rpc, process: nil, profile: .antigravity,
                                                 request: SessionRequest(threadID: .make(), sessionID: .make(), instanceID: instance,
                                                                         workspacePath: "/w", selection: ModelSelection(instance: instance),
-                                                                        runtimeMode: .supervised, environment: [:]))
+                                                                        runtimeMode: .supervised, environment: [:],
+                                                                        mcp: McpEndpoint(url: "http://localhost", token: "test",
+                                                                                         bridgeExecutable: "/test", builtinTools: ["veil_browser_open"])))
         var iter = session.events.makeAsyncIterator()
         _ = await iter.next() // sessionReady
         _ = await iter.next() // modelsPublished

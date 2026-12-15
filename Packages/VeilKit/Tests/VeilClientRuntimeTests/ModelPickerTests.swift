@@ -195,6 +195,72 @@ private let tier = VPSelectionOption.serviceTier
     }
 }
 
+@Suite struct ModelPickerModeChangeTests {
+    @Test(arguments: [false, true])
+    func fallbackMustBelongToTheTargetWhenSupervisedIsUnavailable(inThread: Bool) {
+        var target = provider("pin_limited", models: [nova])
+        target.capabilities.permissionModes = [.fullAccess, .autoAcceptEdits]
+        let source = provider("pin_source", models: [luna])
+        let withoutMapping = ModelPickerSwitchDiff.compare(from: source, to: target, mode: .supervised, inThread: inThread)
+        #expect(withoutMapping.fallbackMode == .autoAcceptEdits)
+        target.capabilities.modeSupport = [
+            .with { $0.mode = .supervised; $0.fallback = .auto },
+            .with { $0.mode = .autoAcceptEdits; $0.nativeID = "edit" },
+        ]
+        let invalidMapping = ModelPickerSwitchDiff.compare(from: source, to: target, mode: .supervised, inThread: inThread)
+        #expect(invalidMapping.fallbackMode == .autoAcceptEdits)
+        #expect(invalidMapping.nativeModeLabel == "edit")
+        target.capabilities.permissionModes = [.fullAccess]
+        #expect(ModelPickerSwitchDiff.modeChange(from: source.id, to: target, mode: .supervised, inThread: inThread) == .fullAccess)
+    }
+
+    @Test(arguments: [false, true])
+    func supervisedKimiToDevinPreviewsTheActualFallback(inThread: Bool) {
+        let source = provider("pin_kimi", driver: "kimi", models: [luna])
+        var target = provider("pin_devin", driver: "devin", models: [nova])
+        target.capabilities.permissionModes = [.autoAcceptEdits, .auto, .fullAccess]
+        target.capabilities.modeSupport = [
+            .with { $0.mode = .supervised; $0.fallback = .autoAcceptEdits },
+            .with { $0.mode = .autoAcceptEdits; $0.nativeID = "accept-edits" },
+        ]
+        let preview = ModelPickerSwitchDiff.compare(from: source, to: target, mode: .supervised, inThread: inThread)
+        #expect(preview.fallbackMode == .autoAcceptEdits)
+        #expect(preview.nativeModeLabel == "accept-edits")
+        #expect(preview.fallbackMode == ModelPickerSwitchDiff.modeChange(from: source.id, to: target, mode: .supervised, inThread: inThread))
+        #expect(ModelPickerSwitchDiff.modeChange(from: source.id, to: target, mode: .auto, inThread: inThread) == nil)
+    }
+
+    @Test func onlyDraftsChangingInstancesUseTheSavedMode() {
+        var target = provider("pin_work", models: [luna, nova])
+        target.capabilities.permissionModes = [.supervised, .fullAccess]
+        target.capabilities.modeSupport = [.with { $0.mode = .fullAccess; $0.nativeName = "Bypass"; $0.nativeID = "yolo" }]
+        target.preferences.defaultRuntimeMode = .fullAccess
+        let draft = ModelPickerSwitchDiff.compare(from: codex, to: target, mode: .supervised, inThread: false)
+        #expect(draft.fallbackMode == .fullAccess)
+        #expect(draft.nativeModeLabel == "Bypass")
+        #expect(ModelPickerSwitchDiff.compare(from: codex, to: target, mode: .supervised, inThread: true).fallbackMode == nil)
+        #expect(ModelPickerSwitchDiff.compare(from: target, to: target, mode: .supervised, inThread: false).fallbackMode == nil)
+        target.preferences.defaultRuntimeMode = .auto
+        #expect(ModelPickerSwitchDiff.compare(from: codex, to: target, mode: .supervised, inThread: false).fallbackMode == nil)
+    }
+
+    @Test func searchAndFavoritesResolveModesPerAccountEvenForIdenticalModels() {
+        var first = provider("pin_first", models: [luna])
+        first.capabilities.permissionModes = [.supervised, .fullAccess]
+        var second = first
+        second.id = "pin_second"
+        second.preferences.defaultRuntimeMode = .fullAccess
+        let providers = [first, second]
+        let results = ModelPickerRows.search("luna", in: providers, agentName: { $0.id })
+        var favorites = FavoriteModels(stored: "")
+        for row in results { favorites.toggle(row) }
+        for rows in [results, favorites.rows(in: providers)] {
+            let changes = rows.map { ModelPickerSwitchDiff.compare(from: codex, to: $0.provider, mode: .supervised, inThread: false).fallbackMode }
+            #expect(changes == [nil, .fullAccess])
+        }
+    }
+}
+
 @Suite struct FavoriteModelsTests {
     @Test func starsRoundTripInOrderAndResolve() {
         let novaRow = ModelPickerRow(provider: codex, model: nova)
@@ -248,5 +314,32 @@ private let tier = VPSelectionOption.serviceTier
         #expect(favorites.contains(workLuna))
         #expect(!favorites.contains(personalLuna))
         #expect(favorites.rows(in: all).map(\.id) == [workLuna.id])
+    }
+
+    @Test func switchDiffReportsModeToolsImagesAndSlashCommands() {
+        var source = provider("pin_src", driver: "claude", models: [luna])
+        source.capabilities.permissionModes = [.supervised, .autoAcceptEdits, .fullAccess]
+        source.capabilities.mcp = .http
+        source.capabilities.imageInput = true
+        source.capabilities.compaction = true
+        source.slashCommands = [.with { $0.name = "review" }]
+
+        var target = provider("pin_dst", driver: "kiro", models: [nova])
+        target.capabilities.permissionModes = [.supervised]
+        target.capabilities.modeSupport = [
+            .with { $0.mode = .supervised; $0.nativeName = "Ask" },
+            .with { $0.mode = .autoAcceptEdits; $0.fallback = .supervised },
+        ]
+        target.capabilities.mcp = .none
+        target.capabilities.imageInput = false
+        target.capabilities.compaction = false
+
+        let diff = ModelPickerSwitchDiff.compare(from: source, to: target, mode: .autoAcceptEdits)
+        #expect(diff.fallbackMode == .supervised)
+        #expect(diff.nativeModeLabel == "Ask")
+        #expect(diff.losesMCP)
+        #expect(diff.losesImageInput)
+        #expect(diff.losesSlashCommands)
+        #expect(diff.losesCompaction)
     }
 }

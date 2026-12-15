@@ -22,23 +22,28 @@ struct NewThreadPage: View {
     @State private var projectID = ""
     @State private var instanceID = ""
     @State private var worktree = false
+    @State private var baseBranch = ""
+    @State private var projectBranches: [String] = []
     @State private var mode: VPRuntimeMode = .autoAcceptEdits
     @State private var selection = VPModelSelection()
     @State private var draft = ""
     @State private var attachments: [ComposerAttachment] = []
     @State private var threadRefs: [ComposerThreadRef] = []
+    @State private var roleID = ""
+    @State private var orchestration: VPOrchestratorState?
+    @State private var orchestrated = false
+    @State private var showPresets = false
     @State private var route: VPModelSelection?
     @State private var delivery: VPDelivery = .queue
     @State private var working = false
+    @State private var pendingModeChange: ModeChangeConfirmation?
     @State private var hasInitializedDefaults = false
     @State private var skipNextProjectOverride = false
-    @State private var skipNextInstanceModeSync = false
 
     private var projects: [VPProject] { host.shell.projects.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
     private var providers: [VPProviderInstance] { ModelCatalog.ordered(host.shell.providers.values.filter(\.isReady)) }
     private var provider: VPProviderInstance? { host.shell.providers[instanceID] }
     private var project: VPProject? { host.shell.projects[projectID] }
-    private var modes: [VPRuntimeMode] { provider?.capabilities.permissionModes ?? [.supervised] }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,17 +63,33 @@ struct NewThreadPage: View {
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 16)
                         .accessibilityAddTraits(.isHeader)
-                    ComposerCard(draft: $draft, attachments: $attachments, threadRefs: $threadRefs, route: $route, reviewComments: .constant([]), browserPageRefs: .constant([]), browserAnnotations: .constant([]),
+                    ComposerCard(draft: $draft, attachments: $attachments, threadRefs: $threadRefs, roleID: $roleID, roles: OrchestrationRecommendations.selectable(orchestration), route: $route, reviewComments: .constant([]), browserPageRefs: .constant([]), browserAnnotations: .constant([]),
                                  workspace: project?.rootPath, fileThreadID: nil, projectID: projectID.isEmpty ? nil : projectID, placeholder: placeholder, provider: provider, mode: mode,
                                  selection: selection, inThread: false, running: false,
                                  enabled: !working && provider != nil && host.connection == .connected,
                                  delivery: $delivery, focusRequest: window.focusRequest,
-                                 changeMode: { mode = $0 }, changeSelection: choose, send: start, stop: {}) { EmptyView() }
+                                 changeMode: { mode = $0 }, changeSelection: choose, send: { start(background: false) }, sendBackground: { start(background: true) }, stop: {}) { EmptyView() }
                     HStack(spacing: 4) {
                         projectMenu
+                        if host.isConnected {
+                            Menu {
+                                Button("orchestration.direct") { orchestrated = false }
+                                Button("orchestration.mode") { enableOrchestration() }
+                                    .disabled(orchestration?.effective.hasPrimary != true)
+                                Divider()
+                                Button("orchestration.configure") { showPresets = true }
+                            } label: {
+                                Chip(icon: orchestrated ? "person.3" : "person",
+                                     text: orchestrated ? String(localized: "orchestration.mode") : String(localized: "orchestration.direct"))
+                            }
+                            .menuStyle(.borderlessButton).fixedSize()
+                        }
                         if project?.isGitRepo == true {
                             Rectangle().fill(VeilTheme.separator).frame(width: 1, height: 14)
-                            workspaceMenu
+                            workspaceMenu.guide(worktree ? .worktree : nil)
+                            if worktree {
+                                baseBranchMenu
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -89,11 +110,39 @@ struct NewThreadPage: View {
             .padding(.bottom, 72)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .sheet(isPresented: $showPresets) { OrchestrationEditor() }
+        .confirmModeChange($pendingModeChange)
+        .task(id: "\(projectID)|\(host.isConnected)|\(host.orchestrationRevision)") {
+            let config = await host.orchestration(project: projectID)
+            guard !Task.isCancelled else { return }
+            orchestration = config
+            if config?.settings.defaultMode == .orchestrated { enableOrchestration() }
+            else { orchestrated = false }
+        }
+        .task(id: "\(projectID)|\(worktree)|\(project?.isGitRepo == true)|\(host.connection == .connected)") {
+            guard !projectID.isEmpty, worktree, project?.isGitRepo == true, host.connection == .connected else {
+                projectBranches = []
+                return
+            }
+            if let response: VPGitBranchesResponse = try? await host.request(.gitBranches, VPGitBranchesRequest.with {
+                $0.projectID = projectID
+            }), !Task.isCancelled {
+                projectBranches = response.branches
+                if !baseBranch.isEmpty, !response.branches.contains(baseBranch) {
+                    baseBranch = ""
+                }
+            }
+        }
         .onAppear {
             chooseDefaults(preserveExisting: hasInitializedDefaults)
             applyPendingPromptLink()
         }
         .onChange(of: projectID) {
+            roleID = ""
+            baseBranch = ""
+            projectBranches = []
+            orchestration = nil
+            orchestrated = false
             if skipNextProjectOverride {
                 skipNextProjectOverride = false
                 return
@@ -115,25 +164,8 @@ struct NewThreadPage: View {
         .onChange(of: window.pendingPromptLink) {
             applyPendingPromptLink()
         }
-        .onChange(of: instanceID) {
-            if skipNextInstanceModeSync {
-                skipNextInstanceModeSync = false
-                return
-            }
-            if selection.instanceID != instanceID {
-                selection = provider.map(AgentsDirectory.defaultSelection) ?? .with { $0.instanceID = instanceID }
-            }
-            if let provider, provider.preferences.defaultRuntimeMode != .unspecified,
-               modes.contains(provider.preferences.defaultRuntimeMode) {
-                mode = provider.preferences.defaultRuntimeMode
-            } else if !modes.contains(mode) {
-                let fallback = provider?.capabilities.modeSupport.fallbackMode(for: mode)
-                if let fallback, modes.contains(fallback) {
-                    mode = fallback
-                } else {
-                    mode = modes.contains(.autoAcceptEdits) ? .autoAcceptEdits : .supervised
-                }
-            }
+        .onChange(of: pendingModeChange != nil) { _, pending in
+            if !pending { applyPendingPromptLink() }
         }
     }
 
@@ -182,9 +214,30 @@ struct NewThreadPage: View {
         .help(Text("new.workspace"))
     }
 
+    private var baseBranchMenu: some View {
+        let label = baseBranch.isEmpty ? String(localized: "new.base_branch.head") : baseBranch
+        return Menu {
+            Picker(selection: $baseBranch) {
+                Text("new.base_branch.head").tag("")
+                ForEach(projectBranches, id: \.self) { branch in
+                    Text(verbatim: branch).tag(branch)
+                }
+            } label: { EmptyView() }
+            .pickerStyle(.inline)
+        } label: {
+            Chip(icon: "point.topleft.down.curvedto.point.bottomright.up", text: label)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(Text("new.base_branch.help"))
+    }
+
     // MARK: Actions
 
     private func chooseDefaults(preserveExisting: Bool = false) {
+        guard pendingModeChange == nil else { return }
         if !projectID.isEmpty, host.shell.hasSnapshot, host.shell.projects[projectID] == nil {
             projectID = ""
         }
@@ -214,18 +267,14 @@ struct NewThreadPage: View {
         )
         let existingValidProvider = providers.first(where: { $0.id == instanceID })
         if preserveExisting, let existing = existingValidProvider {
-            if selection.instanceID != instanceID || (selection.model.isEmpty && !existing.models.isEmpty) {
-                selection = AgentsDirectory.defaultSelection(for: existing)
-            }
-            let supported = existing.capabilities.permissionModes
-            if !supported.isEmpty, !supported.contains(mode) {
-                mode = resolved.runtimeMode
-            }
+            let needsSelection = selection.instanceID != instanceID || (selection.model.isEmpty && !existing.models.isEmpty)
+            propose(needsSelection ? AgentsDirectory.defaultSelection(for: existing) : selection,
+                    mode: AgentsDirectory.supportedRuntimeMode(mode, for: existing))
+        } else if preserveExisting, !instanceID.isEmpty {
+            guard !resolved.instanceID.isEmpty else { return }
+            propose(resolved.selection, mode: resolved.runtimeMode) { worktree = resolved.worktree }
         } else {
-            if resolved.instanceID != instanceID {
-                skipNextInstanceModeSync = true
-                instanceID = resolved.instanceID
-            }
+            instanceID = resolved.instanceID
             selection = resolved.selection
             worktree = resolved.worktree
             mode = resolved.runtimeMode
@@ -247,7 +296,6 @@ struct NewThreadPage: View {
 
     private func applyProjectOverrides() {
         guard window.pendingPromptLink == nil else { return }
-        let savedMode = VPRuntimeMode(rawValue: lastMode) ?? .autoAcceptEdits
         let currentSelection = selection.instanceID.isEmpty ? (try? VPModelSelection(jsonString: lastSelection)) : selection
         let resolved = NewThreadDefaultsResolver.resolve(
             project: project,
@@ -255,96 +303,120 @@ struct NewThreadPage: View {
             lastInstanceID: instanceID.isEmpty ? lastInstance : instanceID,
             lastSelection: currentSelection,
             lastWorktree: lastWorktree,
-            lastMode: savedMode
+            lastMode: mode
         )
-        if resolved.instanceID != instanceID {
-            skipNextInstanceModeSync = true
-            instanceID = resolved.instanceID
-        }
-        selection = resolved.selection
-        worktree = resolved.worktree
-        mode = resolved.runtimeMode
+        let keepMode = resolved.instanceID == instanceID && (project?.defaults.runtimeMode ?? .unspecified) == .unspecified
+        propose(resolved.selection, mode: keepMode ? mode : resolved.runtimeMode) { worktree = resolved.worktree }
     }
 
     /// Pre-fills a draft from a `veil://new?...` Prompt Link without ever auto-sending.
     private func applyPendingPromptLink() {
-        guard host.shell.hasSnapshot,
+        guard host.shell.hasSnapshot, pendingModeChange == nil,
               case let .newThread(projectQuery, prompt, driver, model, requestedMode, requestedWorktree) = window.pendingPromptLink else {
             return
         }
         window.pendingPromptLink = nil
-        if let projectQuery, let match = projects.first(where: {
-            $0.id == projectQuery
-                || $0.name.localizedCaseInsensitiveCompare(projectQuery) == .orderedSame
-                || $0.rootPath == projectQuery
-                || ($0.rootPath as NSString).lastPathComponent.localizedCaseInsensitiveCompare(projectQuery) == .orderedSame
-        }), match.id != projectID {
-            skipNextProjectOverride = true
-            projectID = match.id
+        let linkedProject = projectQuery.flatMap { query in
+            projects.first {
+                $0.id == query || $0.name.localizedCaseInsensitiveCompare(query) == .orderedSame
+                    || $0.rootPath == query || ($0.rootPath as NSString).lastPathComponent.localizedCaseInsensitiveCompare(query) == .orderedSame
+            }?.id
         }
+        var next = selection
         if let driver, let match = providers.first(where: {
             $0.driver.caseInsensitiveCompare(driver) == .orderedSame
                 || $0.displayName.caseInsensitiveCompare(driver) == .orderedSame
                 || $0.id == driver
         }) {
-            if match.id != instanceID {
-                skipNextInstanceModeSync = true
-                instanceID = match.id
-            }
             if let model, let found = match.models.first(where: {
                 $0.id.caseInsensitiveCompare(model) == .orderedSame
                     || $0.displayName.caseInsensitiveCompare(model) == .orderedSame
             }) {
-                selection = .with {
+                next = .with {
                     $0.instanceID = match.id
                     $0.model = found.id
                 }
             } else {
-                selection = AgentsDirectory.defaultSelection(for: match)
+                next = AgentsDirectory.defaultSelection(for: match)
             }
         }
-        if let requestedWorktree {
-            worktree = requestedWorktree
-        }
-        if let requestedMode {
-            let target = providers.first { $0.id == instanceID } ?? provider
-            let allowed = target?.capabilities.permissionModes ?? [.supervised]
-            let clamped: VPRuntimeMode = if requestedMode == .fullAccess {
-                allowed.contains(.autoAcceptEdits) ? .autoAcceptEdits : (allowed.contains(.supervised) ? .supervised : (allowed.first ?? .supervised))
-            } else {
-                requestedMode
+        let proposed = host.shell.providers[next.instanceID].map {
+            PromptLink.proposedMode(requestedMode, from: instanceID, current: mode, to: $0)
+        } ?? mode
+        propose(next, mode: proposed) {
+            if let linkedProject, linkedProject != projectID {
+                skipNextProjectOverride = true
+                projectID = linkedProject
             }
-            if allowed.contains(clamped) { mode = clamped }
-        }
-        if !providers.isEmpty {
-            hasInitializedDefaults = true
-        }
-        if let prompt, !prompt.isEmpty {
-            draft = prompt
+            if let requestedWorktree { worktree = requestedWorktree }
+            if !providers.isEmpty { hasInitializedDefaults = true }
+            if let prompt, !prompt.isEmpty { draft = prompt }
         }
     }
 
-    /// The picker chose a model, possibly of another agent.
+    private func enableOrchestration() {
+        guard let config = orchestration, config.effective.hasPrimary,
+              let target = host.shell.providers[config.effective.primary.instanceID], target.isReady else { return }
+        let proposed = ModelPickerSwitchDiff.modeChange(from: instanceID, to: target, mode: mode, inThread: false) ?? mode
+        propose(config.effective.primary, mode: proposed) { orchestrated = true }
+    }
+
+    /// Non-picker sources can change several draft fields at once. Keep the
+    /// whole proposal pending so cancellation also preserves the original text.
+    private func propose(_ next: VPModelSelection, mode nextMode: VPRuntimeMode, then completion: @escaping () -> Void = {}) {
+        guard pendingModeChange == nil else { return }
+        let apply = {
+            if next != orchestration?.effective.primary { orchestrated = false }
+            selection = next
+            instanceID = next.instanceID
+            mode = nextMode
+            completion()
+        }
+        guard nextMode != mode else { return apply() }
+        guard let target = host.shell.providers[next.instanceID] else { return }
+        let previousMode = mode
+        pendingModeChange = ModeChangeConfirmation(from: mode, to: nextMode, target: target, selection: next) {
+            guard mode == previousMode, let live = host.shell.providers[next.instanceID], live.isReady,
+                  AgentsDirectory.supportedRuntimeMode(nextMode, for: live) == nextMode else { return }
+            apply()
+        }
+    }
+
+    /// Apply the same mode the picker previewed in the same update as the model.
     private func choose(_ next: VPModelSelection) {
+        if next != orchestration?.effective.primary { orchestrated = false }
+        if let target = host.shell.providers[next.instanceID],
+           let nextMode = ModelPickerSwitchDiff.modeChange(from: instanceID, to: target, mode: mode, inThread: false) {
+            mode = nextMode
+        }
         selection = next
         instanceID = next.instanceID
     }
 
-    private func start() {
+    private func start(background: Bool = false) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = attachments.compactMap(\.attachment)
-        guard !text.isEmpty || !files.isEmpty, !instanceID.isEmpty, !working else { return }
-        working = true
-        var chosen = route ?? selection
+        guard !text.isEmpty || !files.isEmpty, !instanceID.isEmpty, !working,
+              attachments.allSatisfy(\.isReady) else { return }
+        let isBackground = background || NSEvent.modifierFlags.contains(.command)
+        var chosen = selection
         chosen.instanceID = chosen.instanceID.isEmpty ? instanceID : chosen.instanceID
-        let target = host.shell.providers[chosen.instanceID]
-        let available = target?.capabilities.permissionModes ?? [.supervised]
-        let fallback = target?.capabilities.modeSupport.fallbackMode(for: mode) ?? .supervised
-        let effectiveMode = available.contains(mode) ? mode : (available.contains(fallback) ? fallback : .supervised)
+        guard let target = host.shell.providers[chosen.instanceID], target.isReady else { return }
+        let effectiveMode = AgentsDirectory.supportedRuntimeMode(mode, for: target)
+        guard effectiveMode == mode else {
+            propose(chosen, mode: effectiveMode) { start(background: isBackground) }
+            return
+        }
+        working = true
         let request = VPThreadCreateRequest.with {
             $0.projectID = projectID
             $0.workspaceMode = projectID.isEmpty ? .scratch : (worktree && project?.isGitRepo == true ? .worktree : .main)
-            $0.workMode = .direct
+            if $0.workspaceMode == .worktree, !baseBranch.isEmpty {
+                $0.baseBranch = baseBranch
+            }
+            $0.workMode = orchestrated ? .orchestrated : .direct
+            if let route { $0.initialRoute = route }
+            $0.roleID = roleID
             $0.runtimeMode = effectiveMode
             $0.selection = chosen
             $0.initialMessage = .with {
@@ -366,7 +438,9 @@ struct NewThreadPage: View {
             attachments = []
             threadRefs = []
             route = nil
-            window.go(.thread(id))
+            roleID = ""
+            if isBackground { window.focusComposer() }
+            else { window.go(.thread(id)) }
         }
     }
 }

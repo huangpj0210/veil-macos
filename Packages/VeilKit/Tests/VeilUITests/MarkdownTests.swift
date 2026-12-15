@@ -92,6 +92,26 @@ import VeilProtocol
         }
     }
 
+    @Test @MainActor func chatKeepsBackgroundCommandAcrossReplies() {
+        var first = item("first", .command, status: .inProgress)
+        first.ordinal = 1
+        var reply = item("reply", .assistantMessage)
+        reply.ordinal = 2
+        reply.text = "Update"
+        var last = item("last", .command, status: .inProgress)
+        last.ordinal = 3
+        let view = TimelinePresentation([first, reply, last], activeTurnID: "t1", chat: .init())
+        #expect(view.chatActivity(in: "t1")?.status == .runningCommands(2))
+        #expect(view.chatActivity(in: "t2") == nil)
+        last.status = .completed
+        #expect(view.patch(.with { $0.items = [last] }, items: [last.id: last]))
+        #expect(view.chatActivity(in: "t1")?.rowID == first.id)
+        #expect(view.chatActivity(in: "t1")?.status == .runningCommands(1))
+        first.status = .completed
+        #expect(view.patch(.with { $0.items = [first] }, items: [first.id: first]))
+        #expect(view.chatActivity(in: "t1") == nil)
+    }
+
     @Test @MainActor func streamingPatchesOnlyExistingRowsAndRejectsStructuralChanges() {
         var message = item("message", .assistantMessage, turn: "t2", status: .inProgress)
         message.text = "ans"

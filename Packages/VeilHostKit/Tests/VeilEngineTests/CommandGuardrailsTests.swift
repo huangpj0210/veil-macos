@@ -14,6 +14,29 @@ import VeilProtocol
             "rm -rf ~/",
             "zsh -lc 'rm -rf $HOME'",
             "env FOO=1 bash -c 'rm -rf /'",
+            "rm -rf /tmp/x /",
+            "rm -rf build /",
+            "rm -rf build dist ~",
+            "rm -rf '/tmp/safe' '/'",
+            "rm -rf ''/",
+            "rm -rf /'/'",
+            "rm -rf ''\"\"/",
+            "rm -rf //",
+            "rm -rf ///",
+            "r\\\nm -rf /",
+            "rm -rf \\\n/",
+            "rm -rf $'\\x2f'",
+            "rm -rf $'\\057'",
+            "rm -rf $'\\u002f'",
+            "rm -rf $\"/\"",
+            "rm -rf {/tmp/x,/}",
+            "rm -rf {a,/}",
+            "rm -{r..r}f /",
+            "T=/; rm -rf $T",
+            "rm -rf ${T:-/}",
+            "rm -rf `echo /`",
+            "rm -rf $T$U",
+            "rm -rf a$T",
         ] {
             let hit = CommandGuardrails.evaluate(command: cmd, cwd: "/Users/me/src/app", workspaceMode: .worktree, rules: rules)
             #expect(hit?.ruleID == "protect-root-delete", Comment(rawValue: cmd))
@@ -24,6 +47,12 @@ import VeilProtocol
             "rm -rf /tmp/build",
             "rm -rf ~/project/dist",
             "rm -rf ./DerivedData",
+            "rm -rf /tmp/a /tmp/b",
+            "rm -rf build dist",
+            "echo {a,b}",
+            "echo '{/tmp/x,/}'",
+            "cp source/{a,b}.swift target/",
+            "ls dir{1..3}",
         ] {
             #expect(CommandGuardrails.evaluate(command: cmd, cwd: "/Users/me/src/app", workspaceMode: .worktree, rules: rules) == nil, Comment(rawValue: cmd))
         }
@@ -93,7 +122,6 @@ import VeilProtocol
         #expect(request.status == .resolved)
         #expect(request.resolution?.decision.kind == .decline)
         #expect(request.resolution?.decision.feedback?.contains("--force-with-lease") == true)
-        #expect(request.resolution?.deviceID == nil)
         #expect(h.turn(turnID).status == .running)
         #expect(h.thread(thread).pendingRequestCount == 0)
 

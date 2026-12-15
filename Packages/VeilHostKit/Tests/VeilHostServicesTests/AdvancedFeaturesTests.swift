@@ -32,7 +32,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let board = try TaskBoard(path: dir.appendingPathComponent("tasks.sqlite").path)
+        let board = try TaskBoard(database: EngineStore(path: dir.appendingPathComponent("host.sqlite").path).database)
         let taskA = try await board.create(title: "Schema migration", projectID: "prj_1", priority: .high)
         let taskB = try await board.create(title: "API wiring", projectID: "prj_1", priority: .normal, blockedBy: [taskA.id])
 
@@ -93,7 +93,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let inbox = try ShareInbox(path: dir.appendingPathComponent("shares.sqlite").path)
+        let inbox = try ShareInbox(database: EngineStore(path: dir.appendingPathComponent("host.sqlite").path).database)
         let first = try await inbox.post(
             threadID: "thr_1",
             key: "deploy-check",
@@ -147,7 +147,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
             taskBoard: host.context.taskBoard,
             observer: host.context.observer,
             armingWindow: .milliseconds(150),
-            wakeThread: { id, msg in wakes.append(thread: id, message: msg) }
+            wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
         )
 
         // Fast-path inline return.
@@ -156,7 +156,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
             taskBoard: host.context.taskBoard,
             observer: host.context.observer,
             armingWindow: .seconds(5),
-            wakeThread: { id, msg in wakes.append(thread: id, message: msg) }
+            wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
         )
         let fast = try await fastManager.startExec(threadID: ownerID, command: "echo fast", cwd: "/tmp", environment: ProcessInfo.processInfo.environment)
         await fastManager.stop()
@@ -228,6 +228,127 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         #expect(wakes.entries.contains { $0.message.contains("thread=\(watchedID.rawValue)") })
 
         await manager.stop()
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func waitRecoveryReplaysUnacknowledgedWakeWithOriginalCommandID() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var cfg = fixture.configuration()
+        cfg.keepAwakeBackend = NoopPowerBackend()
+        let host = try await VeilHost.start(cfg)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let replayID = try #require(providers.providers.first { $0.driver == "replay" }).id
+        let owner: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
+            $0.selection = .with { $0.instanceID = replayID }
+        })
+        let path = (fixture.directory as NSString).appendingPathComponent("interrupted.json")
+        let now = Date()
+        let job = WaitJobRecord(id: "wtj_test", kind: .reply, ownerThreadID: owner.threadID, label: "watch",
+                                state: .running, watchedThreads: [], doneTarget: 0, createdAt: now, deadlineAt: now, wallDeadlineAt: now)
+        try JSONEncoder().encode([job]).write(to: URL(fileURLWithPath: path))
+        let deliveries = OSAllocatedUnfairLock(initialState: [CommandReceipt]())
+        let processor = host.context.processor
+        func restore(lostAcknowledgement: Bool) async -> WaitManager {
+            let manager = WaitManager(processor: processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+                                      persistencePath: path) { thread, text, id in
+                let receipt = try await processor.submit(.sendMessage(threadID: thread, message: MessageInput(text: text),
+                                                                      delivery: .queue, route: nil), origin: .system, id: id)
+                deliveries.withLock { $0.append(receipt) }
+                if lostAcknowledgement { throw CancellationError() }
+            }
+            await manager.recoverInterruptedJobs()
+            return manager
+        }
+        let first = await restore(lostAcknowledgement: true)
+        #expect(await first.get(jobID: job.id)?.pendingWakeID != nil)
+        await first.stop()
+        let next = await restore(lostAcknowledgement: false)
+        #expect(await next.get(jobID: job.id)?.pendingWakeID == nil)
+        await next.stop()
+        let last = await restore(lostAcknowledgement: false)
+        #expect(await last.get(jobID: job.id)?.state == .failed)
+        await last.stop()
+        let receipts = deliveries.withLock { $0 }
+        #expect(receipts.count == 2)
+        #expect(receipts.first?.commandID == receipts.last?.commandID)
+        #expect(receipts.first?.seq == receipts.last?.seq)
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func waitManagerRestartRecoveryWakesInterruptedOwnersOnce() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        var cfg = fixture.configuration()
+        cfg.keepAwakeBackend = NoopPowerBackend()
+        let host = try await VeilHost.start(cfg)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let replayID = try #require(providers.providers.first { $0.driver == "replay" }).id
+        let ownerRes: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
+            $0.selection = .with { $0.instanceID = replayID }
+        })
+        let ownerID = try #require(ThreadID(validating: ownerRes.threadID))
+
+        let persistPath = (fixture.directory as NSString).appendingPathComponent("wait-jobs.json")
+        func persistedRecords() -> [WaitJobRecord]? {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: persistPath)) else { return nil }
+            return try? JSONDecoder().decode([WaitJobRecord].self, from: data)
+        }
+
+        let wakes = RecordingWakeBox()
+        let first = WaitManager(
+            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            armingWindow: .milliseconds(150), persistencePath: persistPath,
+            wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
+        )
+
+        // A detached exec wait persists as running.
+        let armed = try await first.startExec(threadID: ownerID, command: "sleep 30", cwd: "/tmp",
+                                              environment: ProcessInfo.processInfo.environment, label: "long-build")
+        guard case .armed = armed else {
+            Issue.record("expected armed wait")
+            client.close()
+            await host.shutdown()
+            return
+        }
+        #expect(persistedRecords()?.contains { $0.state == .running && $0.command == "sleep 30" } == true)
+
+        // Graceful stop is not cancellation: the disk keeps the running state.
+        await first.stop()
+        #expect(persistedRecords()?.contains { $0.state == .running && $0.command == "sleep 30" } == true)
+
+        // The next host generation wakes the owner once with a failed receipt.
+        let wakes2 = RecordingWakeBox()
+        let second = WaitManager(
+            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            armingWindow: .milliseconds(150), persistencePath: persistPath,
+            wakeThread: { id, msg, _ in wakes2.append(thread: id, message: msg) }
+        )
+        await second.recoverInterruptedJobs()
+        #expect(wakes2.entries.contains {
+            $0.thread == ownerID.rawValue && $0.message.contains("state=failed") && $0.message.contains("re-arm")
+        })
+
+        // Recovery is one-shot: terminal states replace the running ones on disk.
+        await second.recoverInterruptedJobs()
+        #expect(wakes2.entries.count == 1)
+        #expect(persistedRecords()?.contains { $0.state == .failed } == true)
+
+        await second.stop()
+        let third = WaitManager(
+            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            persistencePath: persistPath, wakeThread: { _, _, _ in Issue.record("a delivered wake must not replay") }
+        )
+        await third.recoverInterruptedJobs()
+        #expect(await third.list(all: true).contains { $0.state == .failed && $0.label == "long-build" })
+        await third.stop()
         client.close()
         await host.shutdown()
     }

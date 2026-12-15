@@ -1,4 +1,3 @@
-#if os(macOS)
 import AppKit
 import Foundation
 import Metal
@@ -6,14 +5,14 @@ import QuartzCore
 import VeilClientRuntime
 
 struct TerminalRenderState {
-    var scrollOffset: Int = 0
+    var viewport = TerminalViewport()
     var selection: TerminalSelection?
     var searchMatches: [TerminalSearchMatch] = []
     var currentSearchIndex: Int = -1
     var hoveredLinkRange: (row: Int, startCol: Int, endCol: Int)?
     var isFocused: Bool = false
     var cursorBlinkOn: Bool = true
-    var markedText: String = ""
+    var composition = TerminalComposition()
 }
 
 /// Triple-buffered Metal 2-pass instanced renderer for the terminal grid.
@@ -78,13 +77,14 @@ final class TerminalMetalRenderer {
     func draw(
         layer: CAMetalLayer,
         session: TerminalSession,
+        frame: TerminalFrame,
         renderState: TerminalRenderState
-    ) {
+    ) -> Bool {
         let drawableSize = layer.drawableSize
-        guard drawableSize.width > 1, drawableSize.height > 1 else { return }
+        guard drawableSize.width > 1, drawableSize.height > 1 else { return true }
 
-        // Avoid blocking the main thread indefinitely if GPU stalls.
-        guard frameSemaphore.wait(timeout: .now() + .milliseconds(32)) == .success else { return }
+        // Retry on the next display tick instead of making input wait for the GPU.
+        guard frameSemaphore.wait(timeout: .now()) == .success else { return false }
         let drawStart = ContinuousClock.now
         let slot = frameIndex % maxInFlight
         frameIndex &+= 1
@@ -100,46 +100,33 @@ final class TerminalMetalRenderer {
         monoStaging.removeAll(keepingCapacity: true)
         colorStaging.removeAll(keepingCapacity: true)
 
-        var bgClearColor = MTLClearColor(red: 0.094, green: 0.094, blue: 0.094, alpha: 1.0)
-        var isLightMode: UInt32 = 0
-
-        session.withEmulator { emu in
-            for attempt in 0..<2 {
-                if attempt > 0 {
-                    bgStaging.removeAll(keepingCapacity: true)
-                    monoStaging.removeAll(keepingCapacity: true)
-                    colorStaging.removeAll(keepingCapacity: true)
-                }
-                let startGen = atlas.generation
-                let palette = emu.palette
-            isLightMode = palette.isDark ? 0 : 1
-            let bg = palette.background
-            bgClearColor = MTLClearColor(
-                red: Double(bg.r) / 255.0,
-                green: Double(bg.g) / 255.0,
-                blue: Double(bg.b) / 255.0,
-                alpha: 1.0
-            )
-
-            let grid = emu.activeGrid
-            let visRows = grid.rows
-            let visCols = grid.cols
-            let scrollback = grid.scrollbackCount
-            let clampedOffset = min(scrollback, max(0, renderState.scrollOffset))
-            let startAbsRow = scrollback - clampedOffset
+        let palette = frame.palette
+        let isLightMode: UInt32 = palette.isDark ? 0 : 1
+        let bg = palette.background
+        let bgClearColor = MTLClearColor(
+            red: Double(bg.r) / 255.0,
+            green: Double(bg.g) / 255.0,
+            blue: Double(bg.b) / 255.0,
+            alpha: 1.0
+        )
+        let matchesByRow = frame.highlights(renderState.searchMatches)
+        let composition = renderState.composition
+        let markedStart = composition.startColumn(cursor: frame.cursorCol, columns: frame.cols)
+        let markedRange = markedStart..<(markedStart + composition.width)
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                bgStaging.removeAll(keepingCapacity: true)
+                monoStaging.removeAll(keepingCapacity: true)
+                colorStaging.removeAll(keepingCapacity: true)
+            }
+            let startGen = atlas.generation
+            let visRows = frame.lines.count
+            let visCols = frame.cols
+            let startAbsRow = frame.firstRow
 
             let selStart = renderState.selection?.start
             let selEnd = renderState.selection?.end
             let hasSel = renderState.selection.map { !$0.isEmpty } ?? false
-
-            // Index search matches visible in viewport for O(1) lookup per row.
-            var matchesByRow: [Int: [(idx: Int, match: TerminalSearchMatch)]] = [:]
-            if !renderState.searchMatches.isEmpty {
-                let endAbsRow = startAbsRow + visRows - 1
-                for (idx, m) in renderState.searchMatches.enumerated() where m.row >= startAbsRow && m.row <= endAbsRow {
-                    matchesByRow[m.row, default: []].append((idx, m))
-                }
-            }
 
             let selColor = SIMD4<Float>(palette.selection.0, palette.selection.1, palette.selection.2, palette.selection.3)
             let matchColor = SIMD4<Float>(0.90, 0.72, 0.20, palette.isDark ? 0.28 : 0.34)
@@ -147,10 +134,9 @@ final class TerminalMetalRenderer {
 
             for screenRow in 0..<visRows {
                 let absRow = startAbsRow + screenRow
-                guard absRow >= 0 && absRow < grid.totalLines else { continue }
-                let line = grid.line(atAbsoluteRow: absRow)
+                let line = frame.lines[screenRow]
                 let yPx = padYPx + Float(screenRow) * ch
-                let rowMatches = matchesByRow[absRow]
+                var rowMatches = (matchesByRow[absRow] ?? [])[...]
 
                 var col = 0
                 while col < min(visCols, line.cells.count) {
@@ -160,6 +146,13 @@ final class TerminalMetalRenderer {
                         continue
                     }
                     let span = cell.isWide ? 2 : 1
+                    if screenRow == frame.cursorRow, !markedRange.isEmpty,
+                       col < markedRange.upperBound, col + span > markedStart {
+                        // Backgrounds are drawn before glyphs. Suppress the
+                        // underlying glyph so it cannot bleed through the IME.
+                        col += span
+                        continue
+                    }
                     let xPx = padXPx + Float(col) * cw
                     let quadW = cw * Float(span)
 
@@ -189,17 +182,18 @@ final class TerminalMetalRenderer {
                     }
 
                     // 2. Search highlight
-                    if let rowMatches {
-                        for (mIdx, m) in rowMatches where col >= m.col && col < m.col + m.length {
-                            bgStaging.append(TerminalQuadInstance(
-                                pos: SIMD2(xPx, yPx),
-                                size: SIMD2(quadW, ch),
-                                uvPos: .zero,
-                                uvSize: .zero,
-                                color: mIdx == renderState.currentSearchIndex ? activeMatchColor : matchColor
-                            ))
-                            break
-                        }
+                    while let hit = rowMatches.first, hit.columns.upperBound <= col {
+                        rowMatches.removeFirst()
+                    }
+                    if let hit = rowMatches.first, hit.columns.contains(col),
+                       !flags.contains(.wrapPadding) {
+                        bgStaging.append(TerminalQuadInstance(
+                            pos: SIMD2(xPx, yPx),
+                            size: SIMD2(quadW, ch),
+                            uvPos: .zero,
+                            uvSize: .zero,
+                            color: hit.index == renderState.currentSearchIndex ? activeMatchColor : matchColor
+                        ))
                     }
 
                     // 3. Selection highlight
@@ -208,9 +202,9 @@ final class TerminalMetalRenderer {
                         if absRow < s.row || absRow > e.row {
                             inSel = false
                         } else if s.row == e.row {
-                            inSel = col >= s.col && col <= e.col
+                            inSel = col + span > s.col && col <= e.col
                         } else if absRow == s.row {
-                            inSel = col >= s.col
+                            inSel = col + span > s.col
                         } else if absRow == e.row {
                             inSel = col <= e.col
                         } else {
@@ -304,22 +298,20 @@ final class TerminalMetalRenderer {
             }
 
             // 6. Cursor & IME Marked Text
-            let cursorAbsRow = grid.absoluteRow(forScreenRow: emu.cursorRow)
-            let cursorScreenRow = cursorAbsRow - startAbsRow
-            if emu.cursorVisible && (0..<visRows).contains(cursorScreenRow) {
-                let cx = padXPx + Float(emu.cursorCol) * cw
+            let cursorScreenRow = frame.cursorRow
+            if (frame.cursorVisible || !markedRange.isEmpty) && (0..<visRows).contains(cursorScreenRow) {
+                let cx = padXPx + Float(frame.cursorCol) * cw
                 let cy = padYPx + Float(cursorScreenRow) * ch
-                let cursorCell = emu.cursorCol < visCols ? grid.line(atScreenRow: emu.cursorRow).cells[emu.cursorCol] : .blank
+                let cursorCell = frame.lines[cursorScreenRow].cells[frame.cursorCol]
                 let cursorW = cursorCell.isWide ? cw * 2 : cw
                 let cRGB = palette.cursor
                 let cursorVec = SIMD4<Float>(Float(cRGB.r) / 255, Float(cRGB.g) / 255, Float(cRGB.b) / 255, 0.85)
 
-                if !renderState.markedText.isEmpty {
+                if !markedRange.isEmpty {
                     appendMarkedTextOverlay(
-                        text: renderState.markedText,
-                        xPx: cx,
+                        composition: composition,
+                        xPx: padXPx + Float(markedStart) * cw,
                         yPx: cy,
-                        viewportWidth: Float(drawableSize.width),
                         palette: palette
                     )
                 } else if !renderState.isFocused {
@@ -329,8 +321,8 @@ final class TerminalMetalRenderer {
                     bgStaging.append(TerminalQuadInstance(pos: SIMD2(cx, cy + ch - t), size: SIMD2(cursorW, t), uvPos: .zero, uvSize: .zero, color: cursorVec))
                     bgStaging.append(TerminalQuadInstance(pos: SIMD2(cx, cy), size: SIMD2(t, ch), uvPos: .zero, uvSize: .zero, color: cursorVec))
                     bgStaging.append(TerminalQuadInstance(pos: SIMD2(cx + cursorW - t, cy), size: SIMD2(t, ch), uvPos: .zero, uvSize: .zero, color: cursorVec))
-                } else if !emu.cursorStyle.isBlinking || renderState.cursorBlinkOn {
-                    switch emu.cursorStyle {
+                } else if !frame.cursorStyle.isBlinking || renderState.cursorBlinkOn {
+                    switch frame.cursorStyle {
                     case .blockBlinking, .blockSteady:
                         bgStaging.append(TerminalQuadInstance(
                             pos: SIMD2(cx, cy), size: SIMD2(cursorW, ch),
@@ -351,14 +343,13 @@ final class TerminalMetalRenderer {
                     }
                 }
             }
-                if atlas.generation == startGen { break }
-            }
+            if atlas.generation == startGen { break }
         }
 
         guard let drawable = layer.nextDrawable(),
               let commandBuffer = commandQueue.makeCommandBuffer() else {
             frameSemaphore.signal()
-            return
+            return true
         }
 
         let semaphore = frameSemaphore
@@ -374,7 +365,7 @@ final class TerminalMetalRenderer {
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
             commandBuffer.commit()
-            return
+            return true
         }
 
         let viewport = SIMD2<Float>(Float(drawableSize.width), Float(drawableSize.height))
@@ -432,24 +423,19 @@ final class TerminalMetalRenderer {
         let frameDur = drawStart.duration(to: now)
         let frameMs = Double(frameDur.components.seconds) * 1000.0 + Double(frameDur.components.attoseconds) / 1e15
         session.recordRenderStats(fps: smoothedFPS, frameMs: frameMs)
+        return true
     }
 
     private func appendMarkedTextOverlay(
-        text: String,
+        composition: TerminalComposition,
         xPx: Float,
         yPx: Float,
-        viewportWidth: Float,
         palette: TerminalPalette
     ) {
         let m = atlas.metrics
         let cw = m.cellWidthPx
         let ch = m.cellHeightPx
-        var totalSpan = 0
-        for scalar in text.unicodeScalars {
-            totalSpan += max(1, UnicodeWidth.cellWidth(of: scalar))
-        }
-        let overlayW = Float(max(1, totalSpan)) * cw
-        let clampedX = max(0, min(xPx, max(0, viewportWidth - overlayW - 4)))
+        let overlayW = Float(composition.width) * cw
         let bg = palette.isDark ? SIMD4<Float>(0.18, 0.22, 0.30, 0.96) : SIMD4<Float>(0.90, 0.94, 1.0, 0.96)
         let fg = SIMD4<Float>(
             Float(palette.foreground.r) / 255,
@@ -463,18 +449,23 @@ final class TerminalMetalRenderer {
             Float(palette.cursor.b) / 255,
             1.0
         )
-        bgStaging.append(TerminalQuadInstance(pos: SIMD2(clampedX, yPx), size: SIMD2(overlayW, ch), uvPos: .zero, uvSize: .zero, color: bg))
+        bgStaging.append(TerminalQuadInstance(pos: SIMD2(xPx, yPx), size: SIMD2(overlayW, ch), uvPos: .zero, uvSize: .zero, color: bg))
         bgStaging.append(TerminalQuadInstance(
-            pos: SIMD2(clampedX, yPx + m.underlineOffsetPx),
+            pos: SIMD2(xPx, yPx + m.underlineOffsetPx),
             size: SIMD2(overlayW, max(2, m.underlineThicknessPx * 1.5)),
             uvPos: .zero, uvSize: .zero, color: underline
         ))
 
-        var cursorX = clampedX
-        for chStr in text {
-            let s = String(chStr)
-            let span = s.unicodeScalars.first.map { UnicodeWidth.cellWidth(of: $0) == 2 ? 2 : 1 } ?? 1
-            if let entry = atlas.entry(forScalar: s.unicodeScalars.first?.value ?? 0x20, grapheme: s.unicodeScalars.count > 1 ? s : nil, bold: false, italic: false, cellSpan: span),
+        let caret = composition.column(atUTF16: composition.selection.location)
+        bgStaging.append(TerminalQuadInstance(
+            pos: SIMD2(xPx + Float(caret) * cw, yPx),
+            size: SIMD2(max(1, m.underlineThicknessPx), ch),
+            uvPos: .zero, uvSize: .zero, color: underline
+        ))
+        for glyph in composition.glyphs {
+            let s = glyph.text
+            let cursorX = xPx + Float(glyph.column) * cw
+            if let entry = atlas.entry(forScalar: s.unicodeScalars.first?.value ?? 0x20, grapheme: s.unicodeScalars.count > 1 ? s : nil, bold: false, italic: false, cellSpan: glyph.width),
                entry.pixelW > 0 {
                 let inst = TerminalQuadInstance(
                     pos: SIMD2(cursorX + entry.bearingX, yPx + entry.bearingY),
@@ -485,7 +476,6 @@ final class TerminalMetalRenderer {
                 )
                 if entry.isColor { colorStaging.append(inst) } else { monoStaging.append(inst) }
             }
-            cursorX += Float(span) * cw
         }
     }
 
@@ -518,4 +508,3 @@ private extension Int {
         return v + 1
     }
 }
-#endif

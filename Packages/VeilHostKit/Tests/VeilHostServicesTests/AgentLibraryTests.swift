@@ -297,28 +297,22 @@ struct AgentLibraryTests {
         #expect(try await MCPConnectionTest.tools(mcp, environment: [:], observer: NullCatalogObserver()) == ["one", "two"])
     }
 
-    @Test func managementIsLocalEvenWithFullDeviceScope() async throws {
+    @Test func managementOverVP() async throws {
         let t = try TestLibrary()
         defer { t.clean() }
         let host = try await VeilHost.start(.init(dataDirectory: t.root.appendingPathComponent("host").path, socketPath: nil,
                                                  worktreesRoot: t.root.path, scratchRoot: t.root.path, drivers: [ReplayDriver()],
                                                  resolveLoginShell: false, appVersion: "test", probeOnStart: false))
-        for local in [true, false] {
-            let (a, b) = InMemoryTransport.pair()
-            host.serve(a, origin: local ? .local : .device(DeviceID.make()), scope: .full)
-            let client = VPClient(transport: b)
-            _ = try await client.handshake(kind: .macApp, appVersion: "test")
-            do {
-                let empty: VPAgentLibrary = try await client.call(.environmentList, VPLibraryRequest())
-                #expect(local && empty.skills.isEmpty && empty.servers.isEmpty)
-                let dir = try t.skillFolder()
-                let saved: VPAgentLibrary = try await client.call(.skillPut, VPLibraryRequest.with { $0.importPath = dir.path })
-                #expect(saved.skills.first?.name == "demo")
-            } catch let error as VPRemoteError {
-                #expect(!local && error.error.code == VPErrorCode.notAuthorized)
-            }
-            client.close()
-        }
+        let (a, b) = InMemoryTransport.pair()
+        host.serve(a)
+        let client = VPClient(transport: b)
+        _ = try await client.handshake(kind: .macApp, appVersion: "test")
+        let empty: VPAgentLibrary = try await client.call(.environmentList, VPLibraryRequest())
+        #expect(empty.skills.isEmpty && empty.servers.isEmpty)
+        let dir = try t.skillFolder()
+        let saved: VPAgentLibrary = try await client.call(.skillPut, VPLibraryRequest.with { $0.importPath = dir.path })
+        #expect(saved.skills.first?.name == "demo")
+        client.close()
         await host.shutdown()
     }
 }

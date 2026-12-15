@@ -155,6 +155,7 @@ extension BrowserService {
             }
         }
         let startEpoch = initialSpace?.epoch ?? epoch
+        guard await committedMainFrame(live) != nil else { throw StepFailure("page_unresponsive") }
         let builder = SnapshotBuilder(driver: live.driver, refs: live.refs, options: options)
         let body: SnapshotBody
         do {

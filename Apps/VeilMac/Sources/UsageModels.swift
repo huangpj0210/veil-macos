@@ -103,6 +103,10 @@ enum UsageMetrics {
         max(0, 100 - usedPercent(window))
     }
 
+    static func showsFreeModelQuotaHint(account: VPAccountInfo) -> Bool {
+        account.usage.contains { remainingPercent($0) <= 0 }
+    }
+
     static func minRemaining(_ account: VPAccountInfo?) -> Double? {
         guard let account, !account.usage.isEmpty else { return nil }
         return account.usage.map(remainingPercent).min()

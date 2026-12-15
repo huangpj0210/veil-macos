@@ -218,9 +218,7 @@ struct TerminalPanel: View {
     @State private var focusToken = 0
     @State private var showFind = false
     @State private var findQuery = ""
-    @State private var searchMatches: [TerminalSearchMatch] = []
-    @State private var currentSearchIndex = -1
-    @State private var scrollToMatchToken = 0
+    @State private var find = TerminalFindModel()
     @State private var showPerfHUD = false
     @State private var perfText = ""
     @FocusState private var findFieldFocused: Bool
@@ -261,9 +259,12 @@ struct TerminalPanel: View {
             if nowActive { focusToken += 1 }
         }
         .onChange(of: terminalID) { _, newID in
-            if showFind && !findQuery.isEmpty { recomputeSearch() }
             if newID != nil && isActive { focusToken += 1 }
         }
+        .onChange(of: showFind && isActive ? currentSnapshot : nil, initial: true) { _, _ in
+            recomputeSearch()
+        }
+        .onDisappear { find.reset() }
         .task(id: "\(showPerfHUD)|\(terminalID ?? "")|\(isActive)") {
             guard showPerfHUD, isActive else { return }
             while !Task.isCancelled {
@@ -342,36 +343,28 @@ struct TerminalPanel: View {
                 .font(.system(size: 12))
                 .focused($findFieldFocused)
                 .onChange(of: findQuery) { _, _ in recomputeSearch() }
-                .onSubmit { stepSearch(1) }
-                .onExitCommand {
-                    showFind = false
-                    searchMatches = []
-                    currentSearchIndex = -1
-                    focusToken += 1
-                }
+                .onSubmit { find.step(1) }
+                .onExitCommand { toggleFind() }
 
-            if !findQuery.isEmpty {
-                if searchMatches.isEmpty {
+            if !findQuery.isEmpty && !find.isSearching {
+                if find.matches.isEmpty {
                     Text("inspector.terminal.find.none")
                         .font(.system(size: 11))
                         .foregroundStyle(VeilTheme.tertiaryText)
                 } else {
-                    Text("inspector.terminal.find.count \(currentSearchIndex + 1) \(searchMatches.count)")
+                    Text("inspector.terminal.find.count \(find.currentIndex + 1) \(find.matches.count)")
                         .font(.system(size: 11))
                         .monospacedDigit()
                         .foregroundStyle(VeilTheme.secondaryText)
                 }
             }
 
-            ChromeButton("chevron.up", help: "inspector.terminal.find.prev") { stepSearch(-1) }
-                .disabled(searchMatches.isEmpty)
-            ChromeButton("chevron.down", help: "inspector.terminal.find.next") { stepSearch(1) }
-                .disabled(searchMatches.isEmpty)
+            ChromeButton("chevron.up", help: "inspector.terminal.find.prev") { find.step(-1) }
+                .disabled(find.matches.isEmpty)
+            ChromeButton("chevron.down", help: "inspector.terminal.find.next") { find.step(1) }
+                .disabled(find.matches.isEmpty)
             ChromeButton("xmark", help: "inspector.terminal.find.close") {
-                showFind = false
-                searchMatches = []
-                currentSearchIndex = -1
-                focusToken += 1
+                toggleFind()
             }
         }
         .padding(.horizontal, 10)
@@ -391,9 +384,9 @@ struct TerminalPanel: View {
                         fontSize: fontSize,
                         isActive: isActive,
                         focusToken: focusToken,
-                        searchMatches: searchMatches,
-                        currentSearchIndex: currentSearchIndex,
-                        scrollToMatchToken: scrollToMatchToken,
+                        searchMatches: find.matches,
+                        currentSearchIndex: find.currentIndex,
+                        scrollToMatchToken: find.scrollToken,
                         onOpenURL: handleTerminalURL,
                         onFindShortcut: { toggleFind(openOnly: true) },
                         onFontSizeChange: { fontSize = $0 }
@@ -469,37 +462,17 @@ struct TerminalPanel: View {
     private func toggleFind(openOnly: Bool = false) {
         if showFind && !openOnly {
             showFind = false
-            searchMatches = []
-            currentSearchIndex = -1
+            find.reset()
             focusToken += 1
         } else {
             showFind = true
             findFieldFocused = true
-            if !findQuery.isEmpty { recomputeSearch() }
         }
     }
 
     private func recomputeSearch() {
-        guard let terminalID, let session = store.session(for: terminalID), !findQuery.isEmpty else {
-            searchMatches = []
-            currentSearchIndex = -1
-            return
-        }
-        let matches = session.withEmulator { $0.activeGrid.search(findQuery) }
-        searchMatches = matches
-        if matches.isEmpty {
-            currentSearchIndex = -1
-        } else {
-            currentSearchIndex = matches.count - 1
-            scrollToMatchToken += 1
-        }
-    }
-
-    private func stepSearch(_ delta: Int) {
-        guard !searchMatches.isEmpty else { return }
-        let count = searchMatches.count
-        currentSearchIndex = ((currentSearchIndex + delta) % count + count) % count
-        scrollToMatchToken += 1
+        let session = terminalID.flatMap { store.session(for: $0) }
+        find.update(session: showFind && isActive ? session : nil, query: findQuery)
     }
 
     private func refreshPerfHUD() {
@@ -518,7 +491,7 @@ struct TerminalPanel: View {
         if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
             onOpenURL(raw)
         } else if let url = URL(string: raw) {
-            NSWorkspace.shared.open(url)
+            SafeExternalOpen.open(url)
         }
     }
 }

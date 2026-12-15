@@ -17,13 +17,72 @@ public struct CommandOutputChunk: Sendable, Equatable {
     }
 }
 
+/// Parse every byte in order off the UI actor. Only complete display
+/// snapshots may be dropped, never split UTF-8, terminal controls or resets.
+actor CommandOutputRenderer {
+    struct Frame: Sendable, Equatable {
+        var text: String
+        var truncated: Bool
+        var done: Bool
+    }
+
+    private var screen = TerminalScreen(maxLines: 4000)
+    private var scheduled: Task<Void, Never>?
+    private var dirty = false
+    private var truncated = false
+    private var done = false
+    private let output: AsyncStream<Frame>.Continuation
+
+    private init(_ output: AsyncStream<Frame>.Continuation) { self.output = output }
+
+    nonisolated static func frames(_ input: AsyncStream<CommandOutputChunk>) -> AsyncStream<Frame> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let worker = Task.detached(priority: .userInitiated) {
+                let renderer = CommandOutputRenderer(continuation)
+                for await chunk in input {
+                    guard !Task.isCancelled else { break }
+                    await renderer.consume(chunk)
+                    if chunk.done { break }
+                }
+                await renderer.finish()
+            }
+            continuation.onTermination = { _ in worker.cancel() }
+        }
+    }
+
+    private func consume(_ chunk: CommandOutputChunk) {
+        if chunk.reset { screen.reset() }
+        screen.feed(chunk.data)
+        dirty = true
+        truncated = chunk.truncated
+        done = chunk.done
+        guard scheduled == nil, !done else { return }
+        scheduled = Task {
+            do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+            publish()
+        }
+    }
+
+    private func publish() {
+        scheduled = nil
+        guard dirty, !Task.isCancelled else { return }
+        dirty = false
+        output.yield(Frame(text: screen.renderedText(), truncated: truncated, done: done))
+    }
+
+    private func finish() {
+        scheduled?.cancel()
+        publish()
+        output.finish()
+    }
+}
+
 /// Bounded live terminal view for an expanded command row in the timeline (THR-02).
 /// Subscribes only while expanded; collapsing cancels the underlying VP stream.
 struct CommandOutputView: View {
     let item: VPItem
     var subscribe: ((String) -> AsyncStream<CommandOutputChunk>)? = nil
 
-    @State private var screen = TerminalScreen(maxLines: 4000)
     @State private var outputText = ""
     @State private var done = false
     @State private var truncated = false
@@ -80,22 +139,20 @@ struct CommandOutputView: View {
                 done = item.status != .inProgress
                 return
             }
-            var sawChunk = false
-            for await update in subscribe(item.id) {
-                sawChunk = true
-                if update.reset { screen.reset() }
-                if !update.data.isEmpty { screen.feed(update.data) }
-                if update.reset || !update.data.isEmpty { outputText = screen.text }
-                truncated = update.truncated
-                done = update.done
+            receivedAny = false
+            failed = false
+            truncated = false
+            done = false
+            for await frame in CommandOutputRenderer.frames(subscribe(item.id)) {
+                guard !Task.isCancelled else { return }
+                outputText = frame.text
+                truncated = frame.truncated
+                done = frame.done
                 receivedAny = true
             }
-            if !sawChunk && item.status != .inProgress {
-                done = true
-                failed = item.command.outputSummary.isEmpty && item.command.outputBytes == 0
-            } else if !done && item.status != .inProgress {
-                done = true
-            }
+            guard !Task.isCancelled else { return }
+            if !done { failed = true }
+            done = true
         }
     }
 }

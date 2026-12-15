@@ -21,7 +21,8 @@ public struct CodexDriver: ProviderDriver {
                                                   isolation: isolation,
                                                   apiKeySupport: .vendorCLILogin(envLabel: "OPENAI_API_KEY",
                                                                                  loginArguments: ["login", "--with-api-key"],
-                                                                                 logoutArguments: ["logout"]))
+                                                                                 logoutArguments: ["logout"]),
+                                                  cloudProviderSupport: CloudProviderSupport(providers: ["azure"]))
     public var descriptor: DriverDescriptor { Self.descriptor }
     private let pool = CodexServerPool()
 
@@ -29,6 +30,7 @@ public struct CodexDriver: ProviderDriver {
 
     public static var capabilities: Capabilities {
         var capabilities = Capabilities(permissionModes: [.supervised, .autoAcceptEdits, .auto, .fullAccess])
+        capabilities.supervisedReadOnly = true
         capabilities.modeSupport = [
             .supervised: RuntimeModeSupport(nativeID: "approvalPolicy=untrusted; approvalsReviewer=user; sandbox=read-only"),
             .autoAcceptEdits: RuntimeModeSupport(nativeID: "approvalPolicy=on-request; approvalsReviewer=user; sandbox=workspace-write"),
@@ -47,6 +49,7 @@ public struct CodexDriver: ProviderDriver {
         capabilities.imageInput = true
         capabilities.nativeSubagents = true
         capabilities.apiKeyEnvVar = Self.descriptor.apiKeySupport?.environmentVariableLabel
+        capabilities.cloudProviders = Self.descriptor.cloudProviderSupport?.providers
         return capabilities
     }
 
@@ -60,12 +63,13 @@ public struct CodexDriver: ProviderDriver {
         let login = try? await CommandRunner.run(cli.path, ["login", "status"], environment: context.environment, timeout: .seconds(20))
         let probeData = await Self.listModels(executable: cli.path, environment: context.environment,
                                               instanceID: context.instanceID, observer: context.processObserver)
-        if login?.exitCode != 0 && probeData.requiresOpenaiAuth != false {
+        let hasAzureCloud = context.environment["AZURE_OPENAI_ENDPOINT"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if login?.exitCode != 0 && probeData.requiresOpenaiAuth != false && !hasAzureCloud {
             return ProbeResult(state: .notLoggedIn, version: cli.version.description, executablePath: cli.path, capabilities: Self.capabilities,
                                error: DomainError(VPErrorCode.providerNotLoggedIn, ["driver": kind],
                                                   recovery: [.runSetup(instance: context.instanceID, driver: kind)]))
         }
-        let account = probeData.account ?? (login?.stdout.localizedCaseInsensitiveContains("API key") == true ? AccountInfo(kind: "api_key") : nil)
+        let account = probeData.account ?? (hasAzureCloud ? AccountInfo(kind: "azure") : (login?.stdout.localizedCaseInsensitiveContains("API key") == true ? AccountInfo(kind: "api_key") : nil))
         return ProbeResult(state: .ready, version: cli.version.description, executablePath: cli.path, capabilities: Self.capabilities,
                            models: probeData.models, slashCommands: probeData.slashCommands, account: account)
     }
@@ -212,7 +216,7 @@ actor CodexServerPool {
             }
             request.processObserver?.started(process.stamp, kind: "codex", owner: request.instanceID.rawValue)
             // One trace per app-server connection: it carries every thread of the instance.
-            let trace = ProtocolTrace.open(in: request.traceDirectory, driver: "codex", owner: request.instanceID.rawValue)
+            let trace = ProtocolTrace.open(in: request.traceDirectory, diagnostics: request.diagnostics, driver: "codex", owner: request.instanceID.rawValue)
             let server = CodexAppServer(rpc: JSONRPCConnection(process: process, trace: trace), process: process, instanceID: request.instanceID,
                                         observer: request.processObserver)
             try await server.initialize()
@@ -246,15 +250,17 @@ final class CodexAppServer: PooledServer, Sendable {
         self.process = process
         self.instanceID = instanceID
         self.exitReporter = exitReporter ?? ProcessExitReporter(observer: observer, process: process)
+        if let process {
+            stderrTail.drain(process.stderr)
+        }
         Task.detached { [self] in
             for await message in rpc.incoming { route(message) }
             let status = await process?.wait()
             self.exitReporter?.report()
-            let error = DomainError(VPErrorCode.providerProcessExited, ["driver": "codex", "status": status.map(String.init) ?? "closed"])
+            await stderrTail.settle()
+            let error = ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": "codex", "status": status.map(String.init) ?? "closed"]))
             for session in lifecycle.allSessions { session.exited(error) }
-        }
-        if let process {
-            stderrTail.drain(process.stderr)
         }
     }
 
@@ -313,6 +319,13 @@ final class CodexAppServer: PooledServer, Sendable {
                     result = try await rpc.request("thread/start", .object(params))
                 }
             } catch let error as JSONRPCConnection.RemoteError {
+                // Measured on 0.175.0: a thread whose rollout is gone answers
+                // -32600 "no rollout found for thread id …". Nothing ran, so
+                // the engine may open a fresh thread for this turn.
+                if request.resumeNativeSessionID != nil,
+                   ProviderFailureClassifier.classify(message: error.message, data: error.data, attemptedResume: true) == .sessionNotFound {
+                    throw ProviderFailure(VPErrorCode.providerSessionLost, ["driver": "codex", "message": error.message])
+                }
                 throw ProviderFailure(VPErrorCode.providerProtocolError, ["driver": "codex", "step": "thread", "message": error.message])
             }
             guard let threadID = result["thread"]?["id"]?.string else {
@@ -437,6 +450,9 @@ final class CodexSession: ProviderSession {
         var turnModel: String?
         var runtimeMode: RuntimeMode = .supervised
         var pending: [String: PendingRequest] = [:]
+        // Match late serverRequest/resolved by the host's stable request ID,
+        // independently of the current turn or the order of reply and ack.
+        var awaitingReceipt: [String: (request: RequestID, turn: String?)] = [:]
         var text: [String: String] = [:]
         var reasoningIndex: [String: Int64] = [:]
         var filePaths: [String: [String]] = [:]
@@ -537,8 +553,32 @@ final class CodexSession: ProviderSession {
     }
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
-        guard let pending = state.withLock({ $0.pending.removeValue(forKey: nativeRequestID) }) else { return }
-        server.rpc.respond(id: pending.id, result: CodexMapping.response(method: pending.method, params: pending.params, decision: decision))
+        try await writeDecision(nil, nativeRequestID, decision)
+    }
+
+    func deliverDecision(requestID: RequestID, nativeRequestID: String, kind: RequestKind,
+                         decision: RequestDecision) async throws -> DecisionDelivery {
+        try await writeDecision(requestID, nativeRequestID, decision)
+        return .sent
+    }
+
+    private func writeDecision(_ requestID: RequestID?, _ nativeRequestID: String, _ decision: RequestDecision) async throws {
+        let pending = state.withLock { state -> PendingRequest? in
+            guard let pending = state.pending.removeValue(forKey: nativeRequestID) else { return nil }
+            if state.awaitingReceipt.count >= 256, let oldest = state.awaitingReceipt.min(by: { $0.value.request < $1.value.request }) {
+                state.awaitingReceipt[oldest.key] = nil
+            }
+            let receiver = pending.params["threadId"]?.string ?? nativeThreadID
+            let owner = receiver == nativeThreadID ? pending.params["turnId"]?.string : state.children.turnForReceiver(receiver)
+            state.awaitingReceipt[nativeRequestID] = requestID.map { ($0, owner ?? state.currentTurn) }
+            return pending
+        }
+        guard let pending else { throw DecisionSendError.notPending }
+        let response = CodexMapping.response(method: pending.method, params: pending.params, decision: decision)
+        guard server.rpc.writeResponse(id: pending.id, result: response) else {
+            state.withLock { $0.awaitingReceipt[nativeRequestID] = nil }
+            throw DecisionSendError.incompleteWrite
+        }
         if decision.kind == .cancel,
            ["mcpServer/elicitation/request", "item/permissions/requestApproval", "item/tool/requestUserInput"].contains(pending.method) {
             try? await interrupt()
@@ -592,6 +632,10 @@ final class CodexSession: ProviderSession {
     }
 
     fileprivate func handleChild(_ method: String, params: JSONValue, receiver: String) -> Bool {
+        if method == "serverRequest/resolved", ownsChild(receiver) {
+            handle(notification: method, params: params)
+            return true
+        }
         guard let entry = state.withLock({ $0.children.notification(method, params: params, receiver: receiver) }) else { return false }
         publish(entry)
         return true
@@ -601,7 +645,10 @@ final class CodexSession: ProviderSession {
         guard let nativeID = id.idString else { return false }
         let parentTurn = state.withLock { $0.children.turnForReceiver(receiver) }
         guard let request = CodexMapping.request(method: method, id: nativeID, params: params, knownPaths: []) else { return false }
-        state.withLock { $0.pending[nativeID] = PendingRequest(id: id, method: method, params: params) }
+        state.withLock {
+            $0.awaitingReceipt[nativeID] = nil
+            $0.pending[nativeID] = PendingRequest(id: id, method: method, params: params)
+        }
         emit(.requestOpened(request), turn: parentTurn ?? params["turnId"]?.string)
         return true
     }
@@ -722,8 +769,11 @@ final class CodexSession: ProviderSession {
             emit(.turnCompleted(outcome), turn: turn)
         case "serverRequest/resolved":
             guard let id = params["requestId"]?.idString else { return }
-            let wasPending = state.withLock { $0.pending.removeValue(forKey: id) != nil }
+            let (wasPending, receipt) = state.withLock {
+                ($0.pending.removeValue(forKey: id) != nil, $0.awaitingReceipt.removeValue(forKey: id))
+            }
             if wasPending { emit(.requestWithdrawn(nativeRequestID: id), turn: turn) }
+            else if let receipt { emit(.decisionConfirmed(receipt.request), turn: receipt.turn ?? turn) }
         default:
             break
         }
@@ -776,7 +826,10 @@ final class CodexSession: ProviderSession {
         guard let nativeID = id.idString else { return false }
         let paths = params["itemId"]?.string.flatMap { item in state.withLock { $0.filePaths[item] } } ?? []
         guard let request = CodexMapping.request(method: method, id: nativeID, params: params, knownPaths: paths) else { return false }
-        state.withLock { $0.pending[nativeID] = PendingRequest(id: id, method: method, params: params) }
+        state.withLock {
+            $0.awaitingReceipt[nativeID] = nil
+            $0.pending[nativeID] = PendingRequest(id: id, method: method, params: params)
+        }
         emit(.requestOpened(request), turn: params["turnId"]?.string)
         return true
     }

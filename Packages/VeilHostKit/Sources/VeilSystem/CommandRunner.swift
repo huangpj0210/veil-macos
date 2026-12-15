@@ -13,14 +13,32 @@ public struct CommandOutput: Sendable, Equatable {
 /// Runs a short-lived command to completion with a timeout, collecting output.
 public enum CommandRunner {
     public static func run(_ executable: String, _ arguments: [String], environment: [String: String], directory: String? = nil,
-                           timeout: Duration = .seconds(30), maxOutputBytes: Int = 8 << 20,
+                           timeout: Duration = .seconds(30), maxOutputBytes: Int = 8 << 20, standardInput: Data? = nil,
                            onStart: (@Sendable (ProcessStamp) -> Void)? = nil,
                            onExit: (@Sendable (ProcessStamp) -> Void)? = nil) async throws -> CommandOutput {
-        let process = try ChildProcess(executable: executable, arguments: arguments, environment: environment, directory: directory ?? (environment["VEIL_AGENT_INSTANCE"] == nil ? nil : environment["HOME"]), pipeStdin: false)
+        let output = try await runBytes(executable, arguments, environment: environment, directory: directory,
+                                        timeout: timeout, maxOutputBytes: maxOutputBytes, standardInput: standardInput,
+                                        onStart: onStart, onExit: onExit)
+        return CommandOutput(exitCode: output.exitCode, stdout: String(decoding: output.stdout, as: UTF8.self),
+                             stderr: String(decoding: output.stderr, as: UTF8.self), timedOut: output.timedOut)
+    }
+
+    /// Binary output (for example PNG) must not be round-tripped through UTF-8.
+    public static func runBytes(_ executable: String, _ arguments: [String], environment: [String: String],
+                                directory: String? = nil, timeout: Duration = .seconds(30),
+                                maxOutputBytes: Int = 8 << 20, standardInput: Data? = nil,
+                                onStart: (@Sendable (ProcessStamp) -> Void)? = nil,
+                                onExit: (@Sendable (ProcessStamp) -> Void)? = nil) async throws
+        -> (exitCode: Int32, stdout: Data, stderr: Data, timedOut: Bool) {
+        let process = try ChildProcess(executable: executable, arguments: arguments, environment: environment, directory: directory ?? (environment["VEIL_AGENT_INSTANCE"] == nil ? nil : environment["HOME"]), pipeStdin: standardInput != nil)
         onStart?(process.stamp)
         defer { onExit?(process.stamp) }
         let outTask = Task { await collect(process.stdout, limit: maxOutputBytes) }
         let errTask = Task { await collect(process.stderr, limit: maxOutputBytes) }
+        if let standardInput {
+            process.write(standardInput)
+            process.closeStdin()
+        }
         let timedOut = await withTaskGroup(of: Bool.self) { group in
             group.addTask { _ = await process.wait(); return false }
             group.addTask {
@@ -33,18 +51,12 @@ public enum CommandRunner {
             return first
         }
         let code = await process.wait()
-        // If a grandchild inherited stdout/stderr pipes, bound the drain after process exit/termination.
-        // Finish the streams rather than cancelling their consumers: cancellation drops chunks that
-        // are already buffered in the AsyncStream, which can truncate large fast command output under load.
-        let drainGrace = Task {
-            try? await Task.sleep(for: .milliseconds(200))
-            process.finishOutput()
-        }
+        // ChildProcess itself finishes inherited output pipes shortly after process exit.
+        // Do not cancel their consumers here: cancellation drops chunks that are already
+        // buffered in the AsyncStream, which can truncate large fast command output under load.
         let out = await outTask.value
         let err = await errTask.value
-        drainGrace.cancel()
-        return CommandOutput(exitCode: code, stdout: String(decoding: out, as: UTF8.self), stderr: String(decoding: err, as: UTF8.self),
-                             timedOut: timedOut)
+        return (code, out, err, timedOut)
     }
 
     private static func collect(_ stream: AsyncStream<Data>, limit: Int) async -> Data {

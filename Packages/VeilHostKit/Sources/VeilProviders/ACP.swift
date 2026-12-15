@@ -48,6 +48,8 @@ public struct ACPProfile: Sendable {
     /// logged out; so does output containing `unauthenticatedOutput` even when
     /// the command exits zero (grok's `models` does exactly that).
     public var loginCheck: LoginCheck?
+    /// An exact CLI diagnostic sent as the entire assistant reply on a nominally successful prompt.
+    public var standaloneFailureMessage: String?
     /// Native CLI sign-in choices. Keys must also be allowed by the setup manifest.
     public var accountLoginTargets: [String: String]
     /// Runtime modes the agent offers as its own session modes, set through the
@@ -66,6 +68,8 @@ public struct ACPProfile: Sendable {
     public var mcpInlineVideoResource: Bool
     /// A prompt while a turn runs is the agent's native interjection channel.
     public var steerByPrompt: Bool
+    /// Agent supports native long-running goal loops (THR-12).
+    public var longRunningGoal: Bool
     /// Token usage arrives with the prompt response.
     public var usageReporting: Bool
     /// The agent compacts its session when sent its advertised `compact` command
@@ -98,14 +102,15 @@ public struct ACPProfile: Sendable {
                 accountLoginTargets: [String: String] = [:], loginTargetKind: LoginTargetKind = .accountPlan,
                 modelMetadataUpdate: String? = nil, probeModelOptions: Bool = false, deferredSelection: ACPDeferredSelection? = nil,
                 subagentFormat: ACPSubagentFormat? = nil, versionArguments: [String] = ["--version"],
-                responseCompletedUsage: Bool = false, isolation: AgentIsolation? = nil,
-                apiKeySupport: APIKeySupport? = nil) {
+                responseCompletedUsage: Bool = false, longRunningGoal: Bool = false, isolation: AgentIsolation? = nil,
+                apiKeySupport: APIKeySupport? = nil, standaloneFailureMessage: String? = nil) {
         self.kind = kind
         self.executable = executable
         self.arguments = arguments
         self.defaultDirectories = defaultDirectories
         self.minimumVersion = minimumVersion
         self.loginCheck = loginCheck
+        self.standaloneFailureMessage = standaloneFailureMessage
         self.accountLoginTargets = accountLoginTargets
         self.loginTargetKind = loginTargetKind
         self.sessionModes = sessionModes
@@ -127,6 +132,7 @@ public struct ACPProfile: Sendable {
         self.subagentFormat = subagentFormat
         self.versionArguments = versionArguments
         self.responseCompletedUsage = responseCompletedUsage
+        self.longRunningGoal = longRunningGoal
         self.isolation = isolation
         self.apiKeySupport = apiKeySupport
     }
@@ -150,12 +156,14 @@ public struct ACPProfile: Sendable {
                                                    )
                                                },
                                                probeModelOptions: true, subagentFormat: .antigravity,
+                                               longRunningGoal: true,
                                                isolation: AgentIsolation("1.5.27", ".gemini/config/skills",
                                                                          homeDirectories: [".gemini"],
                                                                          homePathVariables: ["ANTIGRAVITY_GEMINI_DIR": ".gemini"],
                                                                          staticVariables: ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
                                                                                            "AGY_CLI_DISABLE_AUTO_UPDATE": "true"]),
-                                               apiKeySupport: .environmentVariable("GEMINI_API_KEY"))
+                                               apiKeySupport: .environmentVariable("GEMINI_API_KEY"),
+                                               standaloneFailureMessage: ACPAntigravitySupport.licenseWarning)
     /// `kiro-cli acp`: supervised and full access only; `whoami` tells the login state.
     /// The catalog comes from `chat --list-models --format json` (3.10.0, measured
     /// 2026-12-12): ~3s, passive once signed in, the same 24 ids in the same order
@@ -246,11 +254,13 @@ public struct ACPProfile: Sendable {
         capabilities.imageInput = imageInput
         capabilities.videoInput = videoInput
         capabilities.mcpInlineVideoResource = mcpInlineVideoResource
-        capabilities.mcp = .stdio
+        // Before initialize, advertise HTTP only for verified isolation profiles.
+        capabilities.mcp = isolation?.http == true ? .http : .stdio
         capabilities.steer = steerByPrompt
         // Configuration options are session-scoped: a model switch never costs context.
         capabilities.modelSwitchInSession = true
         capabilities.usageReporting = usageReporting
+        capabilities.longRunningGoal = longRunningGoal
         capabilities.accountUsage = usageCommand != nil || usageFetcher != nil
         capabilities.compaction = compaction
         capabilities.nativeSubagents = subagentFormat != nil
@@ -323,13 +333,14 @@ public struct ACPDriver: ProviderDriver {
             throw ProviderFailure(VPErrorCode.providerProcessExited, ["driver": kind, "reason": "spawn"])
         }
         request.processObserver?.started(process.stamp, kind: kind, owner: request.sessionID.rawValue)
-        Task.detached { for await _ in process.stderr {} }
-        let trace = ProtocolTrace.open(in: request.traceDirectory, driver: kind, owner: request.sessionID.rawValue)
+        let stderrTail = StderrTailBuffer()
+        stderrTail.drain(process.stderr)
+        let trace = ProtocolTrace.open(in: request.traceDirectory, diagnostics: request.diagnostics, driver: kind, owner: request.sessionID.rawValue)
         let rpc = JSONRPCConnection(process: process, includeVersion: true, trace: trace)
         let exitReporter = ProcessExitReporter(observer: request.processObserver, stamp: process.stamp)
         do {
             return try await ACPSession.open(rpc: rpc, process: process, profile: profile, request: request,
-                                             reportExit: { exitReporter.report() })
+                                             stderrTail: stderrTail, reportExit: { exitReporter.report() })
         } catch {
             await process.terminate(grace: .milliseconds(300))
             exitReporter.report()

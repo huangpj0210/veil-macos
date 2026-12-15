@@ -143,7 +143,7 @@ actor LiveChangeStatsTracker {
         case .fileChange:
             guard record.status != .inProgress else { return }
             if !deferBaselineRefresh, activeMutatingItems[record.threadID]?.isEmpty != false {
-                await refreshBaseline(threadID: record.threadID, workspacePath: info.path)
+                await refreshBaseline(threadID: record.threadID, workspacePath: info.path, through: record.updatedAt)
             }
             schedule(record.threadID)
 
@@ -176,7 +176,7 @@ actor LiveChangeStatsTracker {
                   activeMutatingItems[record.threadID]?.isEmpty != false else { return }
             let stale = lastBaselineAt[record.threadID].map { ContinuousClock.now - $0 >= .milliseconds(300) } ?? true
             if stale {
-                await refreshBaseline(threadID: record.threadID, workspacePath: info.path)
+                await refreshBaseline(threadID: record.threadID, workspacePath: info.path, through: record.updatedAt)
             }
 
         default:
@@ -208,13 +208,31 @@ actor LiveChangeStatsTracker {
                 schedule(record.threadID)
             }
         } else if !deferBaselineRefresh, record.status != .inProgress, activeMutatingItems[record.threadID]?.isEmpty != false {
-            await refreshBaseline(threadID: record.threadID, workspacePath: workspacePath)
+            await refreshBaseline(threadID: record.threadID, workspacePath: workspacePath, through: record.updatedAt)
         }
     }
 
-    private func refreshBaseline(threadID: ThreadID, workspacePath: String) async {
+    /// A read-only command may finish before the next command writes a file,
+    /// yet its asynchronous git scan may observe both. Never absorb that later
+    /// write into the read-only baseline, including replacements of tracked files.
+    static func baseline(_ scan: [String: FileFingerprint], previous: [String: FileFingerprint],
+                         through cutoff: Date) -> [String: FileFingerprint] {
+        var result = scan
+        let seconds = cutoff.timeIntervalSince1970
+        for (path, fingerprint) in scan {
+            let modified = Double(fingerprint.mtimeSec) + Double(fingerprint.mtimeNsec) / 1_000_000_000
+            if modified > seconds { result[path] = previous[path] }
+        }
+        return result
+    }
+
+    private func refreshBaseline(threadID: ThreadID, workspacePath: String, through cutoff: Date? = nil) async {
         if let fp = try? await workspace().worktreeFingerprints(workspace: workspacePath) {
-            baselines[threadID] = fp
+            if let cutoff, let previous = baselines[threadID] {
+                baselines[threadID] = Self.baseline(fp, previous: previous, through: cutoff)
+            } else {
+                baselines[threadID] = fp
+            }
             lastBaselineAt[threadID] = .now
         }
     }

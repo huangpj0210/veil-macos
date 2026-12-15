@@ -11,8 +11,6 @@ import VeilWorkspace
 /// and subscriptions run concurrently.
 final class Connection: Sendable {
     let transport: any FrameTransport
-    let origin: Origin
-    let grantedScope: VPScope
     private let host: HostContext
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let commands: AsyncStream<VPRequest>.Continuation
@@ -38,20 +36,47 @@ final class Connection: Sendable {
         }
     }
 
+    /// Cancellation can arrive while a detached call task is being attached.
+    /// The slot is registered before the task starts, so no completion/cancel
+    /// interleaving can lose either the task handle or the cancellation.
+    private final class CallSlot: Sendable {
+        private struct State {
+            var task: Task<Void, Never>?
+            var cancelled = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func attach(_ task: Task<Void, Never>) {
+            let shouldCancel = state.withLock { state in
+                if state.cancelled { return true }
+                state.task = task
+                return false
+            }
+            if shouldCancel { task.cancel() }
+        }
+
+        func cancel() {
+            let task = state.withLock { state -> Task<Void, Never>? in
+                state.cancelled = true
+                return state.task
+            }
+            task?.cancel()
+        }
+    }
+
     private struct State {
         var hello: VPHello?
-        var scope: VPScope = .unspecified
         var streams: [UInt64: StreamSlot] = [:]
+        var calls: [UInt64: CallSlot] = [:]
         var nextGeneration: UInt64 = 0
         var closed = false
     }
 
-    init(transport: any FrameTransport, origin: Origin, scope: VPScope, host: HostContext) {
+    init(transport: any FrameTransport, host: HostContext) {
         self.transport = transport
-        self.origin = origin
-        grantedScope = scope
         self.host = host
-        surfaces = SurfaceStreams(host: host, origin: origin)
+        surfaces = SurfaceStreams(host: host)
         terminals = TerminalStreams(host: host)
         let (stream, continuation) = AsyncStream<VPRequest>.makeStream()
         commands = continuation
@@ -70,19 +95,21 @@ final class Connection: Sendable {
     }
 
     func close() {
-        let streams = state.withLock { state -> [Task<Void, Never>] in
+        let (streams, calls) = state.withLock { state -> ([Task<Void, Never>], [CallSlot]) in
             state.closed = true
-            defer { state.streams = [:] }
-            return state.streams.values.compactMap(\.task)
+            defer {
+                state.streams = [:]
+                state.calls = [:]
+            }
+            return (state.streams.values.compactMap(\.task), Array(state.calls.values))
         }
         streams.forEach { $0.cancel() }
+        calls.forEach { $0.cancel() }
         surfaces.closeAll()
         terminals.closeAll()
         commands.finish()
         transport.close()
     }
-
-    private var scope: VPScope { state.withLock { $0.scope } }
 
     private func handle(_ frame: VPFrame) async {
         switch frame.kind {
@@ -92,19 +119,35 @@ final class Connection: Sendable {
             guard state.withLock({ $0.hello != nil }) else { return reject(request.id, VPErrorCode.protocolHelloRequired) }
             guard let op = VPOperation(rawValue: request.op) else { return reject(request.id, VPErrorCode.protocolUnknownOp, ["op": request.op]) }
             guard op.shape == .call else { return reject(request.id, VPErrorCode.protocolWrongShape, ["op": request.op]) }
-            guard scope.permits(op.requiredScope) else { return reject(request.id, VPErrorCode.notAuthorized, ["op": request.op]) }
-            if op.requiresCommandID {
-                guard CommandID(validating: request.commandID) != nil else { return reject(request.id, VPErrorCode.protocolMissingCommandID) }
-                commands.yield(request)
-            } else if Self.isOrderedMutation(op) {
+            if op.requiresCommandID, CommandID(validating: request.commandID) == nil {
+                return reject(request.id, VPErrorCode.protocolMissingCommandID)
+            }
+            if op.isOrdered {
                 commands.yield(request)
             } else {
-                Task.detached { [self] in await handleCall(request) }
+                let slot = CallSlot()
+                let shouldRun = state.withLock { state in
+                    guard !state.closed else { return false }
+                    state.calls[request.id] = slot
+                    return true
+                }
+                if shouldRun {
+                    let task = Task.detached { [self] in
+                        defer { removeCall(request.id, slot) }
+                        await handleCall(request)
+                    }
+                    slot.attach(task)
+                }
             }
         case let .streamOpen(open):
             openStream(open)
         case let .cancel(cancel):
-            if cancel.isStream { endStream(cancel.id) }
+            if cancel.isStream {
+                endStream(cancel.id)
+            } else {
+                let slot = state.withLock { $0.calls.removeValue(forKey: cancel.id) }
+                slot?.cancel()
+            }
         case let .streamItem(item):
             // Client-sent items: a person's input on `surface.input` or `terminal.attach`.
             if !surfaces.received(item) {
@@ -127,24 +170,17 @@ final class Connection: Sendable {
             $0.kind = .host
             $0.appVersion = host.appVersion
             $0.hostID = host.hostID
-            $0.minClientVersion = VPProtocol.minimumClient
+            $0.schemaFingerprint = VPProtocol.schemaFingerprint
         }
-        guard hello.version.major == VPProtocol.current.major else {
+        guard hello.schemaFingerprint == VPProtocol.schemaFingerprint else {
             reply.error = VPVeilError(code: VPErrorCode.protocolUnsupportedVersion,
-                                      args: ["client": "\(hello.version.major).\(hello.version.minor)", "host": "\(VPProtocol.current.major)"])
+                                      args: ["client": VPProtocol.shortFingerprint(hello.schemaFingerprint),
+                                             "host": VPProtocol.shortFingerprint(VPProtocol.schemaFingerprint)])
             transport.send(.with { $0.hello = reply })
             transport.close()
             return
         }
-        // Too-old clients stay connected read-only with an upgrade prompt (§11.4).
-        let upgrade = hello.version < VPProtocol.minimumClient
-        let scope = upgrade ? min(grantedScope, .readOnly) : grantedScope
-        state.withLock {
-            $0.hello = hello
-            $0.scope = scope
-        }
-        reply.scope = scope
-        reply.upgradeRequired = upgrade
+        state.withLock { $0.hello = hello }
         transport.send(.with { $0.hello = reply })
     }
 
@@ -152,11 +188,23 @@ final class Connection: Sendable {
         transport.send(.with { $0.response = .with { $0.id = id; $0.error = VPVeilError(code: code, args: args) } })
     }
 
+    private func removeCall(_ id: UInt64, _ slot: CallSlot) {
+        state.withLock { state in
+            if state.calls[id] === slot { state.calls.removeValue(forKey: id) }
+        }
+    }
+
     private func handleCall(_ request: VPRequest) async {
+        guard !Task.isCancelled else { return }
         let response: VPResponse
         do {
-            let payload = try await host.call(VPOperation(rawValue: request.op)!, payload: request.payload, commandID: request.commandID, origin: origin)
+            let payload = try await host.call(VPOperation(rawValue: request.op)!, payload: request.payload, commandID: request.commandID,
+                                              peer: state.withLock { $0.hello?.kind ?? .unspecified })
             response = .with { $0.id = request.id; $0.ok = Data(payload) }
+        } catch is CancellationError {
+            guard !Task.isCancelled else { return }
+            log.error("\(request.op, privacy: .public) failed: cancellation propagated internally")
+            response = .with { $0.id = request.id; $0.error = VPVeilError(code: VPErrorCode.hostInternal) }
         } catch let error as DomainError {
             response = .with { $0.id = request.id; $0.error = VPMap.error(error) }
         } catch is BinaryDecodingError {
@@ -165,6 +213,7 @@ final class Connection: Sendable {
             log.error("\(request.op, privacy: .public) failed: \(String(describing: error), privacy: .public)")
             response = .with { $0.id = request.id; $0.error = VPVeilError(code: VPErrorCode.hostInternal) }
         }
+        guard !Task.isCancelled else { return }
         let frame = VPFrame.with { $0.response = response }
         do {
             _ = try FrameCodec.encode(frame)
@@ -196,7 +245,6 @@ final class Connection: Sendable {
         }
         guard let op = VPOperation(rawValue: open.op) else { return fail(VPErrorCode.protocolUnknownOp, ["op": open.op]) }
         guard op.shape == .subscription || op.shape == .byteStream else { return fail(VPErrorCode.protocolWrongShape, ["op": open.op]) }
-        guard scope.permits(op.requiredScope) else { return fail(VPErrorCode.notAuthorized, ["op": open.op]) }
         enum ReserveResult {
             case ok(UInt64)
             case closed
@@ -241,18 +289,18 @@ final class Connection: Sendable {
             do {
                 switch op {
                 case .shellSubscribe:
-                    try await ShellSubscription(host: host, send: send).run(resume: open.resumeCursor)
+                    try await ShellSubscription(host: host, send: send).run(resume: open.resumeCursor, acknowledgeIdle: true)
                 case .threadSubscribe:
                     let request = try VPThreadSubscribeRequest(serializedBytes: open.payload)
                     guard let threadID = ThreadID(validating: request.threadID) else {
                         throw DomainError(VPErrorCode.invalidArgument, ["field": "thread_id"])
                     }
                     try await ThreadSubscription(host: host, threadID: threadID, window: Int(request.window == 0 ? 100 : min(request.window, 500)),
-                                                 send: send).run(resume: open.resumeCursor)
+                                                 send: send).runThread(resume: open.resumeCursor)
                 case .itemOutputSubscribe:
                     try await streamCommandOutput(payload: open.payload, send: send)
                 case .surfaceWatch:
-                    try await surfaces.watch(transport: transport, sid: open.sid, payload: open.payload, origin: origin) { seq, msg in
+                    try await surfaces.watch(transport: transport, sid: open.sid, payload: open.payload) { seq, msg in
                         try? send(seq, msg)
                     }
                 case .surfaceInput:
@@ -260,7 +308,6 @@ final class Connection: Sendable {
                 case .terminalAttach:
                     try await terminals.attach(sid: open.sid, payload: open.payload, initialCredit: open.initialCredit, send: send)
                 case .providerSetupSubscribe:
-                    guard case .local = origin else { throw DomainError(VPErrorCode.notAuthorized) }
                     let request = try VPProviderSetupSubscribeRequest(serializedBytes: open.payload)
                     guard let instanceID = InstanceID(validating: request.instanceID) else {
                         throw DomainError(VPErrorCode.invalidArgument, ["field": "instance_id"])
@@ -275,6 +322,14 @@ final class Connection: Sendable {
                 case .scheduleSubscribe:
                     var seq: UInt64 = 0
                     for await update in await host.scheduledTasks.watch() {
+                        try Task.checkCancellation()
+                        seq += 1
+                        try send(seq, update)
+                    }
+                case .teamSubscribe:
+                    var seq: UInt64 = 0
+                    _ = try VPTeamSubscribeRequest(serializedBytes: open.payload)
+                    for await update in await host.team.watch() {
                         try Task.checkCancellation()
                         seq += 1
                         try send(seq, update)
@@ -363,17 +418,6 @@ final class Connection: Sendable {
             try Task.checkCancellation()
             seq += 1
             try send(seq, update)
-        }
-    }
-
-    private static func isOrderedMutation(_ op: VPOperation) -> Bool {
-        switch op {
-        case .providerSetupInput, .blobPut, .surfaceOpen, .surfaceClose, .surfaceNavigate,
-             .surfaceControl, .surfaceAdopt, .surfaceDialog, .surfaceConfigure,
-             .terminalOpen, .terminalClose, .terminalResize:
-            true
-        default:
-            false
         }
     }
 }

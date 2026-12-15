@@ -8,7 +8,7 @@ enum AgentLibrarySection: String, CaseIterable, Sendable {
     case skills, mcp
 
     var title: LocalizedStringKey { self == .skills ? "library.skills" : "library.mcp" }
-    var icon: String { self == .skills ? "puzzlepiece.extension" : "point.3.connected.trianglepath.dotted" }
+    var icon: Image { self == .skills ? Image(systemName: "puzzlepiece.extension") : Image(.mcpMark) }
 }
 
 @MainActor @Observable
@@ -41,7 +41,7 @@ final class AgentLibraryModel {
     }
 
     @discardableResult
-    func save(_ host: HostStore, _ operation: VPOperation, _ request: VPLibraryRequest) async -> Bool {
+    func save(_ host: HostStore, _ operation: VPOp<VPLibraryRequest, VPAgentLibrary>, _ request: VPLibraryRequest) async -> Bool {
         guard !saving else { return false }
         saving = true
         defer { saving = false }
@@ -123,13 +123,13 @@ private enum Resource: Identifiable {
     var detail: String {
         switch self {
         case .skill(let s): s.summary
-        case .server(let s): s.url.isEmpty ? ([s.command] + s.arguments).joined(separator: " ") : s.url
+        case .server(let s): s.fullEndpoint
         }
     }
     func supported(_ row: VPAgentEnvironment) -> Bool {
         switch self {
         case .skill: row.skills
-        case .server(let s): s.url.isEmpty ? row.stdio : row.http
+        case .server(let s): s.supports(row)
         }
     }
 
@@ -198,7 +198,7 @@ struct AgentLibraryPage: View {
             } else {
                 VStack(spacing: 0) {
                     TopBar {
-                        GlobalPageTitle(image: Image(systemName: section.icon), title: section.title)
+                        GlobalPageTitle(image: section.icon, title: section.title)
                     } trailing: {
                         ChromeButton("arrow.clockwise", help: "library.refresh") {
                             Task { await library.load(host) }
@@ -255,7 +255,7 @@ struct AgentLibraryPage: View {
                             } else {
                                 ContentUnavailableView {
                                     Label { Text(LocalizedStringKey(skills ? "library.skills.empty" : "library.mcp.empty")) }
-                                        icon: { Image(systemName: skills ? "folder" : "point.3.connected.trianglepath.dotted") }
+                                        icon: { skills ? Image(systemName: "folder") : section.icon }
                                 } description: { Text(LocalizedStringKey(skills ? "library.skills.hint" : "library.mcp.hint")) }
                                 .frame(maxWidth: .infinity, minHeight: 238)
                             }
@@ -292,7 +292,7 @@ struct AgentLibraryPage: View {
                             .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 14, height: 26)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 7) {
-                                Image(systemName: "globe").accessibilityHidden(true)
+                                MCPIcon(artwork: .mcpBuiltin, size: 18)
                                 Text("library.builtin").font(.headline)
                                 Text(verbatim: server.name).font(.system(.callout, design: .monospaced))
                                     .foregroundStyle(VeilTheme.secondaryText)
@@ -577,12 +577,22 @@ struct AgentEnvironmentSheet: View {
                                     if !service.available { Text("library.builtin.unavailable").foregroundStyle(VeilTheme.warning) }
                                     else if service.tools.isEmpty { Text("library.builtin.noTools").foregroundStyle(VeilTheme.warning) }
                                     else { Text("library.builtin.automatic").foregroundStyle(.secondary) }
-                                } label: { Label("library.builtin", systemImage: "globe") }
+                                } label: {
+                                    Label { Text("library.builtin") } icon: { MCPIcon(artwork: .mcpBuiltin, size: 18) }
+                                }
                             } else if list.isEmpty { Text("library.none").foregroundStyle(.secondary) }
                             ForEach(list) { item in
                                 Toggle(isOn: Binding(get: { !item.excluded.contains(provider.id) },
                                                      set: { _ in item.update(host, instance: provider.id) })) {
-                                    Label { Text(verbatim: item.name) } icon: { Image(systemName: item.isSkill ? "doc.text" : "network") }
+                                    switch item {
+                                    case .skill(let skill):
+                                        Label { Text(verbatim: skill.name) } icon: { Image(systemName: "doc.text") }
+                                    case .server(let server):
+                                        let entry = library.catalog.mcpCatalog.first { $0.compatID == server.compatID }
+                                        Label { Text(verbatim: server.displayName(entry: entry)) } icon: {
+                                            MCPIcon(artwork: server.artwork, size: 18)
+                                        }
+                                    }
                                 }
                             }
                         } header: { Text("library.assignments") } footer: { Text("library.scope") }

@@ -66,18 +66,18 @@ public enum CommandGuardrails {
     public static let builtInRules: [GuardrailRule] = [
         GuardrailRule(
             id: "protect-root-delete",
-            match: #"(?m)(?:^|[;&|({]\s*|\s)(?:(?:/\S*/)?rm)\s+(?:-(?:[a-zA-Z]+|-recursive|-force)\s+)*-(?:[a-zA-Z]*[rR][a-zA-Z]*|-recursive)(?:\s+(?:-(?:[a-zA-Z]+|-recursive|-force)|--))*\s+(?:"?(?:/+|~/?|\$HOME/?|\$\{HOME\}/?)(?:\*)?"?)(?:\s|$|[;&|)}])"#,
-            guidance: "Recursive deletion of / or ~ is blocked. Specify the exact subdirectory inside the workspace."
+            match: #"(?m)(?:^|[;&|({`]\s*|\s)(?:(?:/\S*/)?rm)\s+(?:-(?:[a-zA-Z]+|-recursive|-force)\s+)*-(?:[a-zA-Z]*[rR][a-zA-Z]*|-recursive)(?:\s+(?:-(?:[a-zA-Z]+|-recursive|-force)|--))*(?:\s+(?!-)[^;&|\s]+)*\s+(?:"?(?:/+|~/?|\$HOME/?|\$\{HOME\}/?)(?:\*)?"?|"?[^\s;&|`$]*(?:\$\{|\$[A-Za-z_]|`|\$\()[^\s;&|]*"?)(?:\s|$|[;&|)}`])"#,
+            guidance: "Recursive deletion of /, ~, or a variable/substitution operand is blocked. Spell out the exact subdirectory inside the workspace literally."
         ),
         GuardrailRule(
             id: "protect-force-push",
-            match: #"(?m)(?:^|[;&|({]\s*|\s)(?:(?:/\S*/)?git)\b[^;&|\n]*\bpush\b[^;&|\n]*(?:\s-(?:[a-zA-Z]*f[a-zA-Z]*)|\s--force(?:=\S+)?|\s\+\S+)(?:(?=\s|$|[;&|)}]))"#,
+            match: #"(?m)(?:^|[;&|({`]\s*|\s)(?:(?:/\S*/)?git)\b[^;&|\n`]*\bpush\b[^;&|\n`]*(?:\s-(?:[a-zA-Z]*f[a-zA-Z]*)|\s--force(?:=\S+)?|\s\+\S+)(?:(?=\s|$|[;&|)}`]))"#,
             unless: #"--force-with-lease|--force-if-includes"#,
             guidance: "Plain force push is blocked to avoid overwriting remote history. Use `git push --force-with-lease` after checking remote status."
         ),
         GuardrailRule(
             id: "protect-main-destructive-git",
-            match: #"(?m)(?:^|[;&|({]\s*|\s)(?:(?:/\S*/)?git)\b[^;&|\n]*\b(?:reset\s+[^;&|\n]*--hard|clean\s+[^;&|\n]*-(?:[a-zA-Z]*f[a-zA-Z]*|-force))"#,
+            match: #"(?m)(?:^|[;&|({`]\s*|\s)(?:(?:/\S*/)?git)\b[^;&|\n`]*\b(?:reset\s+[^;&|\n`]*--hard|clean\s+[^;&|\n`]*-(?:[a-zA-Z]*f[a-zA-Z]*|-force))"#,
             workspaceModes: [.main],
             guidance: "Destructive git reset --hard / git clean -f is blocked on the shared main checkout because other threads share it. Use `git restore <path>` for specific files or switch to a worktree thread."
         ),
@@ -158,7 +158,15 @@ public enum CommandGuardrails {
 
     private static func candidateSubcommands(_ command: String) -> [String] {
         guard let segments = ShellLexer.segments(command), !segments.isEmpty else {
-            return [command]
+            // The lexer refuses what it cannot reason about (substitution,
+            // here-documents, unbalanced quotes), yet the shell may still run
+            // such commands with quoted operands intact — `rm -rf '/' &&
+            // echo $(date)` is valid zsh. Evaluate a quote/escape-normalized
+            // copy alongside the raw text so quoting cannot hide operands.
+            // Normalization only ever joins tokens, so it cannot conceal a
+            // match; over-matching fails safe toward approval.
+            let normalized = quoteNormalized(command)
+            return normalized == command ? [command] : [command, normalized]
         }
         return segments.map { segment in
             segment.words
@@ -167,6 +175,38 @@ public enum CommandGuardrails {
                 }
                 .joined(separator: " ")
         }.filter { !$0.isEmpty }
+    }
+
+    /// Strips shell quoting and escapes the way the shell itself would see
+    /// the words: single quotes literal, double quotes with backslash escapes,
+    /// backslash escaping the next character outside quotes. Purely lexical —
+    /// unbalanced input degrades to best effort, which is fine for a fallback.
+    static func quoteNormalized(_ command: String) -> String {
+        var result = ""
+        result.reserveCapacity(command.count)
+        var quote: Character?
+        var escaped = false
+        for character in command {
+            if escaped {
+                result.append(character)
+                escaped = false
+                continue
+            }
+            switch quote {
+            case "'":
+                if character == "'" { quote = nil } else { result.append(character) }
+            case "\"":
+                if character == "\"" { quote = nil }
+                else if character == "\\" { escaped = true }
+                else { result.append(character) }
+            default:
+                if character == "'" || character == "\"" { quote = character }
+                else if character == "\\" { escaped = true }
+                else { result.append(character) }
+            }
+        }
+        if escaped { result.append("\\") }
+        return result
     }
 
     public static func truncatedCommand(_ command: String, maxLength: Int = 120) -> String {

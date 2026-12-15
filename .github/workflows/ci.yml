@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    # Veil builds against the newest macOS SDK (FoundationModels, glass effects),
+    # so the runner image is pinned and the newest installed Xcode is selected
+    # explicitly instead of trusting the image default.
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          swift --version
+
+      # protoc regenerates VP code for check-proto; XcodeGen generates Veil.xcodeproj.
+      - name: Install tools
+        run: brew install protobuf xcodegen
+
+      - name: Check architecture, localization and generated code
+        run: make check
+
+      - name: Build every Swift target
+        run: make build
+
+      # Runs before the app build: without the CEF kernel the browser end-to-end tests skip.
+      - name: Test
+        run: make test
+
+      - name: Cache the CEF kernel
+        uses: actions/cache@v4
+        with:
+          path: .build/browser
+          key: cef-${{ runner.os }}-${{ hashFiles('Scripts/build-browser.sh', 'Apps/VeilBrowserHost/**') }}
+
+      - name: Build Veil.app
+        run: make app

@@ -53,20 +53,16 @@ public struct ShareRecord: Codable, Sendable, Equatable, Identifiable {
     public var updatedAt: Date
 }
 
-/// Interactive review shares and non-blocking inbox cards (`<dataDir>/shares.sqlite`).
+/// Interactive review shares and non-blocking inbox cards (tables in the host database).
 actor ShareInbox {
     private let pool: DatabasePool
     private var waiters: [String: [UUID: CheckedContinuation<ShareRecord?, Never>]] = [:]
     private var onAnswered: (@Sendable (ShareRecord) async -> Void)?
 
-    init(path: String, onAnswered: (@Sendable (ShareRecord) async -> Void)? = nil) throws {
+    /// Tables live in the host database (`EngineStore.database`); one file, one writer.
+    init(database: DatabasePool, onAnswered: (@Sendable (ShareRecord) async -> Void)? = nil) throws {
         self.onAnswered = onAnswered
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
-        }
-        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        pool = try DatabasePool(path: path, configuration: config)
+        pool = database
         try Self.migrator.migrate(pool)
     }
 

@@ -1,4 +1,3 @@
-#if canImport(AppKit)
 import AppKit
 import SwiftUI
 import Testing
@@ -198,4 +197,3 @@ struct LiquidGlassScrollerTests {
         return result
     }
 }
-#endif

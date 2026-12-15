@@ -50,6 +50,13 @@ public final class DevToolsChannel: Sendable {
     }
 
     public func call(_ method: String, _ params: JSON = [:], session: String? = nil, timeout: Duration = .seconds(15)) async throws -> JSON {
+        try await call(method, params, session: session, timeout: timeout, admit: { send in send(); return true })
+    }
+
+    /// The admission check and transmission of a side effect must be one
+    /// synchronous operation with respect to control revocation.
+    func call(_ method: String, _ params: JSON, session: String? = nil, timeout: Duration,
+              admit: @Sendable (_ send: @Sendable () -> Void) -> Bool) async throws -> JSON {
         let id: Int = try state.withLock { state in
             if state.closed { throw CDPError.closed }
             if state.blocked, !Self.worksWhileBlocked(method) { throw CDPError.dialogOpen }
@@ -77,7 +84,8 @@ public final class DevToolsChannel: Sendable {
                 case .closed: return continuation.resume(throwing: CDPError.closed)
                 case .blocked: return continuation.resume(throwing: CDPError.dialogOpen)
                 }
-                transmit(JSON.object(message).data())
+                let data = JSON.object(message).data()
+                if !admit({ transmit(data) }) { fail(id, .closed) }
             }
         } onCancel: {
             self.fail(id, CDPError.closed)

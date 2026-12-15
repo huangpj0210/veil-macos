@@ -7,6 +7,21 @@ public enum PromptLink: Equatable, Sendable {
     case openThread(threadID: String)
     case newThread(project: String?, prompt: String?, driver: String?, model: String?, mode: VPRuntimeMode?, worktree: Bool?)
 
+    /// Resolve the actual proposal before changing any part of a draft. A link
+    /// cannot request full access where the target offers a narrower mode.
+    public static func proposedMode(_ requested: VPRuntimeMode?, from instanceID: String,
+                                    current: VPRuntimeMode, to target: VPProviderInstance) -> VPRuntimeMode {
+        if requested == .fullAccess {
+            let restricted: [VPRuntimeMode] = [.autoAcceptEdits, .supervised, .auto]
+            if let mode = restricted.first(where: target.capabilities.permissionModes.contains) { return mode }
+        }
+        if let requested {
+            return AgentsDirectory.supportedRuntimeMode(requested, for: target)
+        }
+        return ModelPickerSwitchDiff.modeChange(from: instanceID, to: target, mode: current, inThread: false)
+            ?? AgentsDirectory.supportedRuntimeMode(current, for: target)
+    }
+
     public static func parse(_ url: URL) -> PromptLink? {
         guard url.scheme?.lowercased() == "veil",
               let host = url.host?.lowercased(), !host.isEmpty else {

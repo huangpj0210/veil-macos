@@ -144,14 +144,6 @@ import VeilProtocol
         h.state.instances[h.codex]?.isDefault = true
         let project = try h.addProject(git: false)
 
-        // Cannot delete last instance of a driver.
-        do {
-            try h.run(.deleteInstance(id: h.codex))
-            Issue.record("expected providerCannotDeleteLast")
-        } catch let error as DomainError {
-            #expect(error.code == VPErrorCode.providerCannotDeleteLast)
-        }
-
         guard case let .instance(work) = try h.run(.createInstance(driver: "codex", displayName: "Work")).result else {
             Issue.record("missing work id"); return
         }
@@ -235,6 +227,16 @@ import VeilProtocol
         #expect(h.state.instances[h.codex] == nil)
         #expect(h.state.instances[backup]?.isDefault == true)
         #expect(h.thread(activeThread).selection.instance == backup)
+
+        let deletion = try h.run(.deleteInstance(id: backup))
+        guard case let .instance(fresh) = deletion.result else {
+            Issue.record("missing replacement id"); return
+        }
+        #expect(h.state.instances[backup] == nil)
+        #expect(h.state.instances[fresh]?.isDefault == true)
+        #expect(h.state.instances[fresh]?.displayName == nil)
+        #expect(h.state.instances[fresh]?.models.isEmpty == true)
+        #expect(h.thread(activeThread).selection.instance == fresh)
     }
 
     @Test func switchingBetweenTwoAccountsOfSameDriverIncludesAccountNamesAndHandoff() throws {

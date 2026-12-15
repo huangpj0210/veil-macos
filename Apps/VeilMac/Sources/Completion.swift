@@ -42,9 +42,25 @@ enum CompletionTokenScanner {
             let char = string.character(at: index - 1)
             if char == 64 || char == 36 { // '@' or '$'
                 let atStart = index - 1 == 0
-                let precededByWhitespace = !atStart && (UnicodeScalar(string.character(at: index - 2)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false)
-                if atStart || precededByWhitespace {
+                let previous = atStart ? nil : UnicodeScalar(string.character(at: index - 2)).map { Character($0) }
+                let boundary = previous.map { char == 64 ? TeamPlan.isMentionBoundary($0) : $0.isWhitespace } ?? false
+                if atStart || boundary {
                     let trigger: CompletionTrigger = char == 64 ? .at : .dollar
+                    if trigger == .dollar {
+                        // Structured skill invocation is leading-only in the provider
+                        // input mapping; a mid-sentence `$name` is ordinary text.
+                        var before = index - 1
+                        var leadingOnly = true
+                        while before > 0 {
+                            guard let scalar = UnicodeScalar(string.character(at: before - 1)),
+                                  CharacterSet.whitespacesAndNewlines.contains(scalar) else {
+                                leadingOnly = false
+                                break
+                            }
+                            before -= 1
+                        }
+                        guard leadingOnly else { break }
+                    }
                     let token = NSRange(location: index - 1, length: cursor - index + 1)
                     let query = string.substring(with: NSRange(location: token.location + 1, length: token.length - 1))
                     return (trigger, token, query)
@@ -63,6 +79,9 @@ enum CompletionItem: Identifiable {
     case file(path: String)
     case thread(id: String, title: String, driver: String)
     case browserPage(surfaceID: String, label: String, title: String, url: String)
+    case role(VPRoleProfile)
+    /// A team member to address with `@` (MA-50).
+    case member(VPTeamMember)
     case model(row: ModelPickerRow)
     case command(name: String, detail: String, inputHint: String, appendSpace: Bool, source: SlashEntrySource)
 
@@ -71,6 +90,8 @@ enum CompletionItem: Identifiable {
         case let .file(path): "file\t\(path)"
         case let .thread(id, _, _): "thread\t\(id)"
         case let .browserPage(surfaceID, _, _, _): "browser\t\(surfaceID)"
+        case let .role(role): "role\t\(role.id)"
+        case let .member(member): "member\t\(member.id)"
         case let .model(row): "model\t\(row.id)"
         case let .command(name, _, _, _, source): "command\t\(source)\t\(name)"
         }
@@ -181,6 +202,8 @@ final class CompletionModel {
     var files: [String] = []
     var threads: [CompletionItem] = []
     var browserPages: [CompletionItem] = []
+    var members: [CompletionItem] = []
+    var roles: [CompletionItem] = []
     var models: [CompletionItem] = []
     var projectSkills: [CompletionItem] = []
     var addedSkills: [CompletionItem] = []
@@ -190,7 +213,7 @@ final class CompletionModel {
     var items: [CompletionItem] {
         (trigger == .slash || trigger == .dollar)
             ? projectSkills + addedSkills + commands
-            : files.map { .file(path: $0) } + browserPages + threads + models
+            : files.map { .file(path: $0) } + browserPages + members + threads + roles + models
     }
     var isOpen: Bool { query != nil }
 
@@ -245,9 +268,17 @@ struct CompletionPanel: View {
             let rows = model.browserPages.map { item -> Row in defer { index += 1 }; return Row(item: item, index: index) }
             result.append(("completion.section.browser_pages", rows))
         }
+        if !model.members.isEmpty {
+            let rows = model.members.map { item -> Row in defer { index += 1 }; return Row(item: item, index: index) }
+            result.append(("completion.section.members", rows))
+        }
         if !model.threads.isEmpty {
             let rows = model.threads.map { item -> Row in defer { index += 1 }; return Row(item: item, index: index) }
             result.append(("completion.section.threads", rows))
+        }
+        if !model.roles.isEmpty {
+            let rows = model.roles.map { item -> Row in defer { index += 1 }; return Row(item: item, index: index) }
+            result.append(("orchestration.roles", rows))
         }
         if !model.models.isEmpty {
             let rows = model.models.map { item -> Row in defer { index += 1 }; return Row(item: item, index: index) }
@@ -267,7 +298,9 @@ struct CompletionPanel: View {
             var count = 0
             if !model.files.isEmpty { count += 1 }
             if !model.browserPages.isEmpty { count += 1 }
+            if !model.members.isEmpty { count += 1 }
             if !model.threads.isEmpty { count += 1 }
+            if !model.roles.isEmpty { count += 1 }
             if !model.models.isEmpty { count += 1 }
             sections = count
         }
@@ -344,6 +377,20 @@ private struct CompletionRow: View {
                     .font(.system(size: 11))
                     .lineLimit(1)
                     .truncationMode(.middle)
+            case let .role(role):
+                Image(systemName: "person.2")
+                Text(verbatim: role.name.isEmpty ? role.id : role.name).lineLimit(1)
+                Spacer()
+                Text(verbatim: role.selection.model).foregroundStyle(.secondary).lineLimit(1)
+            case let .member(member):
+                MemberAvatarView(member.author, size: 18)
+                Text(verbatim: "@\(member.name)").lineLimit(1)
+                if !member.duty.isEmpty {
+                    Text(verbatim: member.duty)
+                        .foregroundStyle(VeilTheme.tertiaryText)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                }
             case let .model(row):
                 Image(systemName: "cpu")
                 Text(verbatim: row.model?.displayName ?? VeilLabels.instance(row.provider)).lineLimit(1)

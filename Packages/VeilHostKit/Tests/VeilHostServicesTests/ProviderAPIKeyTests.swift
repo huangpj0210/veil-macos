@@ -149,22 +149,6 @@ private final class StdinCLIAPIKeyMockDriver: ProviderDriver, @unchecked Sendabl
         let secondary = created.provider
         #expect(secondary.state == .notLoggedIn)
 
-        // Remote paired devices must never set or delete API keys (local only).
-        let (remoteEndpoint, remotePeer) = InMemoryTransport.pair()
-        host.serve(remotePeer, origin: .device(DeviceID("dev_remote")), scope: .full)
-        let remoteClient = VPClient(transport: remoteEndpoint)
-        _ = try await remoteClient.handshake(kind: .iosApp, appVersion: "test")
-        defer { remoteClient.close() }
-        do {
-            let _: VPProviderUpdateResponse = try await remoteClient.call(.providerAPIKeyPut, VPProviderAPIKeyPutRequest.with {
-                $0.instanceID = primary.id
-                $0.apiKey = "sk-remote-blocked"
-            })
-            Issue.record("Expected remote origin to be rejected")
-        } catch let error as VPRemoteError {
-            #expect(error.code == VPErrorCode.notAuthorized)
-        }
-
         // Save API key only on primary instance.
         let secretValue = "sk-veil-unique-secret-987654"
         let updated: VPProviderUpdateResponse = try await client.call(.providerAPIKeyPut, VPProviderAPIKeyPutRequest.with {
@@ -377,20 +361,6 @@ private final class StdinCLIAPIKeyMockDriver: ProviderDriver, @unchecked Sendabl
                 $0.instanceID = primary.id
                 $0.apiKey = "gk-123"
                 $0.modelProvider = "unknown"
-            })
-        }
-
-        // Remote origin rejected.
-        let (remoteEndpoint, remotePeer) = InMemoryTransport.pair()
-        host.serve(remotePeer, origin: .device(DeviceID("dev_remote")), scope: .full)
-        let remoteClient = VPClient(transport: remoteEndpoint)
-        _ = try await remoteClient.handshake(kind: .iosApp, appVersion: "test")
-        defer { remoteClient.close() }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": VPOperation.providerAPIKeyPut.rawValue])) {
-            let _: VPProviderUpdateResponse = try await remoteClient.call(.providerAPIKeyPut, VPProviderAPIKeyPutRequest.with {
-                $0.instanceID = primary.id
-                $0.apiKey = "gk-remote"
-                $0.modelProvider = "google"
             })
         }
 

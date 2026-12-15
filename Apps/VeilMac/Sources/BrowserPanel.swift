@@ -12,9 +12,11 @@ import VeilUI
 final class ThreadBrowserStore {
     var space = VPBrowserSpace()
     var available = true
+    var profiles: [String] = ["default"]
     var sessions = SessionCache()
     var pendingOpenSurfaces: Set<String> = []
     var pendingOpenURLs: [String: String] = [:]
+    var pendingOpenIncognito: Set<String> = []
     var closingSurfaces: Set<String> = []
     var focusAddressSurfaceID: String?
     private(set) var openingCount = 0
@@ -34,9 +36,11 @@ final class ThreadBrowserStore {
         if !available { available = true }
         if !pendingOpenSurfaces.isEmpty { pendingOpenSurfaces.removeAll() }
         if !pendingOpenURLs.isEmpty { pendingOpenURLs.removeAll() }
+        if !pendingOpenIncognito.isEmpty { pendingOpenIncognito.removeAll() }
         if !closingSurfaces.isEmpty { closingSurfaces.removeAll() }
         if focusAddressSurfaceID != nil { focusAddressSurfaceID = nil }
         openingCount = 0
+        prewarmRequested = false
         sessions.stopAll()
     }
 
@@ -79,7 +83,17 @@ final class ThreadBrowserStore {
         guard let client = host.surfaceClient else { return }
         if !prewarmRequested {
             prewarmRequested = true
-            _ = try? await client.call(.surfacePrewarm, VPEmpty(), as: VPEmpty.self)
+            Task {
+                do {
+                    _ = try await client.call(.surfacePrewarm, VPEmpty(), as: VPEmpty.self)
+                } catch let error as VPRemoteError {
+                    if error.error.code != "browser.not_installed" {
+                        await MainActor.run { self.prewarmRequested = false }
+                    }
+                } catch {
+                    await MainActor.run { self.prewarmRequested = false }
+                }
+            }
         }
         guard let list = try? await client.call(.surfaceList, VPSurfaceListRequest.with {
             $0.threadID = threadID
@@ -89,7 +103,15 @@ final class ThreadBrowserStore {
         if available != list.kernelAvailable {
             available = list.kernelAvailable
         }
+        if !list.profiles.isEmpty, profiles != list.profiles {
+            profiles = list.profiles
+        }
         let next = list.spaces.first ?? VPBrowserSpace()
+        applySpace(next, client: client)
+        onSync(next.pages)
+    }
+
+    func applySpace(_ next: VPBrowserSpace, client: VPClient?) {
         let listedIDs = Set(next.pages.map(\.surfaceID))
         let nextPending = pendingOpenSurfaces.subtracting(listedIDs)
         if nextPending != pendingOpenSurfaces {
@@ -104,16 +126,23 @@ final class ThreadBrowserStore {
                 pendingOpenURLs = nextURLs
             }
         }
+        let nextIncognito = pendingOpenIncognito.subtracting(listedIDs)
+        if nextIncognito != pendingOpenIncognito {
+            pendingOpenIncognito = nextIncognito
+        }
         if space != next {
             space = next
         }
-        sessions.prune(keeping: listedIDs.union(pendingOpenSurfaces), client: client)
-        onSync(next.pages)
+        if let client {
+            sessions.prune(keeping: listedIDs.union(pendingOpenSurfaces), client: client)
+        }
     }
 
     func openPage(
         threadID: String,
         url: String,
+        incognito: Bool = false,
+        profile: String = "default",
         viewportSize: CGSize,
         displayScale: CGFloat,
         host: HostStore
@@ -126,6 +155,10 @@ final class ThreadBrowserStore {
                 VPSurfaceOpenRequest.with {
                     $0.threadID = threadID
                     $0.url = url
+                    $0.incognito = incognito
+                    if !incognito, !profile.isEmpty, profile != "default" {
+                        $0.profile = profile
+                    }
                     if viewportSize.width > 0, viewportSize.height > 0 {
                         $0.width = UInt32(min(3840, max(320, viewportSize.width.rounded())))
                         $0.height = UInt32(min(2400, max(240, viewportSize.height.rounded())))
@@ -147,6 +180,9 @@ final class ThreadBrowserStore {
 
         pendingOpenSurfaces.insert(opened.surfaceID)
         pendingOpenURLs[opened.surfaceID] = url
+        if incognito {
+            pendingOpenIncognito.insert(opened.surfaceID)
+        }
         if url == "about:blank" {
             focusAddressSurfaceID = opened.surfaceID
         }
@@ -163,16 +199,17 @@ final class ThreadBrowserStore {
         defer { closingSurfaces.remove(surfaceID) }
         pendingOpenSurfaces.remove(surfaceID)
         pendingOpenURLs.removeValue(forKey: surfaceID)
+        pendingOpenIncognito.remove(surfaceID)
         sessions.remove(surfaceID)
         let _: VPEmpty? = await call(.surfaceClose, VPSurfaceCloseRequest.with { $0.surfaceID = surfaceID }, host: host)
         await refresh(threadID: threadID, host: host, onSync: onSync)
     }
 
-    func call<Response: SwiftProtobuf.Message>(
-        _ op: VPOperation,
-        _ request: some SwiftProtobuf.Message,
+    func call<Request, Response>(
+        _ op: VPOp<Request, Response>,
+        _ request: Request,
         host: HostStore,
-        as type: Response.Type = VPEmpty.self
+        as type: Response.Type = Response.self
     ) async -> Response? {
         guard let client = host.surfaceClient else { return nil }
         do {
@@ -207,22 +244,42 @@ struct BrowserPanel: View {
     let threadID: String
     let surfaceID: String?
     var openingURL: String? = nil
+    var openingIncognito: Bool = false
     let agentName: String
     let browser: ThreadBrowserStore
     var isActive: Bool = true
     let onClose: () -> Void
+    var onDetach: (() -> Void)? = nil
+    var onOpenIncognito: ((String) -> Void)? = nil
+    var onOpenWithProfile: ((String, String) -> Void)? = nil
     let onRefresh: @MainActor () async -> Void
 
     @AppStorage(BrowserPreferences.showFullURLKey) private var showFullURL = false
+    @AppStorage(BrowserPreferences.showEdgeGlowKey) private var showEdgeGlow = true
+    @AppStorage(BrowserPreferences.showAgentCursorKey) private var showAgentCursor = true
+    @AppStorage(BrowserPreferences.selectedProfileKey) private var selectedProfile = "default"
     @State private var address = ""
     @FocusState private var addressFocused: Bool
     @State private var annotating = false
+    @State private var capture: SurfaceCapture?
+    @State private var capturing = false
     @State private var dialogPrompt = ""
     @State private var answeredDialogID: Int32?
     @State private var queuedNavigationURL: String?
+    @State private var showFindBar = false
+    @State private var findQuery = ""
+    @State private var findMatchCase = false
+    @State private var showEmulationPopover = false
+    @State private var showNewProfileSheet = false
+    @State private var showDevTools = false
+    @State private var currentZoom: Double = 0
 
     private var current: VPBrowserPage? {
         surfaceID.flatMap { browser.page(for: $0) }
+    }
+
+    private var isIncognito: Bool {
+        current?.incognito ?? surfaceID.map { browser.pendingOpenIncognito.contains($0) } ?? openingIncognito
     }
 
     private var effectiveURL: String {
@@ -241,11 +298,42 @@ struct BrowserPanel: View {
         VStack(spacing: 0) {
             toolbar
             controlBar
+            if showFindBar {
+                BrowserFindBar(
+                    query: $findQuery,
+                    matchCase: $findMatchCase,
+                    onFind: { forward in performFind(forward: forward, findNext: !findQuery.isEmpty) },
+                    onClose: { closeFindBar() }
+                )
+            }
             Rectangle().fill(VeilTheme.separator).frame(height: 1)
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if showDevTools, let surfaceID {
+                BrowserDevToolsDrawer(surfaceID: surfaceID, isActive: isActive)
+            }
         }
         .background(VeilTheme.background)
+        .background {
+            if isActive && current != nil {
+                BrowserShortcutLayer(
+                    onFind: { showFindBar = true },
+                    onZoomIn: { adjustZoom(delta: 0.5) },
+                    onZoomOut: { adjustZoom(delta: -0.5) },
+                    onZoomReset: { resetZoom() }
+                )
+            }
+        }
+        .sheet(item: $capture) { SurfaceCaptureSheet(capture: $0) }
+        .sheet(isPresented: $showNewProfileSheet) {
+            BrowserNewProfileSheet { name in
+                selectedProfile = name
+                if !browser.profiles.contains(name) {
+                    browser.profiles.append(name)
+                }
+                onOpenWithProfile?(externalURL?.absoluteString ?? "about:blank", name)
+            }
+        }
         .task(id: surfaceID) {
             annotating = false
             dialogPrompt = current?.dialog.defaultPrompt ?? ""
@@ -304,76 +392,126 @@ struct BrowserPanel: View {
     private var toolbar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 2) {
-                Button { navigate(.back) } label: {
-                    Image(systemName: "arrow.left").font(.system(size: 12.5)).frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                .disabled(current?.canGoBack != true)
-                .help(Text("browser.back"))
-                .accessibilityLabel(Text("browser.back"))
-
-                Button { navigate(.forward) } label: {
-                    Image(systemName: "arrow.right").font(.system(size: 12.5)).frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                .disabled(current?.canGoForward != true)
-                .help(Text("browser.forward"))
-                .accessibilityLabel(Text("browser.forward"))
-
-                Button { navigate(current?.loading == true ? .stop : .reload) } label: {
-                    Image(systemName: current?.loading == true ? "xmark" : "arrow.clockwise")
-                        .font(.system(size: 12.5))
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
+                RoundToolbarButton(icon: "arrow.left", help: "browser.back") { navigate(.back) }
+                    .disabled(current?.canGoBack != true)
+                RoundToolbarButton(icon: "arrow.right", help: "browser.forward") { navigate(.forward) }
+                    .disabled(current?.canGoForward != true)
+                let loading = current?.loading == true
+                RoundToolbarButton(icon: loading ? "xmark" : "arrow.clockwise", help: loading ? "browser.stop" : "browser.reload") {
+                    navigate(loading ? .stop : .reload)
                 }
                 .disabled(current == nil)
-                .help(Text(current?.loading == true ? "browser.stop" : "browser.reload"))
-                .accessibilityLabel(Text(current?.loading == true ? "browser.stop" : "browser.reload"))
             }
-            .buttonStyle(HoverHighlightStyle())
-            .foregroundStyle(VeilTheme.secondaryText)
 
             addressBar
 
-            Button {
-                annotating.toggle()
-            } label: {
-                Image(systemName: "viewfinder")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(annotating ? VeilTheme.accent : VeilTheme.secondaryText)
-                    .frame(width: 28, height: 28)
-                    .background(annotating ? VeilTheme.rowSelected : VeilTheme.surface, in: Circle())
-                    .contentShape(Circle())
+            HStack(spacing: 4) {
+                RoundToolbarButton(icon: "at", help: "browser.mention_in_chat", filled: true, action: mentionCurrentPage)
+                    .accessibilityIdentifier("browser.mention")
+                if let onDetach {
+                    RoundToolbarButton(icon: "rectangle.portrait.and.arrow.right", help: "surface.window.detach", filled: true, action: onDetach)
+                        .accessibilityIdentifier("browser.detach")
+                }
+                RoundToolbarButton(icon: "viewfinder", help: annotating ? "browser.annotate.exit" : "browser.annotate",
+                                   filled: true, selected: annotating) {
+                    annotating.toggle()
+                }
+                RoundToolbarButton(icon: "slider.horizontal.3", help: "browser.emulation.title",
+                                   filled: true, selected: showEmulationPopover) {
+                    showEmulationPopover.toggle()
+                }
+                .popover(isPresented: $showEmulationPopover, arrowEdge: .bottom) {
+                    if let page = current {
+                        BrowserViewportEmulationPopover(page: page) { req in
+                            Task { await applyConfigure(req) }
+                        }
+                    }
+                }
+                RoundToolbarButton(icon: "ant", help: "browser.devtools.toggle",
+                                   filled: true, selected: showDevTools) {
+                    showDevTools.toggle()
+                }
             }
-            .buttonStyle(HoverHighlightStyle())
-            .disabled(current == nil)
-            .help(Text("browser.annotate"))
-            .accessibilityLabel(Text("browser.annotate"))
+            .disabled(current == nil || !isActive)
 
             Menu {
-                Button("browser.mention_in_chat") {
-                    if let page = current { browser.mention(page, threadID: threadID, host: host, window: window) }
+                Button("capture.title") {
+                    guard let surfaceID else { return }
+                    capturing = true
+                    Task {
+                        defer { capturing = false }
+                        let result: VPSurfaceSnapshotResponse? = await host.call(
+                            .surfaceSnapshot, VPSurfaceSnapshotRequest.with { $0.surfaceID = surfaceID }
+                        )
+                        guard let result else { return }
+                        capture = SurfaceCapture(threadID: threadID, png: result.png)
+                    }
+                }.disabled(current == nil || capturing || !isActive)
+                Button("browser.mention_in_chat", action: mentionCurrentPage)
+                    .disabled(current == nil)
+                Button("browser.find.menu") {
+                    showFindBar = true
                 }
                 .disabled(current == nil)
+                Divider()
+                Menu("browser.zoom.menu") {
+                    Button("browser.zoom.in") { adjustZoom(delta: 0.5) }
+                    Button("browser.zoom.out") { adjustZoom(delta: -0.5) }
+                    Button("browser.zoom.reset") { resetZoom() }
+                }
+                .disabled(current == nil)
+                if let onOpenWithProfile {
+                    Menu("browser.profile.menu") {
+                        let profiles = browser.profiles.isEmpty ? ["default"] : browser.profiles
+                        ForEach(profiles, id: \.self) { profile in
+                            Button {
+                                selectedProfile = profile
+                                onOpenWithProfile("about:blank", profile)
+                            } label: {
+                                let label = profile == "default" ? String(localized: "browser.profile.default") : profile
+                                if (current?.profile.isEmpty != false ? "default" : current?.profile) == profile {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(verbatim: label)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("browser.profile.new.button") {
+                            showNewProfileSheet = true
+                        }
+                    }
+                }
                 Divider()
                 Button("browser.copy_address") {
                     if let url = current?.url, !url.isEmpty { copy(url) }
                 }
                 .disabled(current?.url.isEmpty != false)
                 Button("browser.open_external") {
-                    if let externalURL { NSWorkspace.shared.open(externalURL) }
+                    if let externalURL { SafeExternalOpen.open(externalURL) }
                 }
                 .disabled(externalURL == nil)
+                if host.isConnected, let onOpenIncognito {
+                    Divider()
+                    Button("browser.open_new_incognito") {
+                        onOpenIncognito("about:blank")
+                    }
+                    if !isIncognito, let externalURL {
+                        Button("browser.reopen_incognito") {
+                            onOpenIncognito(externalURL.absoluteString)
+                        }
+                    }
+                }
                 Divider()
                 Button("browser.close_tab", action: onClose)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 13))
-                    .foregroundStyle(VeilTheme.secondaryText)
                     .frame(width: 28, height: 28)
-                    .background(VeilTheme.surface, in: Circle())
                     .contentShape(Circle())
             }
             .menuStyle(.button)
-            .buttonStyle(HoverHighlightStyle())
+            .buttonStyle(RoundToolbarButtonStyle(filled: true))
             .menuIndicator(.hidden)
             .fixedSize()
             .help(Text("browser.more"))
@@ -383,36 +521,69 @@ struct BrowserPanel: View {
         .padding(.vertical, 8)
     }
 
+    private func mentionCurrentPage() {
+        guard let page = current else { return }
+        browser.mention(page, threadID: threadID, host: host, window: window)
+    }
+
     private var addressBar: some View {
         let rawURL = current?.url ?? queuedNavigationURL ?? ""
         let showCenteredHost = !addressFocused && !rawURL.isEmpty && rawURL != "about:blank"
-        return ZStack {
-            TextField(text: $address, prompt: Text("browser.address")) { EmptyView() }
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .foregroundStyle(VeilTheme.primaryText)
-                .focused($addressFocused)
-                .onSubmit { go() }
-                .onExitCommand { addressFocused = false }
-                .opacity(showCenteredHost ? 0.001 : 1)
-
-            if showCenteredHost {
-                Text(verbatim: showFullURL ? rawURL : Self.displayHost(for: rawURL))
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(VeilTheme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: showFullURL ? .leading : .center)
-                    .allowsHitTesting(false)
+        return HStack(spacing: 6) {
+            if isIncognito {
+                let icon = Image(systemName: "eye.slash").font(.system(size: 10.5, weight: .medium))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        icon
+                        Text("browser.incognito").font(.system(size: 11, weight: .medium))
+                    }
+                    .fixedSize()
+                    icon
+                }
+                .foregroundStyle(VeilTheme.secondaryText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(VeilTheme.rowSelected, in: Capsule())
+                .help(Text("browser.incognito.tooltip"))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("browser.incognito"))
             }
+
+            ZStack {
+                TextField(text: $address, prompt: Text("browser.address")) { EmptyView() }
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .focused($addressFocused)
+                    .onSubmit { go() }
+                    .onExitCommand { addressFocused = false }
+                    .opacity(showCenteredHost ? 0.001 : 1)
+
+                if showCenteredHost {
+                    Text(verbatim: showFullURL ? rawURL : Self.displayHost(for: rawURL))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: showFullURL ? .leading : .center)
+                        .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 30)
-        .padding(.horizontal, 12)
+        .padding(.leading, isIncognito ? 6 : 12)
+        .padding(.trailing, 12)
         .background(addressFocused ? VeilTheme.surfaceRaised : VeilTheme.surface, in: Capsule())
         .overlay {
             Capsule()
-                .strokeBorder(addressFocused ? VeilTheme.accent.opacity(0.6) : VeilTheme.border.opacity(0.45), lineWidth: 1)
+                .strokeBorder(
+                    addressFocused
+                        ? VeilTheme.accent.opacity(0.6)
+                        : (isIncognito ? VeilTheme.secondaryText.opacity(0.35) : VeilTheme.border.opacity(0.45)),
+                    lineWidth: 1
+                )
         }
         .contentShape(Capsule())
         .onTapGesture {
@@ -539,7 +710,13 @@ struct BrowserPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let surfaceID, let client = host.surfaceClient {
             let session = browser.session(for: surfaceID, client: client)
-            SurfaceViewer(session: session, agentName: agentName, active: isActive)
+            SurfaceViewer(
+                session: session,
+                agentName: agentName,
+                active: isActive,
+                showEdgeGlow: showEdgeGlow,
+                showAgentCursor: showAgentCursor
+            )
                 .id(surfaceID)
                 .overlay {
                     if current == nil && browser.pendingOpenSurfaces.contains(surfaceID) && session.displayRect == .zero {
@@ -679,6 +856,57 @@ struct BrowserPanel: View {
             }
             await onRefresh()
         }
+    }
+
+    private func performFind(forward: Bool, findNext: Bool) {
+        guard let surfaceID else { return }
+        let query = findQuery
+        let matchCase = findMatchCase
+        Task {
+            let _: VPEmpty? = await browser.call(.surfaceFind, VPSurfaceFindRequest.with {
+                $0.surfaceID = surfaceID
+                $0.query = query
+                $0.forward = forward
+                $0.matchCase = matchCase
+                $0.findNext = findNext
+            }, host: host)
+        }
+    }
+
+    private func closeFindBar() {
+        showFindBar = false
+        findQuery = ""
+        performFind(forward: true, findNext: false)
+    }
+
+    private func adjustZoom(delta: Double) {
+        guard let surfaceID else { return }
+        currentZoom = min(4, max(-3, currentZoom + delta))
+        let nextZoom = currentZoom
+        Task {
+            await applyConfigure(VPSurfaceConfigureRequest.with {
+                $0.surfaceID = surfaceID
+                $0.zoom = nextZoom
+                $0.hasZoom_p = true
+            })
+        }
+    }
+
+    private func resetZoom() {
+        guard let surfaceID else { return }
+        currentZoom = 0
+        Task {
+            await applyConfigure(VPSurfaceConfigureRequest.with {
+                $0.surfaceID = surfaceID
+                $0.zoom = 0
+                $0.hasZoom_p = true
+            })
+        }
+    }
+
+    private func applyConfigure(_ request: VPSurfaceConfigureRequest) async {
+        let _: VPEmpty? = await browser.call(.surfaceConfigure, request, host: host)
+        await onRefresh()
     }
 }
 

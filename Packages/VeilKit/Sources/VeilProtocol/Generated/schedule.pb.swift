@@ -221,6 +221,9 @@ public nonisolated enum VPSchedulePauseReason: SwiftProtobuf.Enum, Swift.CaseIte
   case threadArchived // = 2
   case awaitingUserAction // = 3
   case agentUnavailable // = 4
+
+  /// The user has not written in the chat for a week while the rules kept running (MA-56).
+  case unattended // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -234,6 +237,7 @@ public nonisolated enum VPSchedulePauseReason: SwiftProtobuf.Enum, Swift.CaseIte
     case 2: self = .threadArchived
     case 3: self = .awaitingUserAction
     case 4: self = .agentUnavailable
+    case 5: self = .unattended
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -245,6 +249,7 @@ public nonisolated enum VPSchedulePauseReason: SwiftProtobuf.Enum, Swift.CaseIte
     case .threadArchived: return 2
     case .awaitingUserAction: return 3
     case .agentUnavailable: return 4
+    case .unattended: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -256,6 +261,7 @@ public nonisolated enum VPSchedulePauseReason: SwiftProtobuf.Enum, Swift.CaseIte
     .threadArchived,
     .awaitingUserAction,
     .agentUnavailable,
+    .unattended,
   ]
 
 }
@@ -465,6 +471,13 @@ public nonisolated struct VPScheduledTask: @unchecked Sendable {
     set {_uniqueStorage()._updatedAtMs = newValue}
   }
 
+  /// A rule of a team chat (MA-56): the member whose turn each run starts.
+  /// Empty for an ordinary scheduled task.
+  public var memberID: String {
+    get {_storage._memberID}
+    set {_uniqueStorage()._memberID = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -558,6 +571,12 @@ public nonisolated struct VPScheduleCreateRequest: @unchecked Sendable {
   public var paused: Bool {
     get {_storage._paused}
     set {_uniqueStorage()._paused = newValue}
+  }
+
+  /// Makes the task a rule of the team chat `thread_id` (MA-56).
+  public var memberID: String {
+    get {_storage._memberID}
+    set {_uniqueStorage()._memberID = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -818,7 +837,7 @@ nonisolated extension VPScheduledTaskStatus: SwiftProtobuf._ProtoNameProviding {
 }
 
 nonisolated extension VPSchedulePauseReason: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SCHEDULE_PAUSE_REASON_UNSPECIFIED\0\u{1}SCHEDULE_PAUSE_REASON_USER\0\u{1}SCHEDULE_PAUSE_REASON_THREAD_ARCHIVED\0\u{1}SCHEDULE_PAUSE_REASON_AWAITING_USER_ACTION\0\u{1}SCHEDULE_PAUSE_REASON_AGENT_UNAVAILABLE\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SCHEDULE_PAUSE_REASON_UNSPECIFIED\0\u{1}SCHEDULE_PAUSE_REASON_USER\0\u{1}SCHEDULE_PAUSE_REASON_THREAD_ARCHIVED\0\u{1}SCHEDULE_PAUSE_REASON_AWAITING_USER_ACTION\0\u{1}SCHEDULE_PAUSE_REASON_AGENT_UNAVAILABLE\0\u{1}SCHEDULE_PAUSE_REASON_UNATTENDED\0")
 }
 
 nonisolated extension VPScheduleRunOutcome: SwiftProtobuf._ProtoNameProviding {
@@ -922,7 +941,7 @@ nonisolated extension VPScheduleRule: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ScheduledTask"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}name\0\u{1}instructions\0\u{1}rule\0\u{1}status\0\u{3}pause_reason\0\u{3}thread_id\0\u{3}project_id\0\u{3}workspace_mode\0\u{1}selection\0\u{3}runtime_mode\0\u{3}next_run_at_ms\0\u{3}last_run_at_ms\0\u{3}last_turn_id\0\u{3}last_run_outcome\0\u{3}last_error\0\u{3}run_count\0\u{3}created_at_ms\0\u{3}updated_at_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}name\0\u{1}instructions\0\u{1}rule\0\u{1}status\0\u{3}pause_reason\0\u{3}thread_id\0\u{3}project_id\0\u{3}workspace_mode\0\u{1}selection\0\u{3}runtime_mode\0\u{3}next_run_at_ms\0\u{3}last_run_at_ms\0\u{3}last_turn_id\0\u{3}last_run_outcome\0\u{3}last_error\0\u{3}run_count\0\u{3}created_at_ms\0\u{3}updated_at_ms\0\u{3}member_id\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -944,6 +963,7 @@ nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _runCount: UInt32 = 0
     var _createdAtMs: Int64 = 0
     var _updatedAtMs: Int64 = 0
+    var _memberID: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -973,6 +993,7 @@ nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _runCount = source._runCount
       _createdAtMs = source._createdAtMs
       _updatedAtMs = source._updatedAtMs
+      _memberID = source._memberID
     }
   }
 
@@ -1010,6 +1031,7 @@ nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 17: try { try decoder.decodeSingularUInt32Field(value: &_storage._runCount) }()
         case 18: try { try decoder.decodeSingularInt64Field(value: &_storage._createdAtMs) }()
         case 19: try { try decoder.decodeSingularInt64Field(value: &_storage._updatedAtMs) }()
+        case 20: try { try decoder.decodeSingularStringField(value: &_storage._memberID) }()
         default: break
         }
       }
@@ -1079,6 +1101,9 @@ nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if _storage._updatedAtMs != 0 {
         try visitor.visitSingularInt64Field(value: _storage._updatedAtMs, fieldNumber: 19)
       }
+      if !_storage._memberID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._memberID, fieldNumber: 20)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -1107,6 +1132,7 @@ nonisolated extension VPScheduledTask: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._runCount != rhs_storage._runCount {return false}
         if _storage._createdAtMs != rhs_storage._createdAtMs {return false}
         if _storage._updatedAtMs != rhs_storage._updatedAtMs {return false}
+        if _storage._memberID != rhs_storage._memberID {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -1188,7 +1214,7 @@ nonisolated extension VPScheduleListResponse: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ScheduleCreateRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}instructions\0\u{1}rule\0\u{3}thread_id\0\u{3}project_id\0\u{3}workspace_mode\0\u{1}selection\0\u{3}runtime_mode\0\u{1}paused\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}instructions\0\u{1}rule\0\u{3}thread_id\0\u{3}project_id\0\u{3}workspace_mode\0\u{1}selection\0\u{3}runtime_mode\0\u{1}paused\0\u{3}member_id\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -1200,6 +1226,7 @@ nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProto
     var _selection: VPModelSelection? = nil
     var _runtimeMode: VPRuntimeMode = .unspecified
     var _paused: Bool = false
+    var _memberID: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -1219,6 +1246,7 @@ nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProto
       _selection = source._selection
       _runtimeMode = source._runtimeMode
       _paused = source._paused
+      _memberID = source._memberID
     }
   }
 
@@ -1246,6 +1274,7 @@ nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProto
         case 7: try { try decoder.decodeSingularMessageField(value: &_storage._selection) }()
         case 8: try { try decoder.decodeSingularEnumField(value: &_storage._runtimeMode) }()
         case 9: try { try decoder.decodeSingularBoolField(value: &_storage._paused) }()
+        case 10: try { try decoder.decodeSingularStringField(value: &_storage._memberID) }()
         default: break
         }
       }
@@ -1285,6 +1314,9 @@ nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProto
       if _storage._paused != false {
         try visitor.visitSingularBoolField(value: _storage._paused, fieldNumber: 9)
       }
+      if !_storage._memberID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._memberID, fieldNumber: 10)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -1303,6 +1335,7 @@ nonisolated extension VPScheduleCreateRequest: SwiftProtobuf.Message, SwiftProto
         if _storage._selection != rhs_storage._selection {return false}
         if _storage._runtimeMode != rhs_storage._runtimeMode {return false}
         if _storage._paused != rhs_storage._paused {return false}
+        if _storage._memberID != rhs_storage._memberID {return false}
         return true
       }
       if !storagesAreEqual {return false}

@@ -1,5 +1,5 @@
 /// Stable error codes (§18.3). Clients map them to localized text; the host
-/// never sends sentences. Adding a code is compatible; renaming one is not.
+/// never sends sentences.
 public enum VPErrorCode {
     public static let protocolUnsupportedVersion = "protocol.unsupported_version"
     public static let protocolMalformedFrame = "protocol.malformed_frame"
@@ -20,6 +20,8 @@ public enum VPErrorCode {
     public static let mcpConnection = "mcp.connection_failed"
     public static let libraryConflict = "library.conflict"
 
+    public static let mobileUnavailable = "mobile.unavailable"
+    public static let mobileActionFailed = "mobile.action_failed"
     public static let hostInternal = "host.internal"
     public static let hostShuttingDown = "host.shutting_down"
     public static let connectionClosed = "connection.closed"
@@ -55,7 +57,6 @@ public enum VPErrorCode {
     public static let requestNotFound = "request.not_found"
     public static let requestAlreadyResolved = "request.already_resolved"
     public static let requestUnknownOption = "request.unknown_option"
-    public static let requestSignatureRequired = "request.signature_required"
     public static let requestScopeTooLow = "request.scope_too_low"
 
     public static let itemNotFound = "item.not_found"
@@ -69,7 +70,6 @@ public enum VPErrorCode {
     public static let providerVersionTooLow = "provider.version_too_low"
     public static let providerInstanceNameTaken = "provider.instance_name_taken"
     public static let providerInstanceInUse = "provider.instance_in_use"
-    public static let providerCannotDeleteLast = "provider.cannot_delete_last"
     /// The installed version has known problems; updating is the fix. A
     /// warning on an otherwise runnable agent, not a blocker.
     public static let providerVersionKnownBad = "provider.version_known_bad"
@@ -93,6 +93,9 @@ public enum VPErrorCode {
     public static let setupNotReady = "setup.not_ready"
 
     public static let workspaceGitFailed = "workspace.git_failed"
+    public static let workspaceFolderDenied = "workspace.folder_denied"
+    public static let workspaceFolderTimeout = "workspace.folder_timeout"
+    public static let workspaceFolderUnavailable = "workspace.folder_unavailable"
     public static let workspaceNotGitRepo = "workspace.not_git_repo"
     public static let workspaceWorktreeFailed = "workspace.worktree_failed"
     public static let workspaceNothingToCommit = "workspace.nothing_to_commit"
@@ -101,6 +104,7 @@ public enum VPErrorCode {
     public static let workspaceFileNotFound = "workspace.file_not_found"
     public static let workspaceFileOutsideRoot = "workspace.file_outside_root"
     public static let workspaceFileIsDirectory = "workspace.file_is_directory"
+    public static let workspaceFileNotRegular = "workspace.file_not_regular"
     public static let workspaceFileTooLarge = "workspace.file_too_large"
     public static let workspaceFileConflict = "workspace.file_conflict"
 
@@ -118,6 +122,11 @@ public enum VPErrorCode {
     public static let scheduleNotFound = "schedule.not_found"
     public static let scheduleInvalidRule = "schedule.invalid_rule"
     public static let scheduleLimitReached = "schedule.limit_reached"
+
+    public static let teamMemberNotFound = "team.member_not_found"
+    public static let teamChatNotFound = "team.chat_not_found"
+    public static let teamLimitReached = "team.limit_reached"
+    public static let teamRuleNotFound = "team.rule_not_found"
 }
 
 extension VPVeilError {

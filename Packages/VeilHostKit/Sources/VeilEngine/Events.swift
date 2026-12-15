@@ -23,11 +23,23 @@ public struct TextOp: Codable, Sendable, Equatable {
     public var replace: Bool
 }
 
+public struct MobileControlAuditRecord: Codable, Sendable, Equatable {
+    public var threadID: ThreadID?
+    public var previous: String
+    public var outcome: String
+
+    public init(threadID: ThreadID? = nil, previous: String, outcome: String) {
+        self.threadID = threadID
+        self.previous = previous
+        self.outcome = outcome
+    }
+}
+
 /// The change log. Each event carries the new value of one entity (or an
 /// ordered text operation), so resuming a subscription is "apply every change
 /// after the cursor". Projections remain the source of truth; the log keeps a
-/// bounded window for resume and audit (§6.2). Stored events must stay
-/// decodable across versions: only add optional fields.
+/// bounded window for resume and audit (§6.2). Events decode in the current
+/// format only (§11.4): changing a case changes the stored history.
 public enum EventPayload: Codable, Sendable, Equatable {
     case project(ProjectRecord)
     case projectDeleted(ProjectID)
@@ -42,6 +54,7 @@ public enum EventPayload: Codable, Sendable, Equatable {
     case request(RequestRecord)
     case browserSpace(BrowserSpaceRecord)
     case browserPage(BrowserPageRecord)
+    case mobileControl(MobileControlAuditRecord)
 
     /// Threads whose subscribers care about this event.
     public var threadIDs: [ThreadID] {
@@ -55,6 +68,7 @@ public enum EventPayload: Codable, Sendable, Equatable {
         case let .request(record): record.threadID == record.presentThreadID ? [record.threadID] : [record.threadID, record.presentThreadID]
         case let .browserSpace(record): [record.threadID]
         case let .browserPage(record): record.threadID.map { [$0] } ?? []
+        case let .mobileControl(record): record.threadID.map { [$0] } ?? []
         }
     }
 
@@ -73,6 +87,7 @@ public enum EventPayload: Codable, Sendable, Equatable {
         case .request: "request"
         case .browserSpace: "browser_space"
         case .browserPage: "browser_page"
+        case .mobileControl: "device_control"
         }
     }
 }

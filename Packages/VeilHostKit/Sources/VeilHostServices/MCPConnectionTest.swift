@@ -43,7 +43,7 @@ enum MCPConnectionTest {
         case let .http(address, headers):
             guard let url = URL(string: address) else { throw failure }
             let config = URLSessionConfiguration.ephemeral
-            if Self.isLoopbackHost(url.host) { config.connectionProxyDictionary = [:] }
+            if MCPCompatCatalog.isLoopbackHost(url.host, includeUnspecified: true) { config.connectionProxyDictionary = [:] }
             let session = URLSession(configuration: config, delegate: RejectMCPRedirects(), delegateQueue: nil)
             defer { session.invalidateAndCancel() }
             let deadline = ContinuousClock.now + .seconds(30)
@@ -103,21 +103,6 @@ enum MCPConnectionTest {
             }
             return result
         }
-    }
-
-    private static func isLoopbackHost(_ raw: String?) -> Bool {
-        guard var host = raw?.lowercased() else { return false }
-        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
-        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "0.0.0.0" { return true }
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        var octets: [Int] = []
-        for part in parts {
-            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0 >= "0" && $0 <= "9" }),
-                  let value = Int(part), (0...255).contains(value) else { return false }
-            octets.append(value)
-        }
-        return octets[0] == 127
     }
 
     private static func discover(_ call: (String, JSONValue) async throws -> JSONValue) async throws -> [String] {

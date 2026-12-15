@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
@@ -28,6 +29,7 @@ struct OnboardingView: View {
     @State private var loginItemError = false
     @State private var registeringLoginItem = false
     @State private var showingSetupAll = false
+    @State private var showingHistoryImport = false
 
     private var step: OnboardingStep { OnboardingStep(rawValue: stepRaw) ?? .welcome }
     private var agents: [VPProviderInstance] {
@@ -62,6 +64,10 @@ struct OnboardingView: View {
         .onExitCommand(perform: close)
         .sheet(isPresented: $showingSetupAll) {
             SetupAllSheet(providers: setupAllCandidates)
+        }
+        .sheet(isPresented: $showingHistoryImport) {
+            HistoryImportSheet()
+                .environment(host)
         }
     }
 
@@ -103,6 +109,10 @@ struct OnboardingView: View {
                     case .denied: Button("settings.notifications.open_system") { NotificationSettings.openSystemSettings() }
                     default: Button("onboarding.permissions.allow") { Task { await host.notifier.requestAuthorization() } }.buttonStyle(PrimaryCapsuleStyle())
                     }
+                }
+                permission(icon: "folder", title: "onboarding.permissions.folders", body: "onboarding.permissions.folders.body") {
+                    Button("workspace.permissions.open_settings") { WorkspacePrivacy.openSettings() }
+                        .buttonStyle(SecondaryCapsuleStyle())
                 }
                 if HostLauncher.isBundled {
                     permission(icon: "power", title: "onboarding.permissions.login_item", body: "onboarding.permissions.login_item.body") {
@@ -150,6 +160,11 @@ struct OnboardingView: View {
                             .buttonStyle(SecondaryCapsuleStyle())
                             .disabled(starting)
                     }
+                    Button { showingHistoryImport = true } label: {
+                        Label("onboarding.project.import_history", systemImage: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .disabled(host.connection != .connected)
                 }
                 Text("onboarding.project.example.note").font(.callout).foregroundStyle(VeilTheme.tertiaryText).fixedSize(horizontal: false, vertical: true)
             }
@@ -230,5 +245,12 @@ struct OnboardingView: View {
     private func close() {
         done = true
         dismiss()
+    }
+}
+
+enum WorkspacePrivacy {
+    static func openSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders") else { return }
+        NSWorkspace.shared.open(url)
     }
 }

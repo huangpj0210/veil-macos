@@ -210,7 +210,7 @@ private let instance = InstanceID("pin_01jf3q6z9ve2s8x4tqk5m7c0bd")
                 == ["action": "decline"])
     }
 
-    @Test func attachmentsBecomeLocalImagesAndMentions() throws {
+    @Test func attachmentsBecomeLocalImagesAndTextReferences() throws {
         let input = TurnInput(itemID: ItemID("itm_01jf3q6z9ve2s8x4tqk5m7c0bd"), text: "Look at these", attachments: [
             AttachmentRef(blobID: "ab", fileName: "shot.png", mediaType: "image/png", byteSize: 10, path: "/blobs/ab/shot.png"),
             AttachmentRef(blobID: "", fileName: "Parser.swift", mediaType: "", byteSize: 20, path: "/repo/Sources/Parser.swift"),
@@ -219,12 +219,39 @@ private let instance = InstanceID("pin_01jf3q6z9ve2s8x4tqk5m7c0bd")
         #expect(CodexMapping.input([input]) == .array([
             ["type": "text", "text": "Look at these"],
             ["type": "localImage", "path": "/blobs/ab/shot.png"],
-            ["type": "mention", "name": "Parser.swift", "path": "/repo/Sources/Parser.swift"],
+            ["type": "text", "text": #"{"attachment":{"name":"Parser.swift","path":"/repo/Sources/Parser.swift"}}"#],
         ]))
         let imageOnly = TurnInput(itemID: ItemID("itm_01jf3q6z9ve2s8x4tqk5m7c0be"), text: "",
                                   attachments: [AttachmentRef(blobID: "ab", fileName: "a.png", mediaType: "image/png", byteSize: 1, path: "/b/a.png")])
         #expect(CodexMapping.input([imageOnly]) == .array([["type": "localImage", "path": "/b/a.png"]]))
         #expect(CodexDriver.capabilities.imageInput)
+    }
+
+    @Test func codexCanResolveAnAttachmentOnlyMessageFromUserText() throws {
+        // Codex 0.175.0 drops a standalone mention from the model's input.
+        // Resolve the file using only text surviving the actual JSON wire format.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Application Support/Veil/blobs/" + String(repeating: "a", count: 64))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let name = "报告 \"test\"\n(2).txt"
+        let file = folder.appendingPathComponent(name)
+        let marker = UUID().uuidString
+        try marker.write(to: file, atomically: true, encoding: .utf8)
+        let input = TurnInput(itemID: .make(), text: "", attachments: [
+            .init(blobID: "ab", fileName: name, mediaType: "text/plain", byteSize: UInt64(marker.utf8.count), path: file.path),
+        ])
+        let frames = try #require(JSONValue.parse(CodexMapping.input([input]).serialized()).array)
+        let texts = frames.filter { $0["type"] == "text" }.compactMap { $0["text"]?.string }
+        #expect(texts.count == 1)
+        let text = try #require(texts.first)
+        #expect(!text.contains(marker))
+        #expect(!text.contains("\n"))
+        let reference = try #require(JSONValue.parse(Data(text.utf8))["attachment"])
+        let path = try #require(reference["path"]?.string)
+        #expect(reference["name"]?.string == name)
+        #expect(path == file.path)
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == marker)
     }
 
     @Test func accountMapsPlanUsageIdentityAndRedactsForStorage() throws {

@@ -71,7 +71,12 @@ public struct StartTurnEffect: Codable, Sendable, Equatable {
     /// A compaction turn: the session compacts instead of starting a normal turn.
     public var compaction = false
     /// Owning project ID (nil for scratch threads), used for per-project MCP/Skill overrides.
+    public var readOnlyRole: Bool?
+    public var stageReport: Bool?
     public var projectID: ProjectID? = nil
+    /// The team member this turn belongs to (MA-50). The host reads the
+    /// member's instructions and notes when it performs the effect.
+    public var member: MemberRef? = nil
 
     public init(threadID: ThreadID, turnID: TurnID, sessionID: SessionID, instanceID: InstanceID, driver: String,
                 selection: ModelSelection, runtimeMode: RuntimeMode, workspacePath: String,
@@ -97,10 +102,14 @@ public struct StartTurnEffect: Codable, Sendable, Equatable {
 public struct PrepareWorkspaceEffect: Codable, Sendable, Equatable {
     public var threadID: ThreadID
     public var mode: WorkspaceMode
+    public var parentPath: String?
     public var projectRoot: String?
     /// Target directory for a worktree or a scratch workspace.
     public var path: String?
     public var branch: String?
+    public var baseBranch: String? = nil
+    public var restoreHead: String?
+    public var canonicalPath: String?
 }
 
 public struct CaptureCheckpointEffect: Codable, Sendable, Equatable {
@@ -136,6 +145,8 @@ public struct PreserveWorktreeRecoveryEffect: Codable, Sendable, Equatable {
 public enum Effect: Codable, Sendable, Equatable {
     case prepareWorkspace(PrepareWorkspaceEffect)
     case captureCheckpoint(CaptureCheckpointEffect)
+    case verifyPipeline(ThreadID, ItemID)
+    case summarize(ThreadID, TurnID)
     case preserveWorktreeRecovery(PreserveWorktreeRecoveryEffect)
     case startTurn(StartTurnEffect)
     case steerTurn(sessionID: SessionID, turnID: TurnID, input: TurnInput)
@@ -148,7 +159,7 @@ public enum Effect: Codable, Sendable, Equatable {
     /// not replayed, after a host restart (§6.2).
     public var isProcessBound: Bool {
         switch self {
-        case .startTurn, .steerTurn, .interruptTurn, .deliverDecision, .setRuntimeMode, .closeSession: true
+        case .summarize, .verifyPipeline, .startTurn, .steerTurn, .interruptTurn, .deliverDecision, .setRuntimeMode, .closeSession: true
         case .prepareWorkspace, .captureCheckpoint, .preserveWorktreeRecovery: false
         }
     }

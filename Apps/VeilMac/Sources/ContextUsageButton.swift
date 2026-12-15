@@ -6,6 +6,7 @@ import VeilUI
 /// THR-14. The ring and the popover always describe the same session reading.
 struct ContextUsageButton: View {
     let usage: VPContextUsage
+    var showsTitle = false
     @State private var showing = false
 
     private var tint: Color {
@@ -39,7 +40,18 @@ struct ContextUsageButton: View {
                 } else {
                     Image(systemName: "circle.dashed").font(.system(size: 14))
                 }
-                value.font(.system(size: 12, weight: .medium)).monospacedDigit()
+                if showsTitle {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            Text("composer.context.title")
+                            value
+                        }.fixedSize()
+                        value.fixedSize()
+                    }
+                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                } else {
+                    value.font(.system(size: 12, weight: .medium)).monospacedDigit()
+                }
             }
             .foregroundStyle(showing ? VeilTheme.primaryText : VeilTheme.composerSecondaryText)
             .padding(.horizontal, 7)
@@ -47,7 +59,7 @@ struct ContextUsageButton: View {
             .background(showing ? VeilTheme.rowSelected : Color.clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
-        .fixedSize()
+        .fixedSize(horizontal: !showsTitle, vertical: true)
         .buttonStyle(HoverHighlightStyle())
         .help(Text("composer.context.help"))
         .accessibilityIdentifier("composer.context")

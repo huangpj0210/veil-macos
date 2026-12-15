@@ -2,7 +2,6 @@ import QuartzCore
 import SwiftUI
 import VeilProtocol
 
-#if os(macOS)
 import AppKit
 
 /// The video layer, and a person's pointer and keyboard (§10.9). An input
@@ -244,10 +243,12 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
     override func mouseDragged(with event: NSEvent) { pointer(event, .move, button: 0) }
     override func mouseMoved(with event: NSEvent) { pointer(event, .move, button: 0) }
     override func mouseExited(with event: NSEvent) { pointer(event, .leave, button: 0) }
-    override func rightMouseDown(with event: NSEvent) { pointer(event, .down, button: 2) }
+    override func rightMouseDown(with event: NSEvent) { window?.makeFirstResponder(self); pointer(event, .down, button: 2) }
     override func rightMouseUp(with event: NSEvent) { pointer(event, .up, button: 2) }
-    override func otherMouseDown(with event: NSEvent) { pointer(event, .down, button: 1) }
+    override func rightMouseDragged(with event: NSEvent) { pointer(event, .move, button: 2) }
+    override func otherMouseDown(with event: NSEvent) { window?.makeFirstResponder(self); pointer(event, .down, button: 1) }
     override func otherMouseUp(with event: NSEvent) { pointer(event, .up, button: 1) }
+    override func otherMouseDragged(with event: NSEvent) { pointer(event, .move, button: 1) }
 
     override func scrollWheel(with event: NSEvent) {
         guard let p = point(event) else { return }
@@ -328,6 +329,10 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func keyDown(with event: NSEvent) {
+        if hasMarkedText() {
+            interpretKeyEvents([event])
+            return
+        }
         key(event, down: true)
         interpretKeyEvents([event])
     }
@@ -414,98 +419,3 @@ final class SurfaceInputView: NSView, @preconcurrency NSTextInputClient {
     }
     func characterIndex(for point: NSPoint) -> Int { 0 }
 }
-#else
-import UIKit
-
-/// The video layer with touches mapped to the pointer (SRF-05).
-struct SurfaceVideo: UIViewRepresentable {
-    let session: SurfaceSession
-    let active: Bool
-
-    func makeUIView(context: Context) -> SurfaceTouchView {
-        let view = SurfaceTouchView(session: session)
-        view.setActive(active)
-        return view
-    }
-    func updateUIView(_ view: SurfaceTouchView, context: Context) {
-        view.attach(session)
-        view.setActive(active)
-    }
-}
-
-final class SurfaceTouchView: UIView {
-    private var session: SurfaceSession
-
-    init(session: SurfaceSession) {
-        self.session = session
-        super.init(frame: .zero)
-        clipsToBounds = true
-        wire(session)
-    }
-
-    func setActive(_ active: Bool) {
-        let shouldHide = !active
-        guard isHidden != shouldHide else { return }
-        isHidden = shouldHide
-        if !shouldHide, bounds.size.width > 0, bounds.size.height > 0 {
-            session.containerChanged(bounds.size, scale: Double(traitCollection.displayScale))
-        }
-    }
-
-    func attach(_ next: SurfaceSession) {
-        guard session !== next else { return }
-        session.onEdgeColor = nil
-        session.layer.removeFromSuperlayer()
-        session = next
-        wire(next)
-        next.containerChanged(bounds.size, scale: Double(traitCollection.displayScale))
-    }
-
-    private func wire(_ target: SurfaceSession) {
-        layer.addSublayer(target.layer)
-        updateBackdropColor()
-        target.onEdgeColor = { [weak self] _ in
-            self?.updateBackdropColor()
-        }
-    }
-
-    private func updateBackdropColor() {
-        let color = session.edgeColor ?? VeilTheme.backgroundColor.resolvedColor(with: traitCollection).cgColor
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.backgroundColor = color
-        CATransaction.commit()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        guard !isHidden, bounds.size.width > 0, bounds.size.height > 0 else { return }
-        session.containerChanged(bounds.size, scale: Double(traitCollection.displayScale))
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        guard !isHidden, bounds.size.width > 0, bounds.size.height > 0 else { return }
-        session.containerChanged(bounds.size, scale: Double(traitCollection.displayScale))
-    }
-
-    private func send(_ touches: Set<UITouch>, _ phase: VPPointerPhase) {
-        guard let touch = touches.first, let p = session.normalized(touch.location(in: self)) else { return }
-        session.send(.with {
-            $0.pointer = .with {
-                $0.phase = phase
-                $0.x = Float(p.x)
-                $0.y = Float(p.y)
-                $0.clicks = 1
-            }
-        })
-    }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, .down) }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, .move) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, .up) }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, .up) }
-}
-#endif

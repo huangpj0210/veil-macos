@@ -53,15 +53,80 @@ public struct WorkspaceService: Sendable {
                               remoteURL: remote, hasCommits: head != nil)
     }
 
-    /// `git worktree add -b <branch> <path>` from the project's current HEAD,
-    /// then clones `.env*` and `.worktreeinclude` entries into the new tree.
-    public func createWorktree(projectRoot: String, path: String, branch: String) async throws {
+    /// Lists local and remote branches available as worktree baselines.
+    public func listBranches(in projectRoot: String) async -> (branches: [String], current: String?, defaultBranch: String?) {
+        let info = await inspect(projectRoot)
+        guard info.isRepository else { return ([], nil, nil) }
+        var seen: Set<String> = []
+        var branches: [String] = []
+        if let raw = try? await git.run(["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads", "refs/remotes"], in: projectRoot, readOnly: true) {
+            for line in raw.split(whereSeparator: \.isNewline) {
+                let name = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty,
+                      name != "origin/HEAD",
+                      !name.hasSuffix("/HEAD"),
+                      !name.hasPrefix("veil/"),
+                      !name.hasPrefix("refs/veil/"),
+                      seen.insert(name).inserted else { continue }
+                branches.append(name)
+            }
+        }
+        return (branches, info.currentBranch, info.defaultBranch)
+    }
+
+    /// `git worktree add -b <branch> <path>` from `baseBranch` (or the project's
+    /// current HEAD when omitted), then clones `.env*` and `.worktreeinclude`
+    /// entries into the new tree.
+    public func createWorktree(projectRoot: String, path: String, branch: String, baseBranch: String? = nil) async throws {
         guard !branch.isEmpty, !branch.hasPrefix("-") else {
             throw GitError(step: "worktree", exitCode: 128, detail: "invalid branch")
         }
+        let baseRef: String
+        if let baseBranch, !baseBranch.isEmpty {
+            guard !baseBranch.hasPrefix("-"),
+                  !baseBranch.contains(".."),
+                  !baseBranch.contains(where: { $0.isWhitespace || $0.isNewline }),
+                  await git.value(["rev-parse", "--verify", "--quiet", baseBranch], in: projectRoot) != nil else {
+                throw GitError(step: "worktree", exitCode: 128, detail: "invalid base branch")
+            }
+            baseRef = baseBranch
+        } else {
+            baseRef = "HEAD"
+        }
         try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try await git.run(["worktree", "add", "-b", branch, "--", path, "HEAD"], in: projectRoot)
+        try await git.run(["worktree", "add", "-b", branch, "--", path, baseRef], in: projectRoot)
         _ = try? copyWorktreeExtras(projectRoot: projectRoot, worktreePath: path)
+    }
+
+    /// Fork an isolated task from the parent's current working tree. The
+    /// synthetic snapshot stays hidden, never in the new branch's ancestry.
+    /// Only the child's new worktree is touched. Never re-restore over edits.
+    public func createDelegatedWorktree(parent: String, path: String, branch: String, thread: String) async throws -> String {
+        let ref = "refs/veil/checkpoints/\(thread)/0000-parent"
+        let marker = ref + "-ready"
+        guard !branch.isEmpty, !branch.hasPrefix("-"), !thread.contains("/"), !thread.contains("..") else {
+            throw GitError(step: "worktree", exitCode: 128, detail: "invalid branch")
+        }
+        if FileManager.default.fileExists(atPath: path) {
+            guard await currentBranch(workspace: path) == branch,
+                  let base = await git.value(["rev-parse", "--verify", marker], in: parent) else {
+                throw GitError(step: "worktree", exitCode: 128, detail: "incomplete delegation")
+            }
+            return base
+        }
+        let head = try await git.run(["rev-parse", "--verify", "HEAD"], in: parent).trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapshot = try await captureCheckpoint(workspace: parent, ref: ref, parent: head)
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try await git.run(["-c", "core.hooksPath=/dev/null", "worktree", "add", "-b", branch, "--", path, head], in: parent)
+        // Empty repositories with an initial commit have no "." pathspec.
+        // If the trees match, worktree add has already populated everything.
+        let baseTree = try await git.run(["rev-parse", head + "^{tree}"], in: parent, readOnly: true)
+        let targetTree = try await git.run(["rev-parse", snapshot + "^{tree}"], in: parent, readOnly: true)
+        if baseTree != targetTree {
+            try await git.run(["restore", "--worktree", "--source", snapshot, "--", "."], in: path)
+        }
+        try await git.run(["update-ref", marker, snapshot], in: parent)
+        return snapshot
     }
 
     /// Clones root `.env` / `.env.*` (except `.env.example`), `.worktreeinclude`
@@ -79,7 +144,11 @@ public struct WorkspaceService: Sendable {
             }
         }
         let includeFile = (projectRoot as NSString).appendingPathComponent(".worktreeinclude")
-        if let rawInclude = try? String(contentsOfFile: includeFile, encoding: .utf8) {
+        // The file lives in the workspace, so confirm it is a regular file
+        // before reading: a FIFO would block the read forever.
+        var includeStat = stat()
+        let includeIsRegular = lstat(includeFile, &includeStat) == 0 && (includeStat.st_mode & S_IFMT) == S_IFREG
+        if includeIsRegular, let rawInclude = try? String(contentsOfFile: includeFile, encoding: .utf8) {
             for line in rawInclude.split(whereSeparator: \.isNewline) {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("/") else { continue }
@@ -211,8 +280,11 @@ public struct WorkspaceService: Sendable {
     public func findFiles(workspace: String, query: String, limit: Int) async -> [String] {
         var candidates: [String] = []
         if let root = await git.value(["rev-parse", "--show-toplevel"], in: workspace), PathTools.canonical(root) == PathTools.canonical(workspace) {
-            let listed = await git.value(["ls-files", "--cached", "--others", "--exclude-standard"], in: workspace) ?? ""
-            candidates = listed.split(whereSeparator: \.isNewline).map(String.init)
+            // `-z` is the only unambiguous ls-files format: newline-separated output
+            // still C-quotes control characters and double quotes even with core.quotepath=false.
+            let listed = (try? await git.run(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], in: workspace,
+                                             readOnly: true, timeout: .seconds(20))) ?? ""
+            candidates = listed.split(separator: "\0").map(String.init)
         } else {
             candidates = Self.walk(workspace, depth: 6, limit: 2000)
         }
@@ -229,24 +301,36 @@ public struct WorkspaceService: Sendable {
     }
 
     /// Breadth-first walk for workspaces that are not repositories: files only,
-    /// hidden entries skipped, symlinks not followed.
+    /// hidden directories skipped, symlinks not followed. The scan itself is bounded:
+    /// completion must not enumerate an unbounded home directory on every keystroke.
     private static func walk(_ root: String, depth: Int, limit: Int) -> [String] {
+        let scanLimit = 10_000
         let normalizedRoot = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
         let prefixDrop = normalizedRoot == "/" ? 1 : normalizedRoot.count + 1
         var result: [String] = []
         var queue: [(String, Int)] = [(normalizedRoot, 0)]
+        var queueIndex = 0
+        var scannedEntries = 0
         let fm = FileManager.default
-        while let (dir, level) = queue.first {
-            queue.removeFirst()
+        while queueIndex < queue.count {
+            if Task.isCancelled { return result }
+            let (dir, level) = queue[queueIndex]
+            queueIndex += 1
             guard level <= depth, result.count < limit else { break }
             guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            for entry in entries.sorted() where !entry.hasPrefix(".") {
+            for entry in entries.sorted() {
+                scannedEntries += 1
+                guard scannedEntries <= scanLimit else { return result }
+                if scannedEntries % 64 == 0, Task.isCancelled { return result }
+                let hidden = entry.hasPrefix(".")
+                // `.git` is internals even when it is a worktree pointer file (THR-04).
+                guard entry != ".git" else { continue }
                 let full = (dir as NSString).appendingPathComponent(entry)
                 guard let attributes = try? fm.attributesOfItem(atPath: full),
                       let kind = attributes[.type] as? FileAttributeType else { continue }
                 if kind == .typeSymbolicLink { continue }
                 if kind == .typeDirectory {
-                    guard entry != "node_modules", entry != "DerivedData", (level + 1) <= depth else { continue }
+                    guard !hidden, entry != "node_modules", entry != "DerivedData", (level + 1) <= depth else { continue }
                     queue.append((full, level + 1))
                 } else if kind == .typeRegular {
                     result.append(String(full.dropFirst(prefixDrop)))
@@ -279,38 +363,34 @@ public struct WorkspaceService: Sendable {
     }
 
     public func diffStats(workspace: String, from base: String, to target: String, paths: [String]? = nil) async throws -> DiffStats {
+        try await diffOverview(workspace: workspace, from: base, to: target, paths: paths).stats
+    }
+
+    /// Reuse the same NUL-delimited records for counts and the WS-10 overlap radar.
+    public func diffOverview(workspace: String, from base: String, to target: String,
+                             paths: [String]? = nil) async throws -> (stats: DiffStats, paths: [String]) {
         guard !base.hasPrefix("-"), !target.hasPrefix("-") else {
             throw GitError(step: "diff", exitCode: 128, detail: "invalid revision")
         }
-        if let paths {
-            let unique = Array(Set(paths.filter { !$0.isEmpty })).sorted()
-            guard !unique.isEmpty else { return DiffStats(files: 0, additions: 0, deletions: 0) }
-            var stats = DiffStats(files: 0, additions: 0, deletions: 0)
-            for start in stride(from: 0, to: unique.count, by: 200) {
-                let chunk = Array(unique[start..<min(start + 200, unique.count)])
-                let args = ["diff", "--numstat", "--no-renames", "-z", "--end-of-options", base, target, "--"]
-                    + chunk.map { ":(literal)\($0)" }
-                let output = try await git.run(args, in: workspace, readOnly: true)
-                for record in output.split(separator: "\0") where !record.isEmpty {
-                    let columns = record.split(separator: "\t", maxSplits: 2)
-                    guard columns.count == 3 else { continue }
-                    stats.files += 1
-                    stats.additions += Int(columns[0]) ?? 0
-                    stats.deletions += Int(columns[1]) ?? 0
-                }
-            }
-            return stats
-        }
-        let output = try await git.run(["diff", "--numstat", "--no-renames", "--end-of-options", base, target], in: workspace, readOnly: true)
+        let unique = Array(Set((paths ?? []).filter { !$0.isEmpty })).sorted()
         var stats = DiffStats(files: 0, additions: 0, deletions: 0)
-        for line in output.split(separator: "\n") {
-            let columns = line.split(separator: "\t", maxSplits: 2)
-            guard columns.count == 3 else { continue }
-            stats.files += 1
-            stats.additions += Int(columns[0]) ?? 0
-            stats.deletions += Int(columns[1]) ?? 0
+        var files = [String]()
+        let end = paths == nil ? 1 : unique.count
+        for start in stride(from: 0, to: end, by: 200) {
+            let chunk = unique[start..<min(start + 200, unique.count)]
+            let args = ["diff", "--numstat", "--no-renames", "-z", "--end-of-options", base, target, "--"]
+                + chunk.map { ":(literal)\($0)" }
+            let output = try await git.run(args, in: workspace, readOnly: true)
+            for record in output.split(separator: "\0") where !record.isEmpty {
+                let columns = record.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+                guard columns.count == 3 else { continue }
+                stats.files += 1
+                stats.additions += Int(columns[0]) ?? 0
+                stats.deletions += Int(columns[1]) ?? 0
+                files.append(String(columns[2]))
+            }
         }
-        return stats
+        return (stats, files)
     }
 
     public func worktreeFingerprints(workspace: String) async throws -> [String: FileFingerprint] {

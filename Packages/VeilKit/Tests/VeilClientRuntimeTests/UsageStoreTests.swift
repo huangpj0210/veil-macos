@@ -1,12 +1,13 @@
 import Foundation
 import os
 import Testing
+import VeilTestSupport
 @testable import VeilClientRuntime
 import VeilProtocol
 
 @MainActor
 @Suite struct UsageStoreTests {
-    @Test func initialSyncFetchesOnlyEligibleProvidersAndReSyncWithin5MinutesDoesNotRefetch() async {
+    @Test func initialSyncFetchesOnlyEligibleProvidersAndReSyncWithin5MinutesDoesNotRefetch() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -25,7 +26,7 @@ import VeilProtocol
         let unsupported = makeProvider(id: "pin_unsupported", driver: "pi", accountUsage: false)
 
         store.sync(providers: [p1, p2, synthetic, notReady, unsupported], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
 
         #expect(fetcher.calls.sorted() == ["pin_claude", "pin_codex"])
         #expect(store.records.keys.sorted() == ["pin_claude", "pin_codex"])
@@ -42,7 +43,42 @@ import VeilProtocol
         #expect(fetcher.callCount == 2)
     }
 
-    @Test func periodicTimerRefreshesDueProvidersAfter5MinutesWithoutClearingCache() async {
+    @Test func quotaForecastUsesRefreshHistoryAndDropsItAtAnAuthChange() async throws {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let clock = TestClock(start)
+        let store = UsageStore(now: { clock.now })
+        defer { store.detach() }
+        var provider = makeProvider(id: "pin_1", driver: "codex")
+        let fetch: UsageStore.Fetcher = { _ in
+            let current = clock.now
+            return .with {
+                $0.checkedAtMs = Int64(current.timeIntervalSince1970 * 1000)
+                $0.account.usage = [.with {
+                    $0.windowMinutes = 300
+                    $0.resetsAtMs = Int64((start.timeIntervalSince1970 + 7200) * 1000)
+                    $0.usedPercent = 60 + UInt32(current.timeIntervalSince(start) / 100)
+                }]
+            }
+        }
+        store.sync(providers: [provider], fetcher: fetch)
+        try await waitUntil { !store.isAnyLoading }
+        for _ in 1...3 {
+            clock.advance(by: 300)
+            store.refresh(provider: provider)
+            try await waitUntil { !store.isAnyLoading }
+        }
+        let measured = try #require(store.records[provider.id]?.forecasts(now: clock.now).first)
+        #expect(measured.basis == .observed)
+        #expect(measured.ratePerHour == 36)
+        provider.authMode = .apiKey
+        clock.advance(by: 300)
+        store.refreshAll([provider])
+        #expect(store.records[provider.id]?.response == nil)
+        try await waitUntil { !store.isAnyLoading }
+        #expect(store.records[provider.id]?.forecasts(now: clock.now).first?.basis == .cycleEstimate)
+    }
+
+    @Test func periodicTimerRefreshesDueProvidersAfter5MinutesWithoutClearingCache() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -56,8 +92,8 @@ import VeilProtocol
 
         let p1 = makeProvider(id: "pin_1", driver: "codex")
         store.sync(providers: [p1], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         let initialResponse = store.records["pin_1"]?.response
         #expect(initialResponse != nil)
@@ -68,20 +104,20 @@ import VeilProtocol
         clock.advance(by: 300)
         sleeper.fireNext()
 
-        await waitUntil { fetcher.callCount == 2 && store.records["pin_1"]?.loading == true }
+        try await waitUntil { fetcher.callCount == 2 && store.records["pin_1"]?.loading == true }
         #expect(store.records["pin_1"]?.response == initialResponse)
 
         fetcher.completeHeld(with: makeResponse(usedPercent: 42, checkedAtMs: 2_000_000))
-        await waitUntil { store.records["pin_1"]?.loading == false }
+        try await waitUntil { store.records["pin_1"]?.loading == false }
         #expect(store.records["pin_1"]?.response?.account.usage.first?.usedPercent == 42)
         #expect(store.records["pin_1"]?.fetchedAt == clock.now)
 
         // Next 5-minute sleep is scheduled.
-        await waitUntil { sleeper.requestedDelays.count == 2 }
+        try await waitUntil { sleeper.requestedDelays.count == 2 }
         #expect(sleeper.requestedDelays.last == 300)
     }
 
-    @Test func manualRefreshAllResetsScheduleWithoutDuplicateAtOldMark() async {
+    @Test func manualRefreshAllResetsScheduleWithoutDuplicateAtOldMark() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -96,14 +132,14 @@ import VeilProtocol
         let p1 = makeProvider(id: "pin_1", driver: "codex")
         let p2 = makeProvider(id: "pin_2", driver: "claude")
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         // At t = 180s, user manually clicks Refresh All.
         clock.advance(by: 180)
         store.refreshAll([p1, p2])
-        await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         // Old timer was cancelled and new one targets t = 480s (delay 300s from t = 180s).
         #expect(sleeper.cancelledCount >= 1)
@@ -118,10 +154,10 @@ import VeilProtocol
         // Reaching t = 480s (300s after manual refresh) triggers auto-refresh.
         clock.advance(by: 180)
         sleeper.fireNext()
-        await waitUntil { fetcher.callCount == 6 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 6 && !store.isAnyLoading }
     }
 
-    @Test func singleProviderManualRefreshOnlyPostponesThatProvider() async {
+    @Test func singleProviderManualRefreshOnlyPostponesThatProvider() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -136,14 +172,14 @@ import VeilProtocol
         let p1 = makeProvider(id: "pin_1", driver: "codex")
         let p2 = makeProvider(id: "pin_2", driver: "claude")
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         // At t = 180s, user refreshes only p1.
         clock.advance(by: 180)
         store.refresh(provider: p1)
-        await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         // Earliest due is still p2 at t = 300s, so the existing timer stays undisturbed.
         #expect(sleeper.requestedDelays == [300])
@@ -152,15 +188,15 @@ import VeilProtocol
         // At t = 300s, only p2 refreshes.
         clock.advance(by: 120)
         sleeper.fireNext()
-        await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         #expect(fetcher.calls.last == "pin_2")
         // Next due is p1 at t = 480s (remaining 180s from t = 300s).
         #expect(sleeper.requestedDelays.last == 180)
     }
 
-    @Test func authModeChangeRefreshesImmediatelyAndRemovedOrUnreadyProviderIsPruned() async {
+    @Test func authModeChangeRefreshesImmediatelyAndRemovedOrUnreadyProviderIsPruned() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -175,28 +211,32 @@ import VeilProtocol
         var p1 = makeProvider(id: "pin_1", driver: "codex", authMode: .vendorCli)
         let p2 = makeProvider(id: "pin_2", driver: "claude")
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        #expect(store.record(for: p1)?.response != nil)
 
         // Switching authMode on p1 triggers immediate refresh for p1 only.
         clock.advance(by: 30)
         p1.authMode = .apiKey
+        // The UI must stop displaying the old account before the next sync.
+        #expect(store.record(for: p1) == nil)
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
         #expect(fetcher.calls.last == "pin_1")
-        #expect(store.records["pin_1"]?.authMode == .apiKey)
+        #expect(store.record(for: p1)?.authMode == .apiKey)
 
         // Making p2 not ready prunes its record.
         let p2NotReady = makeProvider(id: "pin_2", driver: "claude", state: .notLoggedIn)
+        #expect(store.record(for: p2NotReady) == nil)
         store.sync(providers: [p1, p2NotReady], fetcher: fetcher.fetch)
         #expect(store.records["pin_2"] == nil)
 
         // Re-adding p2 as ready fetches p2 once.
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
         #expect(fetcher.calls.last == "pin_2")
     }
 
-    @Test func detachStopsTimerAndCancelsInFlightWhilePreservingFreshCacheAcrossReconnect() async {
+    @Test func detachStopsTimerAndCancelsInFlightWhilePreservingFreshCacheAcrossReconnect() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -211,13 +251,13 @@ import VeilProtocol
         let p1 = makeProvider(id: "pin_1", driver: "codex")
         let p2 = makeProvider(id: "pin_2", driver: "claude")
         store.sync(providers: [p1], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         // Start a fetch for p2 and hold it in flight, then detach.
         fetcher.holdNext = true
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && store.records["pin_2"]?.loading == true }
+        try await waitUntil { fetcher.callCount == 2 && store.records["pin_2"]?.loading == true }
 
         store.detach()
         #expect(store.records["pin_1"] != nil)
@@ -229,17 +269,17 @@ import VeilProtocol
         fetcher.holdNext = false
         clock.advance(by: 60)
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 3 && !store.isAnyLoading }
         #expect(fetcher.calls.last == "pin_2")
 
         // Detach and reconnect after > 5 minutes: stale records refresh.
         store.detach()
         clock.advance(by: 301)
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 5 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 5 && !store.isAnyLoading }
     }
 
-    @Test func errorMappingDoesNotRetryLoopOnSyncAndRetriesOnNextTick() async {
+    @Test func errorMappingDoesNotRetryLoopOnSyncAndRetriesOnNextTick() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -257,8 +297,8 @@ import VeilProtocol
         fetcher.errorsByID["pin_net"] = VPRemoteError(code: VPErrorCode.hostInternal)
 
         store.sync(providers: [p1, p2], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
-        await waitUntil { sleeper.pendingCount == 1 }
+        try await waitUntil { fetcher.callCount == 2 && !store.isAnyLoading }
+        try await waitUntil { sleeper.pendingCount == 1 }
 
         #expect(store.records["pin_auth"]?.failure == .notLoggedIn)
         #expect(store.records["pin_net"]?.failure == .failed)
@@ -273,7 +313,7 @@ import VeilProtocol
         fetcher.errorsByID.removeAll()
         clock.advance(by: 270)
         sleeper.fireNext()
-        await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 4 && !store.isAnyLoading }
         #expect(store.records["pin_auth"]?.failure == nil)
         #expect(store.records["pin_net"]?.failure == nil)
         #expect(store.records["pin_auth"]?.response != nil)
@@ -495,7 +535,7 @@ import VeilProtocol
         #expect(overview.errorCount == 1)
     }
 
-    @Test func refreshingNotLoggedInRecordPreservesFailureUntilSuccess() async {
+    @Test func refreshingNotLoggedInRecordPreservesFailureUntilSuccess() async throws {
         let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
         let sleeper = TestSleeper()
         let fetcher = TestFetcher()
@@ -511,7 +551,7 @@ import VeilProtocol
         fetcher.errorsByID["pin_unauth"] = VPRemoteError(code: VPErrorCode.providerNotLoggedIn)
 
         store.sync(providers: [provider], fetcher: fetcher.fetch)
-        await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
+        try await waitUntil { fetcher.callCount == 1 && !store.isAnyLoading }
         #expect(store.records["pin_unauth"]?.failure == .notLoggedIn)
 
         fetcher.errorsByID.removeAll()
@@ -519,11 +559,11 @@ import VeilProtocol
         clock.advance(by: 60)
         store.refreshAll([provider])
 
-        await waitUntil { fetcher.callCount == 2 && store.records["pin_unauth"]?.loading == true }
+        try await waitUntil { fetcher.callCount == 2 && store.records["pin_unauth"]?.loading == true }
         #expect(store.records["pin_unauth"]?.failure == .notLoggedIn)
 
         fetcher.completeHeld(with: makeResponse(usedPercent: 25, checkedAtMs: 2_000_000))
-        await waitUntil { store.records["pin_unauth"]?.loading == false }
+        try await waitUntil { store.records["pin_unauth"]?.loading == false }
         #expect(store.records["pin_unauth"]?.failure == nil)
         #expect(store.records["pin_unauth"]?.response?.account.usage.first?.usedPercent == 25)
     }
@@ -561,21 +601,6 @@ import VeilProtocol
                     $0.windowMinutes = 10_080
                 }]
             }
-        }
-    }
-
-    private func waitUntil(
-        timeout: Duration = .seconds(2),
-        condition: @escaping @MainActor () -> Bool
-    ) async {
-        let deadline = ContinuousClock.now + timeout
-        while !condition() {
-            if ContinuousClock.now >= deadline {
-                Issue.record("Timed out waiting for condition")
-                return
-            }
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(2))
         }
     }
 }

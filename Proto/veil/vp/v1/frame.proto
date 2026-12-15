@@ -1,8 +1,9 @@
 // Veil Protocol (VP) v1 — framing and primitives. Architecture §11.
 //
-// Compatibility rules (§11.4): within a major version only add fields, ops and
-// enum values; never change existing semantics. Unknown fields are ignored and
-// unknown enum values are treated as "unknown", never as decode failures.
+// Version rule (§11.4): the host and its clients are built from the same
+// source and must speak exactly the same schema. The handshake compares a
+// fingerprint of the schema and the operation table and refuses any mismatch;
+// there are no downgrade or compatibility paths.
 syntax = "proto3";
 
 package veil.vp.v1;
@@ -36,36 +37,25 @@ enum PeerKind {
   PEER_KIND_UNSPECIFIED = 0;
   PEER_KIND_HOST = 1;
   PEER_KIND_MAC_APP = 2;
-  PEER_KIND_IOS_APP = 3;
+  reserved 3;
   PEER_KIND_CLI = 4;
 }
 
-// Device scope (§12.4). Ordered: a higher value includes the lower ones.
-enum Scope {
-  SCOPE_UNSPECIFIED = 0;
-  SCOPE_READ_ONLY = 1;
-  SCOPE_APPROVE = 2;
-  SCOPE_FULL = 3;
-}
-
 // First frame in each direction. The client speaks first; the host answers
-// with its own Hello. A successful handshake grants nothing by itself: every
-// call is authorized individually against `scope` (§11.3).
+// with its own Hello. Only local processes of the same user reach the socket
+// (§12.2), so a completed handshake is the whole authorization.
 message Hello {
   ProtocolVersion version = 1;
   PeerKind kind = 2;
   string app_version = 3;
-  repeated string capabilities = 4;
+  reserved 4, 6, 7, 8;
   // Host → client only.
   string host_id = 5;
-  ProtocolVersion min_client_version = 6;
-  Scope scope = 7;
-  // Host → client only: set when the client is older than `min_client_version`.
-  // The connection stays up with read-only access plus an upgrade prompt.
-  bool upgrade_required = 8;
   VeilError error = 9;
   // Opaque per-client-install identifier, used for presence and drafts.
   string client_instance_id = 10;
+  // `VPProtocol.schemaFingerprint`: both sides must send the same value.
+  string schema_fingerprint = 11;
 }
 
 // One-shot call. Mutating ops carry `command_id`, the idempotency key; a retry

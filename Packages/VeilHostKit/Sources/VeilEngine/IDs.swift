@@ -41,7 +41,6 @@ public enum CommandIDKind: IDKind { public static let prefix = "cmd" }
 public enum EffectIDKind: IDKind { public static let prefix = "eff" }
 public enum InstanceIDKind: IDKind { public static let prefix = "pin" }
 public enum SessionIDKind: IDKind { public static let prefix = "ses" }
-public enum DeviceIDKind: IDKind { public static let prefix = "dev" }
 
 public typealias ProjectID = EntityID<ProjectIDKind>
 public typealias ThreadID = EntityID<ThreadIDKind>
@@ -52,7 +51,6 @@ public typealias CommandID = EntityID<CommandIDKind>
 public typealias EffectID = EntityID<EffectIDKind>
 public typealias InstanceID = EntityID<InstanceIDKind>
 public typealias SessionID = EntityID<SessionIDKind>
-public typealias DeviceID = EntityID<DeviceIDKind>
 
 /// Mints ids deterministically from a command, so `decide` stays a pure
 /// function: the same envelope always yields the same ids.

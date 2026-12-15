@@ -12,6 +12,8 @@ struct LeftPane: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let columns: WorkspaceColumns
 
+    private var inDirectory: Bool { window.route.isChats || window.route == .members }
+
     var body: some View {
         @Bindable var window = window
         let showsList = window.showsSidebarList
@@ -33,7 +35,7 @@ struct LeftPane: View {
             } else {
                 WindowDragArea()
                     .frame(height: chrome.barHeight)
-                    .background(VeilTheme.background)
+                    .background(inDirectory ? VeilTheme.chatSidebar : VeilTheme.background)
             }
 
             HStack(alignment: .top, spacing: 0) {
@@ -43,7 +45,7 @@ struct LeftPane: View {
                     SidebarList()
                 }
             }
-            .background(VeilTheme.sidebar)
+            .background(inDirectory ? VeilTheme.chatSidebar : VeilTheme.sidebar)
         }
         .frame(width: VeilTheme.Metrics.railWidth + (showsList ? columns.sidebarWidth : 0))
         .clipped()
@@ -77,6 +79,21 @@ struct Rail: View {
             RailButton(systemImage: window.route.isConversation ? "house.fill" : "house", help: "rail.threads", selected: window.route.isConversation) {
                 window.showConversations()
             }
+            if host.isConnected {
+                RailButton(systemImage: "bubble.left", help: "team.chats", selected: window.route.isChats,
+                           badge: host.team.model.chatsByID.values.contains { chat in
+                               !chat.muted && host.shell.threads[chat.id].map {
+                                   TeamPlan.hasUnread($0, lastSeenAtMs: TeamSeen.shared.lastSeen(chat.id))
+                               } == true
+                           }) {
+                    window.go(.chats(chatID: window.lastChatID))
+                }
+                .accessibilityIdentifier("rail.chats")
+                RailButton(systemImage: "person", help: "team.section.members", selected: window.route == .members) {
+                    window.go(.members)
+                }
+                .accessibilityIdentifier("rail.members")
+            }
             RailButton(systemImage: "rectangle.split.3x1", help: "rail.board", selected: window.route == .board) {
                 window.go(.board)
             }
@@ -97,7 +114,7 @@ struct Rail: View {
             }
             .accessibilityIdentifier("rail.usage")
             ForEach(AgentLibrarySection.allCases, id: \.self) { section in
-                RailButton(systemImage: section.icon, help: section.title, selected: window.route == .library(section)) {
+                RailButton(image: section.icon, help: section.title, selected: window.route == .library(section)) {
                     window.go(.library(section))
                 }
                 .accessibilityIdentifier("rail.\(section.rawValue)")
@@ -155,13 +172,16 @@ struct RailButton: View {
         self.init(image: Image(systemName: systemImage), help: help, selected: selected, badge: badge, action: action)
     }
 
+    @Environment(WindowModel.self) private var window
+    private var chatDestination: Bool { window.route.isChats || window.route == .members }
+
     var body: some View {
         Button(action: action) {
             image
                 .font(.system(size: 17))
                 .frame(width: 36, height: 36)
-                .foregroundStyle(selected ? VeilTheme.primaryText : VeilTheme.secondaryText)
-                .background(selected ? VeilTheme.rowSelected : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .foregroundStyle(selected ? (chatDestination ? VeilTheme.chatAccent : VeilTheme.primaryText) : VeilTheme.secondaryText)
+                .background(selected ? (chatDestination ? VeilTheme.chatSelected : VeilTheme.rowSelected) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(alignment: .topTrailing) {
                     if badge { Circle().fill(VeilTheme.badge).frame(width: 7, height: 7).offset(x: -5, y: 5) }
                 }
@@ -241,6 +261,8 @@ struct SidebarList: View {
     @Environment(WindowModel.self) private var window
     @State private var searching = false
     @State private var query = ""
+    @State private var hits = [String: VPThreadSearchMatch]()
+    @State private var matchedQuery = ""
     @State private var deletingProject: VPProject?
     @State private var renamingProject: ProjectSheetItem?
     @FocusState private var searchFocused: Bool
@@ -256,7 +278,7 @@ struct SidebarList: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             if searching {
-                TextField(String(localized: "sidebar.search.placeholder"), text: $query)
+                TextField(host.isConnected ? String(localized: "sidebar.search.all") : String(localized: "sidebar.search.placeholder"), text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 10)
@@ -267,12 +289,26 @@ struct SidebarList: View {
                     .focused($searchFocused)
                     .onAppear { searchFocused = true }
                     .onExitCommand { closeSearch() }
+                    .task(id: "\(host.isConnected)|\(query)") {
+                        let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard host.isConnected, !key.isEmpty, key.utf8.count <= 512 else {
+                            hits = [:]
+                            matchedQuery = ""
+                            return
+                        }
+                        do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+                        let response: VPThreadSearchResponse? = await host.call(.threadSearch, VPThreadSearchRequest.with { $0.query = key })
+                        guard !Task.isCancelled else { return }
+                        hits = Dictionary((response?.matches ?? []).map { ($0.thread.id, $0) }, uniquingKeysWith: { a, _ in a })
+                        matchedQuery = key
+                    }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if filter != .all || !query.trimmingCharacters(in: .whitespaces).isEmpty {
                         filteredThreads(plan)
                     } else {
+                        GettingStarted()
                         if !host.schedules.allTasks.isEmpty {
                             SidebarActionRow(
                                 systemImage: "calendar.badge.clock",
@@ -286,6 +322,7 @@ struct SidebarList: View {
                         needsYouSection(plan)
                         projectsSection(plan)
                         recentSection(plan)
+                        SidebarClosedThreadsSection()
                     }
                 }
                 .padding(.horizontal, 8)
@@ -337,7 +374,7 @@ struct SidebarList: View {
 
     /// Installs Veil can update by itself, counted by unique driver (ONB-05, story S12).
     private var updatesAvailable: Int {
-        Set(host.shell.providers.values.filter { $0.state == .updateAvailable && !$0.isSynthetic }.map(\.driver)).count
+        Set(host.shell.providers.values.filter { (!$0.availableVersion.isEmpty || $0.state == .updateAvailable) && !$0.isSynthetic }.map(\.driver)).count
     }
 
     private var header: some View {
@@ -395,7 +432,17 @@ struct SidebarList: View {
             Text("sidebar.recent.no_match").font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
                 .padding(.horizontal, 10).padding(.vertical, 4)
         }
-        ForEach(plan.visible, id: \.id) { thread in SidebarThreadRow(threadID: thread.id, indent: 0) }
+        ForEach(plan.visible, id: \.id) { thread in
+            SidebarThreadRow(threadID: thread.id, indent: 0, fallback: thread)
+            if let match = currentHits[thread.id], !match.excerpt.isEmpty {
+                Button { window.go(.thread(thread.id)) } label: {
+                    Text(verbatim: HiddenControlVisuals.visualize(match.excerpt))
+                        .font(.caption).lineLimit(2).multilineTextAlignment(.leading)
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 36).padding(.trailing, 10).padding(.bottom, 5)
+                }.buttonStyle(.plain)
+            }
+        }
     }
 
     @ViewBuilder private func needsYouSection(_ plan: SidebarPlan) -> some View {
@@ -465,9 +512,15 @@ struct SidebarList: View {
 
     // MARK: Helpers
 
+    private var currentHits: [String: VPThreadSearchMatch] {
+        searching && !matchedQuery.isEmpty && matchedQuery == query.trimmingCharacters(in: .whitespacesAndNewlines) ? hits : [:]
+    }
+
     private var sidebarPlan: SidebarPlan {
-        SidebarPlan(threads: Array(host.shell.threads.values), projects: Array(host.shell.projects.values),
-                    query: query, filter: filter, expandedProjects: expandedProjects) { VeilLabels.title($0) }
+        var rows = host.shell.threads
+        for (id, hit) in currentHits where rows[id] == nil { rows[id] = hit.thread }
+        return SidebarPlan(threads: Array(rows.values), projects: Array(host.shell.projects.values),
+                    query: query, filter: filter, expandedProjects: expandedProjects, searchMatches: Set(currentHits.keys)) { VeilLabels.title($0) }
     }
 
     private var expandedProjects: Set<String> { Set(expandedRaw.split(separator: ",").map(String.init)) }
@@ -658,14 +711,16 @@ struct SidebarThreadRow: View {
     @Environment(WindowModel.self) private var window
     let threadID: String
     let indent: CGFloat
+    var fallback: VPThreadSummary? = nil
     @State private var hovering = false
+    @State private var dropTargeted = false
 
     private var selected: Bool { window.selectedThread == threadID }
 
     var body: some View {
         // A lazy row can move from its project to Needs You on the same update.
         // Observe its current summary even when SwiftUI reuses the row by ID.
-        if let thread = host.shell.threads[threadID] {
+        if let thread = host.shell.threads[threadID] ?? fallback {
             row(for: thread)
         }
     }
@@ -698,6 +753,23 @@ struct SidebarThreadRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: VeilTheme.Metrics.rowRadius, style: .continuous)
+                    .strokeBorder(VeilTheme.accent, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            ComposerDropHelper.handleDrop(
+                providers: providers,
+                onFiles: { urls in
+                    host.enqueueDroppedURLs(urls, for: thread.id)
+                    window.go(.thread(thread.id))
+                },
+                onImageData: { _ in }
+            )
+        }
         .help(Text(verbatim: "\(VeilLabels.title(thread)) · \(VeilLabels.status(thread.status))"))
         .contextMenu { ThreadActions(thread: thread) }
     }
@@ -720,7 +792,7 @@ struct ThreadIndicator: View {
                 Circle().fill(VeilTheme.danger).frame(width: 6, height: 6)
             case .cannotRun, .interrupted, .waitingApproval, .waitingAnswer, .waitingGate:
                 Circle().fill(VeilTheme.warning).frame(width: 6, height: 6)
-            case .needsReview, .waitingHandback:
+            case .waitingHandback:
                 Circle().fill(VeilTheme.badge).frame(width: 6, height: 6)
             default:
                 EmptyView()
@@ -747,28 +819,41 @@ struct ThreadActions: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
     let thread: VPThreadSummary
+    /// A team chat cannot be forked, scheduled or promoted; the chats page manages it.
+    var chat = false
 
     var body: some View {
         Button(thread.pinned ? "thread.action.unpin" : "thread.action.pin") {
-            Task { await host.setLifecycle(thread: thread.id, pinned: !thread.pinned) }
+            Task { await host.setLifecycle(thread: thread.id, pinned: !thread.pinned, fallbackSummary: thread) }
         }
-        Button("thread.action.done") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .done) } }
-        Button("thread.action.later") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .later) } }
-        Button("thread.action.fork") {
-            Task {
-                if let newID = await host.forkThread(sourceThreadID: thread.id), !newID.isEmpty {
-                    window.go(.thread(newID))
-                }
+        if thread.lifecycle != .active {
+            Button("thread.action.reopen") {
+                Task { await host.setLifecycle(thread: thread.id, lifecycle: .active, fallbackSummary: thread) }
             }
         }
-        Button("thread.action.schedule") {
-            window.scheduledTaskEditor = .create(
-                threadID: thread.id,
-                projectID: thread.projectID.isEmpty ? nil : thread.projectID,
-                presetName: thread.title
-            )
+        if thread.lifecycle != .done {
+            Button("thread.action.done") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .done, fallbackSummary: thread) } }
         }
-        if thread.workspaceMode == .scratch, thread.projectID.isEmpty, !thread.workspacePath.isEmpty {
+        if thread.lifecycle != .later {
+            Button("thread.action.later") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .later, fallbackSummary: thread) } }
+        }
+        if !chat {
+            Button("thread.action.fork") {
+                Task {
+                    if let newID = await host.forkThread(sourceThreadID: thread.id), !newID.isEmpty {
+                        window.go(.thread(newID))
+                    }
+                }
+            }
+            Button("thread.action.schedule") {
+                window.scheduledTaskEditor = .create(
+                    threadID: thread.id,
+                    projectID: thread.projectID.isEmpty ? nil : thread.projectID,
+                    presetName: thread.title
+                )
+            }
+        }
+        if !chat, thread.workspaceMode == .scratch, thread.projectID.isEmpty, !thread.workspacePath.isEmpty {
             Button("thread.action.promote") { Task { await host.promote(thread: thread.id) } }
         }
         Divider()
@@ -779,8 +864,10 @@ struct ThreadActions: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(thread.id, forType: .string)
         }
-        Divider()
-        Button("thread.action.archive") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .archived) } }
+        if thread.lifecycle != .archived {
+            Divider()
+            Button("thread.action.archive") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .archived, fallbackSummary: thread) } }
+        }
     }
 }
 

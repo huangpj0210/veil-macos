@@ -50,6 +50,7 @@ var development = false
 #endif
 var replayScript: ReplayScript?
 var replayPace: Duration = .milliseconds(25)
+var replayAgents = 1
 var browserApp: String?
 while let argument = arguments.popFirst() {
     switch argument {
@@ -77,6 +78,14 @@ while let argument = arguments.popFirst() {
             exit(64)
         }
         browserApp = value
+    // Development: further replay agents ("replay2", "replay3", …), so a team can
+    // be filled and shown without any subscription. Each plays the same script.
+    case "--replay-agents":
+        guard let value = arguments.popFirst(), let count = Int(value), (1...8).contains(count) else {
+            FileHandle.standardError.write(Data("veild: --replay-agents needs a count from 1 to 8\n".utf8))
+            exit(64)
+        }
+        replayAgents = count
     // Development: the replay agent plays this JSON script instead of its default turn.
     case "--replay-script":
         guard let path = arguments.popFirst(), let data = FileManager.default.contents(atPath: path),
@@ -88,7 +97,7 @@ while let argument = arguments.popFirst() {
         replayScript = script
     case "--replay-pace-ms":
         guard let value = arguments.popFirst(), let ms = Int(value), ms >= 0 else {
-            FileHandle.standardError.write(Data("usage: veild [--data-dir PATH] [--socket PATH] [--no-login-shell] [--trace] [--replay-script PATH] [--replay-pace-ms N] [--browser PATH]\n".utf8))
+            FileHandle.standardError.write(Data("usage: veild [--data-dir PATH] [--socket PATH] [--no-login-shell] [--trace] [--replay-script PATH] [--replay-pace-ms N] [--replay-agents N] [--browser PATH]\n".utf8))
             exit(64)
         }
         replayPace = .milliseconds(ms)
@@ -96,12 +105,13 @@ while let argument = arguments.popFirst() {
         print(appVersion)
         exit(0)
     default:
-        FileHandle.standardError.write(Data("usage: veild [--data-dir PATH] [--socket PATH] [--no-login-shell] [--trace] [--replay-script PATH] [--replay-pace-ms N] [--browser PATH]\n".utf8))
+        FileHandle.standardError.write(Data("usage: veild [--data-dir PATH] [--socket PATH] [--no-login-shell] [--trace] [--replay-script PATH] [--replay-pace-ms N] [--replay-agents N] [--browser PATH]\n".utf8))
         exit(64)
     }
 }
 
-var configuration = VeilHost.Configuration.standard(appVersion: appVersion, drivers: DriverRegistry.builtInDrivers() + [ReplayDriver(script: replayScript, pace: replayPace)])
+var configuration = VeilHost.Configuration.standard(appVersion: appVersion, drivers: DriverRegistry.builtInDrivers()
+    + (0..<replayAgents).map { ReplayDriver(script: replayScript, pace: replayPace, kind: $0 == 0 ? "replay" : "replay\($0 + 1)") })
 if let dataDirectory {
     // A separate data directory is a fully separate host: keep its worktrees
     // and scratch folders inside it, away from the real `~/.veil`.

@@ -35,6 +35,7 @@ final class OpenCodeSession: ProviderSession, @unchecked Sendable {
         var usage = Usage()
         var lastStepFinish: JSONValue?
         var interrupted = false
+        var retryOpen = false
         var contextOverflowError: JSONValue?
         var admissionAccepted = false
         var admissionMessageObserved = false
@@ -644,7 +645,28 @@ final class OpenCodeSession: ProviderSession, @unchecked Sendable {
         }
     }
 
+    func deliverDecision(requestID: RequestID, nativeRequestID: String, kind: RequestKind,
+                         decision: RequestDecision) async throws -> DecisionDelivery {
+        do {
+            let reply = try await postDecision(nativeRequestID: nativeRequestID, decision: decision)
+            switch reply {
+            case .bool(true): return .confirmed
+            case .bool(false): return .failed
+            default: return .sent
+            }
+        } catch let error as OpenCodeHTTPError {
+            guard let status = error.status, (400..<500).contains(status), status != 408 else { return .uncertain }
+            return .failed
+        } catch let failure as ProviderFailure where failure.error.code == VPErrorCode.requestNotFound {
+            return .failed
+        }
+    }
+
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
+        _ = try await postDecision(nativeRequestID: nativeRequestID, decision: decision)
+    }
+
+    private func postDecision(nativeRequestID: String, decision: RequestDecision) async throws -> JSONValue {
         let pending = state.withLock { state -> PendingRequest? in
             state.pendingRequests.removeValue(forKey: nativeRequestID)
         }
@@ -655,17 +677,16 @@ final class OpenCodeSession: ProviderSession, @unchecked Sendable {
 
         if pending.isQuestion {
             if decision.kind == .decline || decision.kind == .declineForSession || decision.kind == .cancel {
-                _ = try await client.json(method: "POST", path: "/question/\(nativeRequestID)/reject", timeout: 10)
+                return try await client.json(method: "POST", path: "/question/\(nativeRequestID)/reject", timeout: 10)
             } else {
                 let answers = OpenCodeMapping.questionAnswers(questionIDs: pending.questionIDs, decision: decision)
                 let body: JSONValue = ["answers": .array(answers.map { .array($0.map(JSONValue.string)) })]
-                _ = try await client.json(method: "POST", path: "/question/\(nativeRequestID)/reply", body: body, timeout: 10)
+                return try await client.json(method: "POST", path: "/question/\(nativeRequestID)/reply", body: body, timeout: 10)
             }
-            return
         }
 
         let body = OpenCodeMapping.permissionReply(decision: decision)
-        _ = try await client.json(method: "POST", path: "/permission/\(nativeRequestID)/reply", body: body, timeout: 10)
+        return try await client.json(method: "POST", path: "/permission/\(nativeRequestID)/reply", body: body, timeout: 10)
     }
 
     func rollback(turns: Int) async throws {

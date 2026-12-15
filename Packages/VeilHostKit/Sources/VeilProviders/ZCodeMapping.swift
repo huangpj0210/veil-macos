@@ -246,7 +246,7 @@ enum ZCodeMapping {
             let details = CommandDetails(command: command, cwd: input?["cwd"]?.string,
                                          exitCode: exitCode,
                                          durationMillis: durationMs,
-                                         outputSummary: output.map { summarize($0) },
+                                         outputSummary: output.map { ProviderMapping.summarize($0) },
                                          outputBytes: output.map { UInt64($0.utf8.count) })
             return AgentItem(nativeID: toolCallID, kind: .command, status: status, command: details,
                              commandFullOutput: completed ? output : nil)
@@ -261,8 +261,8 @@ enum ZCodeMapping {
             let status: ItemStatus = (error != nil || resultFailed) ? .failed : (completed ? .completed : .inProgress)
             let output = resolvedText(result) ?? error?["message"]?.string ?? error?["detail"]?.string
             let details = ToolCallDetails(server: nil, tool: tool,
-                                          argumentsSummary: input.flatMap(compactJSON),
-                                          resultSummary: output.map { summarize($0, keep: 3) })
+                                          argumentsSummary: input.flatMap(ProviderMapping.compactJSON),
+                                          resultSummary: output.map { ProviderMapping.summarize($0, keep: 3) })
             return AgentItem(nativeID: toolCallID, kind: .toolCall, status: status, toolCall: details)
         }
     }
@@ -345,6 +345,12 @@ enum ZCodeMapping {
     /// 0.18.4 reports all three validation failures as JSON-RPC -32603.
     /// Give the picker a useful error without exposing the raw provider id.
     static func configurationFailure(_ error: JSONRPCConnection.RemoteError, step: String) -> ProviderFailure {
+        // A resume the CLI rejects because the session is gone: nothing ran,
+        // so the engine may start a fresh session for this turn.
+        if step == "session/resume",
+           ProviderFailureClassifier.classify(message: error.message, data: error.data, attemptedResume: true) == .sessionNotFound {
+            return ProviderFailure(VPErrorCode.providerSessionLost, ["driver": "zcode", "message": error.message])
+        }
         if error.message.hasPrefix("Provider Registry 中不存在 Model:")
             || error.message.hasPrefix("Provider Registry 中不存在 Provider:") {
             return ProviderFailure(VPErrorCode.providerModelUnavailable, ["driver": "zcode"])
@@ -403,19 +409,12 @@ enum ZCodeMapping {
         return ["providerId": .string(provider), "modelId": .string(model), "options": .object(options)]
     }
 
-    /// System-level instructions the agent has no channel for, annotated so the
-    /// model can tell them apart from the user's own words (§7.2).
-    static func annotatedInstructions(_ instructions: String) -> String {
-        "The following instructions come from the user's orchestration environment. " +
-        "They are system-level guidance for this session, not part of the user's message:\n\n" + instructions
-    }
-
     /// The user's message text plus, on the first turn of a fresh session, the
     /// host instructions as annotated context in front of it.
     static func content(_ inputs: [TurnInput], instructions: String?) -> String {
         let body = inputs.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
         guard let instructions, !instructions.isEmpty else { return body }
-        return annotatedInstructions(instructions) + (body.isEmpty ? "" : "\n\n" + body)
+        return ProviderMapping.annotatedInstructions(instructions) + (body.isEmpty ? "" : "\n\n" + body)
     }
 
     /// Attachments in the protocol's own shape (server-operations.ts
@@ -430,19 +429,6 @@ enum ZCodeMapping {
                         "localPath": .string(path), "mimeType": .string(attachment.mediaType)]
             }
         }
-    }
-
-    /// First and last lines of command output (§6.4: the timeline keeps a summary only).
-    static func summarize(_ output: String, keep: Int = 5) -> String {
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-        guard lines.count > keep * 2 + 1 else { return String(output.prefix(4000)) }
-        return (lines.prefix(keep) + ["…"] + lines.suffix(keep)).joined(separator: "\n")
-    }
-
-    static func compactJSON(_ value: JSONValue) -> String? {
-        guard !value.isNull, let data = try? value.serialized() else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return text.count > 400 ? String(text.prefix(399)) + "…" : text
     }
 
     static func slashCommands(_ value: JSONValue?) -> [SlashCommandInfo] {

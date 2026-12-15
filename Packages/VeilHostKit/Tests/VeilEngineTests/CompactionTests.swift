@@ -59,10 +59,42 @@ private func compactingInstance() -> InstanceRecord {
         #expect(marker.status == .inProgress)
         try await processor.submit(.agentEvents([
             AgentEventEnvelope(threadID: threadID, sessionID: record.sessionID!, turnID: turn, event: .turnStarted(nativeTurnID: "n2")),
+            AgentEventEnvelope(threadID: threadID, sessionID: record.sessionID!, turnID: turn, event: .contextUpdated(ContextUsage(usedTokens: 18_000, windowTokens: 200_000))),
             AgentEventEnvelope(threadID: threadID, sessionID: record.sessionID!, turnID: turn, event: .turnCompleted(.completed)),
         ]))
-        let settled = await processor.read { $0.items[marker.id]?.status }
-        #expect(settled == .completed)
+        let settled = await processor.read { $0.items[marker.id] }
+        #expect(settled?.status == .completed)
+        #expect(settled?.notice?.args["after"] == "18000")
+        #expect(settled?.notice?.args["window"] == "200000")
+    }
+
+    @Test func compactionNoticeCapturesBeforeAndAfterTokens() async throws {
+        let store = try temporaryStore()
+        let processor = try CommandProcessor(store: store, config: config, bootID: "b", effects: nil)
+        let (threadID, sessionID) = try await threadWithContent(processor)
+        let firstTurn = try #require(await processor.read { $0.threads[threadID]?.lastTurnID })
+        try await processor.submit(.agentEvents([
+            AgentEventEnvelope(threadID: threadID, sessionID: sessionID, turnID: firstTurn,
+                               event: .contextUpdated(ContextUsage(usedTokens: 120_000, windowTokens: 200_000))),
+        ]))
+
+        let sent = try await processor.submit(.sendMessage(threadID: threadID, message: MessageInput(text: "/compact"), delivery: .queue, route: nil),
+                                              origin: .local)
+        guard case let .sent(turn, _, _) = sent.result else { Issue.record("not sent"); return }
+        let markerBefore = try #require(await processor.read { $0.items.values.first { $0.kind == .notice && $0.turnID == turn } })
+        #expect(markerBefore.notice?.args["before"] == "120000")
+        #expect(markerBefore.notice?.args["window"] == "200000")
+
+        try await processor.submit(.agentEvents([
+            AgentEventEnvelope(threadID: threadID, sessionID: sessionID, turnID: turn, event: .turnStarted(nativeTurnID: "n2")),
+            AgentEventEnvelope(threadID: threadID, sessionID: sessionID, turnID: turn,
+                               event: .contextUpdated(ContextUsage(usedTokens: 24_000, windowTokens: 200_000))),
+            AgentEventEnvelope(threadID: threadID, sessionID: sessionID, turnID: turn, event: .turnCompleted(.completed)),
+        ]))
+        let markerAfter = try #require(await processor.read { $0.items[markerBefore.id] })
+        #expect(markerAfter.notice?.args["before"] == "120000")
+        #expect(markerAfter.notice?.args["after"] == "24000")
+        #expect(markerAfter.notice?.args["window"] == "200000")
     }
 
     @Test func compactionRequiresTheCapability() async throws {

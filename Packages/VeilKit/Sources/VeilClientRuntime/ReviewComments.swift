@@ -26,6 +26,31 @@ public struct ReviewComment: Identifiable, Equatable, Sendable {
     }
 }
 
+/// NSTextView passes UTF-16 offsets. Treat CRLF as one line and preserve
+/// composed characters when a multi-line selection is clipped for the chip.
+public struct FileCommentSelection: Sendable, Equatable {
+    public let number: UInt32
+    public let snippet: String
+
+    public init?(text: String, range: NSRange) {
+        let string = text as NSString
+        guard range.location >= 0, range.length >= 0, range.location < string.length,
+              range.length <= string.length - range.location else { return nil }
+        let span = string.lineRange(for: range)
+        var line = 1
+        var index = 0
+        while index < span.location {
+            var end = index
+            string.getLineStart(nil, end: &end, contentsEnd: nil, for: NSRange(location: index, length: 0))
+            guard end > index else { return nil }
+            index = end
+            line += 1
+        }
+        self.number = UInt32(clamping: line)
+        self.snippet = String(string.substring(with: span).prefix(200)).trimmingCharacters(in: .newlines)
+    }
+}
+
 public enum ReviewCommentsFormatter {
     private static let closingDelimiter = try! NSRegularExpression(pattern: "<(/?veil_review_comments)", options: .caseInsensitive)
 
@@ -64,6 +89,9 @@ public enum BrowserContextFormatter {
         for annotation in annotations {
             let head = annotation.label.isEmpty ? annotation.surfaceID : annotation.label
             lines.append("- Element on \(neutralize(head)) (\(neutralize(annotation.url))):")
+            if !annotation.sourceLocation.isEmpty {
+                lines.append("  Source: `\(neutralize(annotation.sourceLocation))`")
+            }
             if !annotation.selector.isEmpty { lines.append("  Selector: `\(neutralize(annotation.selector))`") }
             if !annotation.summary.isEmpty { lines.append("  Element: \(neutralize(String(annotation.summary.prefix(200))))") }
             let note = annotation.note.trimmingCharacters(in: .whitespacesAndNewlines)

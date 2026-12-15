@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -7,6 +6,16 @@ import VeilProtocol
 import VeilProviders
 import VeilSystem
 import VeilWorkspace
+
+/// What the executor needs from the team to brief a member's turn (MA-50):
+/// the brief, the team state the session was told before, and a way to note
+/// what it has now been told. The engine keeps that on the session record,
+/// so it survives a restart and is only noted once the turn went out.
+struct MemberBriefing: Sendable {
+    var brief: @Sendable (StartTurnEffect) async throws -> MemberBrief?
+    var heard: @Sendable (SessionID) async -> String?
+    var record: @Sendable (SessionID, String) async -> Void
+}
 
 /// Performs outbox effects; results return to the processor as commands.
 struct HostEffectExecutor: EffectExecutor {
@@ -18,36 +27,44 @@ struct HostEffectExecutor: EffectExecutor {
     let threadRefs: ThreadRefReader?
     /// Reads a prompt summary for post-turn commit provenance notes.
     let promptSummary: @Sendable (ItemID) -> String?
-    /// Current login-shell environment for trusted worktree setup scripts.
-    let environment: @Sendable () -> [String: String]
-    /// Verifies that a project's `worktree.setupScript` digest was explicitly trusted by the user.
-    let isTrustedSetupScript: @Sendable (String, String) -> Bool
-    let observer: (any ProcessObserver)?
+    let summarize: @Sendable (ThreadID, TurnID) async -> Command
+    let verifyPipeline: @Sendable (ThreadID, ItemID) async -> Command
+    let setupWorktree: @Sendable (String, String, ThreadID) async throws -> Void
     let onTurnBaseline: @Sendable (ThreadID, String) async -> Void
     let resolveAttributedPaths: @Sendable (ThreadID, TurnID) async -> (thread: [String]?, turn: [String]?)
+    let workspaceAccess: @Sendable (String) async -> WorkspaceAccess
+    /// What a team member is told when its turn starts (MA-50).
+    let briefing: MemberBriefing?
     private let log = Logger(subsystem: "com.veildawn.veil.veild", category: "effects")
 
     init(sessions: SessionManager, workspace: @escaping @Sendable () async -> WorkspaceService, handoffs: HandoffReader,
          threadRefs: ThreadRefReader? = nil, promptSummary: @escaping @Sendable (ItemID) -> String? = { _ in nil },
-         environment: @escaping @Sendable () -> [String: String] = { [:] },
-         isTrustedSetupScript: @escaping @Sendable (String, String) -> Bool = { _, _ in false },
-         observer: (any ProcessObserver)? = nil,
+         briefing: MemberBriefing? = nil,
+         summarize: @escaping @Sendable (ThreadID, TurnID) async -> Command = { _, _ in .effectCompleted },
+         verifyPipeline: @escaping @Sendable (ThreadID, ItemID) async -> Command = { .pipelineVerified($0, $1, nil) },
+         setupWorktree: @escaping @Sendable (String, String, ThreadID) async throws -> Void,
          onTurnBaseline: @escaping @Sendable (ThreadID, String) async -> Void = { _, _ in },
-         resolveAttributedPaths: @escaping @Sendable (ThreadID, TurnID) async -> (thread: [String]?, turn: [String]?) = { _, _ in (nil, nil) }) {
+         resolveAttributedPaths: @escaping @Sendable (ThreadID, TurnID) async -> (thread: [String]?, turn: [String]?) = { _, _ in (nil, nil) },
+         workspaceAccess: @escaping @Sendable (String) async -> WorkspaceAccess = { await WorkspaceAccess.check($0) }) {
         self.sessions = sessions
         self.workspace = workspace
+        self.workspaceAccess = workspaceAccess
         self.handoffs = handoffs
         self.threadRefs = threadRefs
         self.promptSummary = promptSummary
-        self.environment = environment
-        self.isTrustedSetupScript = isTrustedSetupScript
-        self.observer = observer
+        self.briefing = briefing
+        self.summarize = summarize
+        self.verifyPipeline = verifyPipeline
+        self.setupWorktree = setupWorktree
         self.onTurnBaseline = onTurnBaseline
         self.resolveAttributedPaths = resolveAttributedPaths
     }
 
     func execute(_ entry: OutboxEntry) async -> Command {
         switch entry.effect {
+        case let .summarize(id, turn): return await summarize(id, turn)
+        case let .verifyPipeline(id, attempt):
+            return await verifyPipeline(id, attempt)
         case let .prepareWorkspace(effect):
             return await prepare(effect)
         case let .captureCheckpoint(effect):
@@ -57,11 +74,12 @@ struct HostEffectExecutor: EffectExecutor {
         case let .startTurn(effect):
             return await startTurn(effect)
         case let .steerTurn(sessionID, _, input):
-            return await sessions.steer(sessionID: sessionID, input: expanded(input))
+            return await sessions.steer(sessionID: sessionID, input: await expanded(input, in: nil))
         case let .interruptTurn(threadID, sessionID, turnID):
             return await sessions.interrupt(threadID: threadID, sessionID: sessionID, turnID: turnID)
-        case let .deliverDecision(sessionID, _, nativeRequestID, kind, decision):
-            return await sessions.deliver(sessionID: sessionID, nativeRequestID: nativeRequestID, kind: kind, decision: decision)
+        case let .deliverDecision(sessionID, requestID, nativeRequestID, kind, decision):
+            return await sessions.deliver(sessionID: sessionID, requestID: requestID, nativeRequestID: nativeRequestID,
+                                          kind: kind, decision: decision)
         case let .setRuntimeMode(sessionID, runtimeMode):
             return await sessions.setRuntimeMode(sessionID: sessionID, runtimeMode: runtimeMode)
         case let .closeSession(sessionID):
@@ -73,10 +91,11 @@ struct HostEffectExecutor: EffectExecutor {
     /// carries them (THR-04): the input keeps its item id, so the agent still
     /// attributes the user message correctly. Inputs without references pass
     /// through unchanged, and so do all of them when the briefs are unreadable.
-    private func expanded(_ input: TurnInput) -> TurnInput {
+    /// `thread` is the thread of the message, when the host sent it there.
+    private func expanded(_ input: TurnInput, in thread: ThreadID?) async -> TurnInput {
         guard !input.threadRefs.isEmpty, let threadRefs else { return input }
         do {
-            let brief = try threadRefs.briefs(for: input.threadRefs)
+            let brief = try await threadRefs.briefs(for: input.threadRefs, from: thread)
             guard !brief.isEmpty else { return input }
             var copy = input
             copy.text = input.text.isEmpty ? brief : brief + "\n\n" + input.text
@@ -87,24 +106,97 @@ struct HostEffectExecutor: EffectExecutor {
         }
     }
 
+    /// A turn whose stored session could not be resumed goes back to the
+    /// engine with the input the engine issued, not with what was sent: the
+    /// thread briefs and the handoff block are built again when it restarts.
+    private func startTurn(_ effect: StartTurnEffect) async -> Command {
+        let (result, outcome) = await send(effect)
+        guard outcome == .resumeRefused, case let .turnStartFailed(turnID, error, sessionIsLive, _) = result else { return result }
+        return .turnStartFailed(turnID: turnID, error: error, sessionIsLive: sessionIsLive, restartInput: effect.input)
+    }
+
     /// If required context cannot be read, keep the gap open and fail before
     /// sending a context-free request to the provider (§8.3).
-    private func startTurn(_ effect: StartTurnEffect) async -> Command {
+    private func send(_ effect: StartTurnEffect) async -> (Command, SessionManager.StartTurnOutcome) {
+        guard await sessions.isTurnActive(effect.turnID) else { return (.effectCompleted, .skippedInactive) }
         var effect = effect
-        effect.input = effect.input.map(expanded)
-        guard let spec = effect.handoff else { return await sessions.startTurn(effect).command }
+        if let failure = await workspaceAccess(effect.workspacePath).failure(path: effect.workspacePath) {
+            return (.workspaceAccessFailed(threadID: effect.threadID, turnID: effect.turnID, error: failure), .skippedInactive)
+        }
+        let briefed = await applyMemberBrief(&effect)
+        if let failure = briefed.failure {
+            return (failure, .skippedInactive)
+        }
+        var inputs: [TurnInput] = []
+        for input in effect.input { inputs.append(await expanded(input, in: effect.threadID)) }
+        effect.input = inputs
+        guard let spec = effect.handoff else {
+            let (result, outcome) = await sessions.startTurn(effect)
+            await note(briefed.told, on: effect.sessionID, outcome)
+            return (result, outcome)
+        }
         let material: Handoff.Material
-        do { material = try handoffs.material(for: effect, spec) } catch {
+        do { material = try await handoffs.material(for: effect, spec) } catch {
             log.error("handoff for \(effect.turnID.rawValue, privacy: .public) unreadable: \(String(describing: error), privacy: .public)")
-            return .turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.turnStartFailed, ["step": "handoff"]),
-                                    sessionIsLive: await sessions.isLive(effect.sessionID))
+            return (.turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.turnStartFailed, ["step": "handoff"]),
+                                     sessionIsLive: await sessions.isLive(effect.sessionID)), .skippedInactive)
         }
         let handoff = Handoff.compose(material)
         var turn = effect
         turn.input.insert(TurnInput(itemID: spec.itemID, text: handoff.text, handoffFrom: spec.fromDriver), at: 0)
         let (result, outcome) = await sessions.startTurn(turn)
-        guard outcome == .delivered, case .effectCompleted = result else { return result }
-        return .handoffDelivered(itemID: spec.itemID, manifest: handoff.manifest, text: handoff.text)
+        await note(briefed.told, on: effect.sessionID, outcome)
+        guard outcome == .delivered, case .effectCompleted = result else { return (result, outcome) }
+        return (.handoffDelivered(itemID: spec.itemID, manifest: handoff.manifest, text: handoff.text), outcome)
+    }
+
+    /// The session now knows the team as it was told on this turn (MA-50).
+    private func note(_ digest: String?, on session: SessionID, _ outcome: SessionManager.StartTurnOutcome) async {
+        guard let digest, outcome == .delivered, let briefing else { return }
+        await briefing.record(session, digest)
+    }
+
+    /// A team member is told who it is and who else is in the chat when its
+    /// turn starts (MA-50). The handbook goes with the session's instructions.
+    /// What changed since the session last heard (a member joined, a note was
+    /// written) goes ahead of the message, because most agents only take
+    /// instructions when a session opens. Returns the command that ends the
+    /// turn when the member cannot be briefed, and the team state the session
+    /// will know once the turn goes out.
+    private func applyMemberBrief(_ effect: inout StartTurnEffect) async -> (failure: Command?, told: String?) {
+        guard let member = effect.member, let briefing else { return (nil, nil) }
+        let brief: MemberBrief?
+        do {
+            brief = try await briefing.brief(effect)
+        } catch let error as DomainError {
+            return (.turnStartFailed(turnID: effect.turnID, error: error, sessionIsLive: await sessions.isLive(effect.sessionID)), nil)
+        } catch {
+            log.error("brief for member \(member.id, privacy: .public) unreadable: \(String(describing: error), privacy: .public)")
+            return (.turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.turnStartFailed, ["step": "team"]),
+                                     sessionIsLive: await sessions.isLive(effect.sessionID)), nil)
+        }
+        guard let brief else {
+            // The member left the team while its turn was waiting.
+            return (.turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.teamMemberNotFound, ["member": member.id]),
+                                     sessionIsLive: await sessions.isLive(effect.sessionID)), nil)
+        }
+        effect.systemInstructions = [effect.systemInstructions, brief.instructions].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+        // A task or an answer has no team state to follow.
+        guard let update = brief.update else { return (nil, nil) }
+        // A session this turn opens hears the team with its instructions.
+        if effect.resumeNativeSessionID == nil, await !sessions.isLive(effect.sessionID) { return (nil, brief.digest) }
+        guard await briefing.heard(effect.sessionID) != brief.digest else { return (nil, nil) }
+        // A slash command or a compaction must reach the agent exactly as written
+        // (MA-51); the change is told with the next message instead.
+        guard effect.acceptsBackground else { return (nil, nil) }
+        effect.input = effect.input.map { input in
+            // Background blocks (a handoff) keep their place; the update leads the message itself.
+            guard input.handoffFrom == nil else { return input }
+            var copy = input
+            copy.text = update + "\n\n" + input.text
+            return copy
+        }
+        return (nil, brief.digest)
     }
 
     private func prepare(_ effect: PrepareWorkspaceEffect) async -> Command {
@@ -113,42 +205,43 @@ struct HostEffectExecutor: EffectExecutor {
         }
         let service = await workspace()
         do {
+            if effect.mode == .worktree, let source = effect.parentPath ?? effect.projectRoot,
+               let failure = await workspaceAccess(source).failure(path: source) { throw failure }
             switch effect.mode {
             case .worktree:
                 guard let root = effect.projectRoot, let branch = effect.branch else {
                     throw DomainError(VPErrorCode.workspaceWorktreeFailed, ["reason": "no_project"])
                 }
-                if FileManager.default.fileExists(atPath: path),
-                   await service.currentBranch(workspace: path) == branch {
-                    return .workspacePrepared(threadID: effect.threadID, result: .success(PreparedWorkspace(path: path, branch: branch, isGit: true, baseCheckpoint: nil)))
+                if let parent = effect.parentPath {
+                    let checkpoint = try await service.createDelegatedWorktree(parent: parent, path: path, branch: branch,
+                                                                               thread: effect.threadID.rawValue)
+                    return .workspacePrepared(threadID: effect.threadID, result: .success(PreparedWorkspace(
+                        path: path, branch: branch, isGit: true, baseCheckpoint: checkpoint)))
                 }
-                try await service.createWorktree(projectRoot: root, path: path, branch: branch)
-                if let script = ProjectConfig.load(projectRoot: root)?.worktree?.setupScript?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !script.isEmpty {
-                    let digest = SHA256.hash(data: Data(script.utf8)).map { String(format: "%02x", $0) }.joined()
-                    if isTrustedSetupScript(root, digest) {
-                        do {
-                            let obs = observer
-                            let owner = effect.threadID.rawValue
-                            let onStart: (@Sendable (ProcessStamp) -> Void)? = obs.map { o in
-                                { @Sendable stamp in o.started(stamp, kind: "worktree.setup", owner: owner) }
-                            }
-                            let onExit: (@Sendable (ProcessStamp) -> Void)? = obs.map { o in
-                                { @Sendable stamp in o.exited(stamp) }
-                            }
-                            _ = try await service.runWorktreeSetupScript(
-                                projectRoot: root, worktreePath: path, environment: environment(),
-                                onStart: onStart,
-                                onExit: onExit
-                            )
-                        } catch {
-                            let recoveryLabel = "setup-failed-\(effect.threadID.rawValue)"
-                            _ = try? await service.removeWorktree(projectRoot: root, path: path, recoveryLabel: recoveryLabel, forceIfDirty: true, deleteBranch: true)
-                            throw error
-                        }
-                    } else {
-                        log.warning("skipping untrusted worktree.setupScript in \(root, privacy: .public)")
+                if let head = effect.restoreHead {
+                    let parent = (path as NSString).deletingLastPathComponent
+                    guard let target = effect.canonicalPath, let directory = PathTools.canonical(parent),
+                          (directory as NSString).appendingPathComponent((path as NSString).lastPathComponent) == target
+                    else { throw DomainError(VPErrorCode.workspaceFileConflict) }
+                    guard try await service.restoreWorktree(root: root, path: target, branch: branch, head: head) else {
+                        return .workspacePrepared(threadID: effect.threadID, result: .success(PreparedWorkspace(
+                            path: path, branch: branch, isGit: true, baseCheckpoint: nil)))
                     }
+                } else {
+                    if FileManager.default.fileExists(atPath: path),
+                       await service.currentBranch(workspace: path) == branch {
+                        return .workspacePrepared(threadID: effect.threadID, result: .success(PreparedWorkspace(
+                            path: path, branch: branch, isGit: true, baseCheckpoint: nil)))
+                    }
+                    try await service.createWorktree(projectRoot: root, path: path, branch: branch, baseBranch: effect.baseBranch)
+                }
+                do {
+                    try await setupWorktree(root, path, effect.threadID)
+                } catch {
+                    let recoveryLabel = "setup-failed-\(effect.threadID.rawValue)"
+                    _ = try? await service.removeWorktree(projectRoot: root, path: path, recoveryLabel: recoveryLabel,
+                                                          forceIfDirty: true, deleteBranch: true)
+                    throw error
                 }
                 return .workspacePrepared(threadID: effect.threadID, result: .success(PreparedWorkspace(path: path, branch: branch, isGit: true, baseCheckpoint: nil)))
             case .scratch, .main:
@@ -182,6 +275,12 @@ struct HostEffectExecutor: EffectExecutor {
     }
 
     private func checkpoint(_ effect: CaptureCheckpointEffect) async -> Command {
+        if let failure = await workspaceAccess(effect.workspacePath).failure(path: effect.workspacePath) {
+            if effect.phase == .before {
+                return .workspaceAccessFailed(threadID: effect.threadID, turnID: effect.turnID, error: failure)
+            }
+            return .workspaceCheckpointFailed(threadID: effect.threadID, turnID: effect.turnID, error: failure)
+        }
         let service = await workspace()
         let head = await service.currentHead(workspace: effect.workspacePath)
         do {
@@ -201,19 +300,20 @@ struct HostEffectExecutor: EffectExecutor {
             let scoped: (thread: [String]?, turn: [String]?) = effect.phase == .after
                 ? await resolveAttributedPaths(effect.threadID, effect.turnID)
                 : (nil, nil)
-            func stats(from base: String?, paths: [String]?) async -> ChangeStats? {
+            func overview(from base: String?, paths: [String]?) async -> (stats: ChangeStats, paths: [String])? {
                 guard let base else { return nil }
-                if base == commit || paths?.isEmpty == true { return ChangeStats() }
-                guard let diff = try? await service.diffStats(workspace: effect.workspacePath, from: base, to: commit, paths: paths)
+                if base == commit || paths?.isEmpty == true { return (ChangeStats(), []) }
+                guard let diff = try? await service.diffOverview(workspace: effect.workspacePath, from: base, to: commit, paths: paths)
                 else { return nil }
-                return ChangeStats(files: diff.files, additions: diff.additions, deletions: diff.deletions)
+                return (ChangeStats(files: diff.stats.files, additions: diff.stats.additions, deletions: diff.stats.deletions), diff.paths)
             }
+            let thread = await overview(from: effect.statsBase, paths: scoped.thread)
+            let turn = await overview(from: effect.turnBase, paths: scoped.turn)
             // WS-01's detective layer: "HEAD" is what a detached head reports.
             let branch = await service.currentBranch(workspace: effect.workspacePath)
             return .checkpointCaptured(threadID: effect.threadID, turnID: effect.turnID, phase: effect.phase, ref: commit,
-                                       stats: await stats(from: effect.statsBase, paths: scoped.thread),
-                                       turnStats: await stats(from: effect.turnBase, paths: scoped.turn),
-                                       branch: branch, head: head)
+                                       stats: thread?.stats, turnStats: turn?.stats,
+                                       branch: branch, head: head, changedPaths: thread?.paths)
         } catch {
             log.error("checkpoint \(effect.ref, privacy: .public) failed: \(String(describing: error), privacy: .public)")
             // A missing checkpoint must not wedge the thread: report it as settled.
@@ -228,7 +328,7 @@ struct HostEffectExecutor: EffectExecutor {
 final class ProcessLedger: ProcessObserver, Sendable {
     let store: EngineStore
     let bootID: String
-    private let active = OSAllocatedUnfairLock(initialState: Set<ProcessStamp>())
+    private let active = OSAllocatedUnfairLock(initialState: [ProcessStamp: String]())
 
     init(store: EngineStore, bootID: String) {
         self.store = store
@@ -236,21 +336,25 @@ final class ProcessLedger: ProcessObserver, Sendable {
     }
 
     func started(_ stamp: ProcessStamp, kind: String, owner: String) {
-        _ = active.withLock { $0.insert(stamp) }
+        active.withLock { $0[stamp] = owner }
         try? store.recordProcess(.init(pid: stamp.pid, startSeconds: stamp.startSeconds, startMicros: stamp.startMicros), kind: kind, owner: owner,
                                  bootID: bootID)
     }
 
     func exited(_ stamp: ProcessStamp) {
-        _ = active.withLock { $0.remove(stamp) }
+        _ = active.withLock { $0.removeValue(forKey: stamp) }
         try? store.removeProcess(.init(pid: stamp.pid, startSeconds: stamp.startSeconds, startMicros: stamp.startMicros))
+    }
+
+    func roots(ownedBy owners: Set<String>) -> Set<ProcessStamp> {
+        active.withLock { entries in Set(entries.compactMap { owners.contains($0.value) ? $0.key : nil }) }
     }
 
     /// True if `pid` matches a live host-spawned subprocess, shares its process
     /// group, or descends from one.
     func isTrackedSubprocess(_ pid: pid_t) -> Bool {
         guard pid > 1 else { return false }
-        let stamps = active.withLock { $0 }
+        let stamps = active.withLock { Set($0.keys) }
         if !stamps.isEmpty {
             var byPGID: [pid_t: [ProcessStamp]] = [:]
             for stamp in stamps { byPGID[stamp.pid, default: []].append(stamp) }

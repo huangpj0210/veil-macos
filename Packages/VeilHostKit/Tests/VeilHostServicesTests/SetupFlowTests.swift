@@ -34,12 +34,12 @@ private struct SetupFixture {
 
     /// The "installer" announces itself and drops the installed marker; the
     /// "login" prints a link, waits for Enter, then drops the logged-in marker.
-    func start(login: String) async throws -> VeilHost {
+    func start(login: String, recommendedVersion: String? = nil) async throws -> VeilHost {
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let script = "\(directory)/login.sh"
         try "#!/bin/sh\n\(login)\n".write(toFile: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
-        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: nil,
+        let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: recommendedVersion,
                                   knownBadVersions: [], installCommand: "echo Installing fake; touch \(directory)/installed",
                                   installDomains: ["example.com"], updateCommand: "fake update", loginCommand: script, documentID: "agents.fake")
         var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
@@ -157,19 +157,26 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
             try #require(plan.plan.action == action)
             let login = "\(profile.executable) login --region \(target)"
             try #require(plan.plan.commands == (action == .install ? [entry.installCommand, login] : [login]))
+            // Progress is live only. Consume the initial snapshot (which can
+            // still be the previous region's success) before starting the CLI.
+            let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instance.id })
+            defer { client.cancel(stream: stream.sid) }
+            let initial = try #require(try await stream.items.first { _ in true })
+            try #require(try VPProviderSetupUpdate(serializedBytes: initial.payload).reset)
             let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
                 $0.instanceID = instance.id
                 $0.action = action
                 $0.loginTarget = target
             })
-            let observed = OSAllocatedUnfairLock(initialState: [VPSetupFlow]())
-            let (flow, _) = try await follow(client, instance.id, onOutput: { _ in }, until: { stepFlow in
-                observed.withLock { $0.append(stepFlow) }
-                return [.succeeded, .failed, .cancelled].contains(stepFlow.phase)
+            let steps = try await follow(stream.items, into: [VPSetupFlow](), timeout: .seconds(15), apply: { steps, item in
+                steps.append(try VPProviderSetupUpdate(serializedBytes: item.payload).flow)
+            }, until: { steps in
+                guard let step = steps.last else { return false }
+                return [.succeeded, .failed, .cancelled].contains(step.phase)
             })
+            let flow = try #require(steps.last)
             try #require(flow.phase == .succeeded)
             #expect(flow.command == login)
-            let steps = observed.withLock { $0 }
             #expect(steps.contains { $0.phase == .running && $0.action == action && $0.step == (action == .install ? 2 : 1) && $0.hasAcceptsInput && !$0.acceptsInput })
             if action == .install {
                 #expect(steps.contains { $0.phase == .running && $0.action == .install && $0.step == 1 && $0.hasAcceptsInput && $0.acceptsInput })
@@ -179,6 +186,27 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
             #expect(updated.models.map(\.id) == [target])
             #expect(updated.models.allSatisfy { $0.promptLoginTarget.isEmpty })
         }
+    }
+
+    @Test func signedOutUpdatePlanDoesNotReplaceLogin() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "exit 0", recommendedVersion: "2.0.0")
+        defer { Task { await host.shutdown() } }
+        try Data().write(to: URL(fileURLWithPath: fixture.directory + "/installed"))
+        let client = try await fixture.client()
+        defer { client.close() }
+        let list: VPProviderListResponse = try await client.call(.providerRefresh, VPProviderRefreshRequest())
+        let instance = try #require(list.providers.first { $0.driver == "fake" })
+        #expect(instance.state == .notLoggedIn)
+        #expect(instance.availableVersion == "2.0.0")
+        var request = VPProviderSetupPlanRequest.with { $0.instanceID = instance.id }
+        let login: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, request)
+        #expect(login.plan.action == .login)
+        request.forUpdate = true
+        let update: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, request)
+        #expect(update.plan.action == .update)
+        #expect(update.plan.manual)
+        #expect(update.plan.commands == ["fake update"])
     }
 
     @Test func installThenLoginAsOneFlow() async throws {
@@ -262,24 +290,6 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
         #expect(after.providers.first?.state == .notLoggedIn)
         client.close()
     }
-
-    @Test func onlyLocalClientsRunSetup() async throws {
-        let fixture = SetupFixture()
-        let host = try await fixture.start(login: "true")
-        defer { Task { await host.shutdown() } }
-        let (hostSide, clientSide) = InMemoryTransport.pair()
-        host.serve(hostSide, origin: .device(DeviceID.make()), scope: .full)
-        let remote = VPClient(transport: clientSide)
-        _ = try await remote.handshake(kind: .iosApp, appVersion: "test")
-        let instance = try #require((try await remote.call(.providerList) as VPProviderListResponse).providers.first)
-        // Seeing the plan is fine; running it is not.
-        let plan: VPProviderSetupPlanResponse = try await remote.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = instance.id })
-        #expect(plan.plan.action == .install)
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "provider.setup.start"])) {
-            let _: VPEmpty = try await remote.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .install })
-        }
-        remote.close()
-    }
 }
 
 /// An agent whose version lives in a file, so a test updater can bump it.
@@ -314,7 +324,7 @@ private struct VersionedDriver: ProviderDriver {
         try "1.0.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
         // The "updater" bumps the version file like a real one swaps the binary.
         let updater = "\(directory)/update.sh"
-        try "#!/bin/sh\necho Updating fake\necho 2.0.0 > \(versionFile)\n".write(toFile: updater, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho Updating fake\nprintf '\\033[32mProceed with up'\nprintf 'date? [Y/n]\\033[0m '\nread -t 5 reply || exit 2\n[ \"$reply\" = y ] || exit 3\necho 2.0.0 > \(versionFile)\n".write(toFile: updater, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: updater)
 
         let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: "2.0.0",
@@ -434,7 +444,7 @@ private struct VersionedDriver: ProviderDriver {
 
         // Bump into a runnable but known-bad version: still usable, with a warning.
         try "2.5.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
-        let _: VPEmpty = try await client.call(.providerRefresh, VPProviderRefreshRequest())
+        let _: VPProviderListResponse = try await client.call(.providerRefresh, VPProviderRefreshRequest())
         let bad = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
         #expect(bad.state == .ready)
         #expect(bad.error.code == VPErrorCode.providerVersionKnownBad)

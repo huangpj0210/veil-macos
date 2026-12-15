@@ -1,0 +1,315 @@
+// Veil Protocol (VP) v1 — team: long-lived members and their chats (MA-50 … MA-56).
+//
+// A member is a standing identity (name, duty, handbook) that runs on an agent
+// the user chose. A chat is an ordinary thread that only members speak in: a
+// group bound to one project, or a direct chat with one member. The engine
+// records which member a turn belongs to; everything else about the team
+// lives in the host's team store and travels over these operations.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/model.proto";
+import "veil/vp/v1/schedule.proto";
+import "veil/vp/v1/ops.proto";
+
+option swift_prefix = "VP";
+
+// Size limits are checked by the host (§8.8).
+message TeamMember {
+  string id = 1;
+  // Unique, 1–32 characters. `@name` in a group addresses this member.
+  string name = 2;
+  // Built-in glyph of the avatar and its "#RRGGBB" colour; empty is the default look.
+  string avatar = 3;
+  string color = 4;
+  // One sentence, shown under the name and told to the other members.
+  string duty = 5;
+  // Standing instructions, at most 16 KB.
+  string handbook = 6;
+  ModelSelection selection = 7;
+  // Tried in order when the selection cannot run; at most one instance per driver.
+  repeated ModelSelection fallbacks = 8;
+  // The highest permission mode the member may run in.
+  RuntimeMode ceiling = 9;
+  // The member may hand tasks to others and ask them questions.
+  bool can_delegate = 10;
+  bool muted = 11;
+  int32 sort = 12;
+  // Raised when the duty, the handbook or the model changes: the member then
+  // starts a new session in every chat and reads the conversation again.
+  int32 revision = 13;
+  int64 created_at_ms = 14;
+  int64 updated_at_ms = 15;
+  // Read-only: the ceiling its agent can honour today, lower than `ceiling`
+  // when the agent lacks that mode.
+  RuntimeMode effective_ceiling = 16;
+}
+
+message TeamChat {
+  // The thread this chat is.
+  string id = 1;
+  TeamChatKind kind = 2;
+  // Groups are bound to one project; direct chats have none.
+  string project_id = 3;
+  string title = 4;
+  repeated string member_ids = 5;
+  // Answers every message that names nobody.
+  string lead_member_id = 6;
+  // The member of a direct chat; empty for a group.
+  string member_id = 7;
+  bool muted = 8;
+  int64 created_at_ms = 9;
+  int64 updated_at_ms = 10;
+  // The latest message, kept by the host for the conversation list; unset
+  // until something was said, and again after "start fresh".
+  ChatPreview last_message = 11;
+}
+
+// The latest message of a chat (MA-50): the user's or a member's, never tool
+// output, a rule's instruction or anything from before "start fresh".
+message ChatPreview {
+  // At most 140 characters, on one line.
+  string text = 1;
+  // The member who said it; empty for the user's own message.
+  string member_id = 2;
+  int64 at_ms = 3;
+  // Where in the timeline it was said.
+  uint64 ordinal = 4;
+}
+
+// team.subscribe: live stream of TeamUpdate.
+// Live note updates contain only the immediate undo target.
+message TeamSubscribeRequest {}
+
+message TeamSnapshot {
+  repeated TeamMember members = 1;
+  repeated TeamChat chats = 2;
+  repeated EventRule event_rules = 3;
+}
+
+message TeamDelta {
+  repeated TeamMember members = 1;
+  repeated TeamChat chats = 2;
+  repeated string removed_member_ids = 3;
+  repeated string removed_chat_ids = 4;
+  repeated EventRule event_rules = 5;
+  repeated string removed_event_rule_ids = 6;
+  // A note changed, including its undo history (MA-54).
+  repeated Memory memories = 7;
+}
+
+message TeamUpdate {
+  oneof kind {
+    TeamSnapshot snapshot = 1;
+    TeamDelta delta = 2;
+  }
+}
+
+// member.put: creates the member when `id` is empty, otherwise replaces it.
+message MemberPutRequest {
+  TeamMember member = 1;
+}
+
+message MemberResponse {
+  TeamMember member = 1;
+}
+
+// team.createPresets (MA-50): an empty team receives its four localized
+// profiles in one transaction. The reply contains the saved profiles in order.
+message TeamPresetMembers {
+  repeated TeamMember members = 1;
+}
+
+// member.delete: removes the member from every chat. A group that loses its
+// lead takes the first member left.
+message MemberDeleteRequest {
+  string member_id = 1;
+}
+
+// chat.create: makes the thread and, with `initial_message`, its first turn.
+message ChatCreateRequest {
+  TeamChatKind kind = 1;
+  string project_id = 2;
+  // Empty takes the project's name for a group and the member's name for a direct chat.
+  string title = 3;
+  repeated string member_ids = 4;
+  // Empty takes the first member.
+  string lead_member_id = 5;
+  // Direct chats: the member.
+  string member_id = 6;
+  MessageInput initial_message = 7;
+  // Who answers `initial_message`; empty is the lead, or the member of a direct chat.
+  string initial_member_id = 8;
+}
+
+message ChatResponse {
+  TeamChat chat = 1;
+  string thread_id = 2;
+  string turn_id = 3;
+}
+
+// chat.update: carries the whole editable state of the chat.
+message ChatUpdateRequest {
+  string chat_id = 1;
+  string title = 2;
+  repeated string member_ids = 3;
+  string lead_member_id = 4;
+  bool muted = 5;
+}
+
+// chat.reset: "Start fresh" (MA-51). Every member starts a new conversation;
+// the timeline, tasks, notes and rules stay.
+message ChatResetRequest {
+  string chat_id = 1;
+}
+
+// chat.delete: archives the thread and forgets the chat.
+message ChatDeleteRequest {
+  string chat_id = 1;
+}
+
+// A member's memory (MA-55): the notes it keeps for one project, or the one
+// general note it keeps in a direct chat. Every write is a version, so the
+// newest can be undone. The note is brought into the member's next turn.
+message Memory {
+  string member_id = 1;
+  // The project the note is for; empty for the general note of direct chats.
+  string project_id = 2;
+  // The note as it stands; empty when the member keeps none here.
+  string text = 3;
+  int64 updated_at_ms = 4;
+  // Earlier versions, newest first, that undo goes back to.
+  repeated MemoryRevision earlier = 5;
+  // Current active revision, or zero for a note with no active versions.
+  int64 revision_id = 6;
+  // Highest write including undone revisions. For equal write IDs, a lower
+  // revision_id is newer because the only possible intervening edit is undo.
+  int64 latest_write_id = 7;
+  // Use memory.get with before_revision_id = earlier.last.id to continue.
+  bool more_earlier = 8;
+}
+
+message MemoryRevision {
+  int64 id = 1;
+  string text = 2;
+  int64 created_at_ms = 3;
+  // Written by the member in a turn, not by the user in the panel.
+  bool by_member = 4;
+}
+
+// memory.get: any client.
+message MemoryGetRequest {
+  string member_id = 1;
+  string project_id = 2;
+  // Compact replies include just the next undo target. Otherwise earlier
+  // is complete up to the frame budget. The cursor applies to earlier only.
+  bool compact = 3;
+  int64 before_revision_id = 4;
+}
+
+message MemoryResponse {
+  Memory memory = 1;
+}
+
+// memory.put, memory.revert: the user edits or undoes a note; local clients only.
+message MemoryPutRequest {
+  string member_id = 1;
+  string project_id = 2;
+  // The whole note as it now stands.
+  string text = 3;
+  reserved 4;
+  optional int64 expected_revision_id = 5;
+}
+
+message MemoryRevertRequest {
+  string member_id = 1;
+  string project_id = 2;
+  // Undo only this exact active revision; presence is required.
+  optional int64 expected_revision_id = 3;
+  reserved 4;
+}
+
+// proposal.answer (MA-56): the user confirms or dismisses a rule a member
+// proposed in the chat. Confirming makes the rule; the card keeps the answer.
+message ProposalAnswerRequest {
+  string chat_id = 1;
+  string item_id = 2;
+  bool accept = 3;
+}
+
+message ProposalAnswerResponse {
+  // The timed rule that was made, or that an earlier confirmation made. Unset
+  // for an event rule, a dismissed card, or a rule that is gone since.
+  ScheduledTask task = 1;
+  // The event rule that was made, in the same way.
+  EventRule event_rule = 2;
+}
+
+// An event rule (MA-57): when something happens in the project's repository
+// on GitHub, a member looks at it in the chat. The host asks GitHub with the
+// official `gh` every few minutes; it receives nothing itself.
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  // A pull request was merged.
+  EVENT_KIND_PR_MERGED = 1;
+  // A workflow run failed.
+  EVENT_KIND_CI_FAILED = 2;
+}
+
+enum EventRulePauseReason {
+  EVENT_RULE_PAUSE_REASON_UNSPECIFIED = 0;
+  // The user paused it.
+  EVENT_RULE_PAUSE_REASON_USER = 1;
+  // `gh` is not installed.
+  EVENT_RULE_PAUSE_REASON_TOOL_MISSING = 2;
+  // `gh` is installed but not signed in to GitHub.
+  EVENT_RULE_PAUSE_REASON_NOT_LOGGED_IN = 3;
+  // The member's agent cannot run.
+  EVENT_RULE_PAUSE_REASON_AGENT_UNAVAILABLE = 4;
+  // The user has not written in the chat for a week while the rules kept running.
+  EVENT_RULE_PAUSE_REASON_UNATTENDED = 5;
+}
+
+message EventRule {
+  string id = 1;
+  // The group this rule watches for. Event rules belong to projects, so a
+  // direct chat has none.
+  string chat_id = 2;
+  string project_id = 3;
+  // The member each run is for.
+  string member_id = 4;
+  string name = 5;
+  // What the member does about what happened.
+  string instruction = 6;
+  EventKind kind = 7;
+  // Only events on this branch: a merged pull request's target, or the branch
+  // a failed run is on. Empty is every branch.
+  string branch = 8;
+  // Unset while the rule runs.
+  EventRulePauseReason pause_reason = 9;
+  // Events before this are never brought up.
+  int64 created_at_ms = 10;
+  int64 last_run_at_ms = 11;
+  int32 run_count = 12;
+}
+
+// rule.put: creates the rule when `id` is empty, otherwise replaces what can
+// change. Clearing `pause_reason` resumes it.
+message RulePutRequest {
+  EventRule rule = 1;
+}
+
+message RuleDeleteRequest {
+  string rule_id = 1;
+}
+
+// rule.run: the member does what the rule says once, without waiting for an
+// event. Nothing is brought up about earlier events.
+message RuleRunRequest {
+  string rule_id = 1;
+}
+
+message RuleResponse {
+  EventRule rule = 1;
+}

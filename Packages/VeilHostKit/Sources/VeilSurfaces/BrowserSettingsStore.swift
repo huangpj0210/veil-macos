@@ -82,12 +82,55 @@ public struct BrowserHostSettingsRecord: Codable, Sendable, Equatable {
 /// Persists host browser settings in `EngineStore` and resolves site/permission rules.
 public final class BrowserSettingsStore: Sendable {
     public static let settingsKey = "browser.host.settings"
+    public static let profilesKey = "browser.profiles"
 
     let store: EngineStore
     private let lock = OSAllocatedUnfairLock()
 
     public init(store: EngineStore) {
         self.store = store
+    }
+
+    public static func sanitizeProfile(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "default", !trimmed.hasPrefix("ephemeral"),
+              trimmed.count <= 48,
+              trimmed.unicodeScalars.allSatisfy({
+                  CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_"
+              }) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public func listProfiles() -> [String] {
+        let custom = lock.withLock {
+            ((try? store.setting(Self.profilesKey, as: [String].self)) ?? [])
+                .compactMap { Self.sanitizeProfile($0) }
+        }
+        var seen: Set<String> = ["default"]
+        return ["default"] + custom.filter { seen.insert($0).inserted }
+    }
+
+    public func registerProfile(_ raw: String?) {
+        guard let name = Self.sanitizeProfile(raw) else { return }
+        lock.withLock {
+            var existing = (try? store.setting(Self.profilesKey, as: [String].self)) ?? []
+            guard !existing.contains(name) else { return }
+            existing.append(name)
+            try? store.setSetting(Self.profilesKey, Array(existing.prefix(32)))
+        }
+    }
+
+    public func removeProfile(_ raw: String) -> String? {
+        guard let name = Self.sanitizeProfile(raw) else { return nil }
+        lock.withLock {
+            var existing = (try? store.setting(Self.profilesKey, as: [String].self)) ?? []
+            existing.removeAll { $0 == name }
+            try? store.setSetting(Self.profilesKey, existing)
+        }
+        return name
     }
 
     public func settings() -> BrowserHostSettingsRecord {

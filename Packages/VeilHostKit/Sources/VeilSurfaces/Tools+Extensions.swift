@@ -8,7 +8,7 @@ extension BrowserService {
         let deadline = ContinuousClock.now + .seconds(30)
         let reset = arguments["reset"]?.bool ?? false
         let (record, live) = try await target(thread, arguments)
-        let space = try await acquire(thread, deadline: deadline)
+        let space = try await acquire(thread, page: record.id, deadline: deadline)
 
         if reset {
             let restored = await clearViewportOverride(on: live)
@@ -40,17 +40,14 @@ extension BrowserService {
             scale = live.size.scale
         }
 
+        let kernel = kernel(for: live)
         live.state.withLock {
             if $0.viewportOverride == nil {
-                $0.preOverrideSize = ($0.width, $0.height, $0.scale)
+                $0.preOverrideSize = $0.viewport
             }
-            $0.width = width
-            $0.height = height
-            $0.scale = scale
             $0.viewportOverride = (width, height, scale)
+            $0.resize(to: (width, height, scale), page: live.kernelPage, kernel: kernel)
         }
-        state.withLock { $0.kernel }?.control(["op": "resize", "page": JSON(live.kernelPage), "width": JSON(width),
-                                              "height": JSON(height), "scale": JSON(scale)])
         _ = try? await live.driver.call("Emulation.setDeviceMetricsOverride", [
             "width": JSON(width),
             "height": JSON(height),
@@ -85,7 +82,7 @@ extension BrowserService {
             targetSurface = matched.id
             targetLabel = matched.label
         } else {
-            let active = pages.max { $0.updatedAt < $1.updatedAt }
+            let active = await activePage(thread, in: pages)
             targetSurface = active?.id
             targetLabel = active?.label
         }
@@ -153,8 +150,8 @@ extension BrowserService {
     }
 
     func applyPageLifecycleMarks(thread: ThreadID, arguments: JSON, pages: [BrowserPageRecord]) async throws {
-        guard let markObj = arguments["mark"]?.object else { return }
-        guard let label = markObj["page"]?.string,
+        guard let markObj = arguments["mark"]?.object,
+              let label = markObj["page"]?.string,
               let statusRaw = markObj["status"]?.string else {
             throw StepFailure("invalid_argument", ["field": "mark", "expected": "{ page, status: deliverable | handoff | clear }"])
         }
@@ -192,6 +189,8 @@ extension BrowserService {
             throw await refuse(thread, error.code, await processor.read { $0.browserSpaces[thread] })
         }
         await advanceFloors(in: thread)
+        let activePage = await activePage(thread, in: spacePages(thread))
+        await setPresent(true, thread: thread, surface: activePage?.id)
         guard let requestID = await processor.read({ $0.browserSpaces[thread]?.handoffRequestID }) else { throw StepFailure("page_unresponsive") }
         let deadline = ContinuousClock.now + handoffWait
         while ContinuousClock.now < deadline {
@@ -276,23 +275,41 @@ extension BrowserService {
         } catch let error as DomainError where error.code == "browser.control_taken" || error.code == "browser.space_ended" {
             throw await refuse(thread, error.code, await processor.read { $0.browserSpaces[thread] })
         }
-        let closed = pages.filter { $0.origin == .agent && !keep.contains($0.id) }.compactMap(\.label)
+        let closed = pages.filter { $0.agentMayClose && !keep.contains($0.id) }.compactMap(\.label)
         let kept = pages.filter { keep.contains($0.id) }.compactMap(\.label)
-        let preserved = pages.filter { $0.origin == .user && !keep.contains($0.id) }.count
+        let preserved = pages.filter { !$0.agentMayClose && !keep.contains($0.id) }.count
         return BrowserToolResult(["ok": true, "closed": .array(closed.map { JSON.string($0) }), "kept": .array(kept.map { JSON.string($0) }), "preserved": JSON(preserved)])
+    }
+
+    func checkEvaluationControl(_ thread: ThreadID, epoch: UInt64) async throws {
+        let current = await processor.read { $0.browserSpaces[thread] }
+        guard let current, current.controller == .agent(thread), current.epoch == epoch,
+              !current.waitingHandback, !state.withLock({ $0.cancelled.contains(thread) }) else {
+            throw await refuse(thread, current?.lifecycle == .ended ? "browser.space_ended" : "browser.control_taken", current)
+        }
     }
 
     func eval(_ thread: ThreadID, _ arguments: JSON) async throws -> BrowserToolResult {
         guard let script = arguments["script"]?.string, !script.isEmpty else { throw StepFailure("invalid_argument", ["field": "script", "expected": "an async function body"]) }
         guard await context(thread)?.allowEval == true else { throw StepFailure("eval_not_allowed") }
         let (record, live) = try await target(thread, arguments)
-        try await acquire(thread, deadline: .now + .seconds(30))
+        let acquired = try await acquire(thread, page: record.id, deadline: .now + .seconds(30))
+        let frame = await committedMainFrame(live, actingFor: thread)
+        try await checkEvaluationControl(thread, epoch: acquired.epoch)
+        guard frame != nil else { throw StepFailure("page_unresponsive") }
         let argument = (arguments["arg"] ?? .null).text
         let expression = "(async (arg) => {\n\(script)\n})(\(argument))"
-        let result = try await live.driver.call("Runtime.evaluate", ["expression": JSON(expression), "awaitPromise": true, "returnByValue": true, "timeout": 10_000],
-                                                timeout: .seconds(12))
+        let result = try await live.driver.channel.call("Runtime.evaluate", [
+            "expression": JSON(expression), "awaitPromise": true, "returnByValue": true, "timeout": 10_000,
+        ], timeout: .seconds(12)) { send in
+            state.withLock { state in
+                guard !state.cancelled.contains(thread), !Task.isCancelled, state.pages[record.id] === live else { return false }
+                send()
+                return true
+            }
+        }
         live.refs.invalidateAll()
-        try await assertAgentMayReturn(thread, requireAgent: true)
+        try await checkEvaluationControl(thread, epoch: acquired.epoch)
         if let exception = result["exceptionDetails"] {
             return .failure("invalid_argument", ["field": "script", "exception": JSON(String((exception["exception"]?["description"]?.string ?? exception["text"]?.string ?? "").prefix(500)))])
         }

@@ -90,7 +90,7 @@ public enum DevelopmentHost {
               let date = try buildFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
               let stamp = ProcessStamp.current(pid: getpid()) else { throw POSIXError(.EINVAL) }
         let build = Build(fingerprint: fingerprint, date: date, socket: socket, process: stamp)
-        let directory = URL(fileURLWithPath: configuration.dataDirectory).appendingPathComponent("run/development")
+        let directory = URL(fileURLWithPath: configuration.dataDirectory).appendingPathComponent(DataDirectory.development)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let owner = directory.appendingPathComponent("owner.json")
         let pending = directory.appendingPathComponent("pending.json")

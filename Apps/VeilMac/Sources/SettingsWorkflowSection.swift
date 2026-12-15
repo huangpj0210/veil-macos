@@ -4,6 +4,8 @@ import VeilUI
 
 /// Thread execution limits (MA-01), reply language (I18N-08), and local new-thread defaults.
 struct SettingsWorkflowSection: View {
+    @Environment(HostStore.self) private var host
+    @State private var showOrchestration = false
     @Binding var settings: VPHostSettings?
     let hostConnected: Bool
     let loading: Bool
@@ -46,6 +48,31 @@ struct SettingsWorkflowSection: View {
                         description: "settings.parallel.project.desc"
                     ) {
                         concurrencyControl(value: settings.perProjectConcurrency, field: \.perProjectConcurrency)
+                    }
+                }
+            }
+
+            if host.isConnected {
+                SettingsCard(title: "orchestration.title", subtitle: "orchestration.description", scope: .host) {
+                    if let settings, settings.hasSummaryMode {
+                        SettingsRow("summary.mode", description: "summary.detail") {
+                            Picker("summary.mode", selection: Binding(get: { settings.summaryMode }, set: { mode in
+                                var next = settings
+                                next.summaryMode = mode
+                                save(next)
+                            })) {
+                                Text("summary.device").tag("device")
+                                Text("summary.utility").tag("utility")
+                                Text("summary.off").tag("off")
+                            }.labelsHidden()
+                        }
+                        if settings.summaryMode == "utility" {
+                            Text("summary.cost").font(.callout).foregroundStyle(.orange)
+                        }
+                    }
+                    SettingsRow("orchestration.roles") {
+                        Button("orchestration.configure") { showOrchestration = true }
+                            .sheet(isPresented: $showOrchestration) { OrchestrationEditor() }
                     }
                 }
             }

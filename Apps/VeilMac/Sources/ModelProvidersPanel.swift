@@ -300,7 +300,7 @@ struct ModelProvidersPanel: View {
                         .background(VeilTheme.surface, in: Capsule())
                 }
                 if option.id == "google" {
-                    Text("providers.panel.google_key_note")
+                    Text("providers.panel.google_key_note \(VeilLabels.driver(live.driver))")
                         .font(.system(size: 11.5))
                         .foregroundStyle(VeilTheme.secondaryText)
                 }
@@ -468,29 +468,12 @@ struct ModelProviderKeySheet: View {
                 }
             }
 
-            if !option.apiKeyEnvVar.isEmpty {
-                LabeledContent("agents.apikey.env_label") {
-                    Text(verbatim: option.apiKeyEnvVar)
-                        .font(.system(size: 12, design: .monospaced))
-                        .textSelection(.enabled)
-                }
-            }
-
-            SecureField(String(localized: "agents.apikey.placeholder"), text: $apiKey)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { save() }
-
-            Label("agents.apikey.security_note", systemImage: "lock.shield")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let errorText {
-                Text(verbatim: errorText)
-                    .font(.callout)
-                    .foregroundStyle(VeilTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            APIKeyFormFields(
+                envLabel: option.apiKeyEnvVar,
+                apiKey: $apiKey,
+                errorText: errorText,
+                onSubmit: save
+            )
 
             HStack {
                 Spacer()

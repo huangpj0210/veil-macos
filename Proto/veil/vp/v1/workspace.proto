@@ -1,0 +1,58 @@
+syntax = "proto3";
+package veil.vp.v1;
+option swift_prefix = "VP";
+
+// These are local desktop capabilities. Executable content comes only from
+// the project file on the host, never from a run request.
+message ProjectAutomationRequest { string project_id = 1; }
+message ProjectAction {
+  string id = 1;
+  string name = 2;
+  string command = 3;
+  string digest = 4;
+}
+message ProjectAutomation {
+  string setup_script = 1;
+  string setup_digest = 2;
+  bool setup_trusted = 3;
+  repeated ProjectAction actions = 4;
+}
+message ProjectSetupTrust {
+  string project_id = 1;
+  string digest = 2;
+  bool trusted = 3;
+}
+message ProjectRunRequest {
+  string thread_id = 1;
+  string action_id = 2;
+  string digest = 3;
+}
+message LocalServiceListRequest { string thread_id = 1; }
+message LocalService {
+  uint32 port = 1;
+  bool ipv6 = 2;
+}
+message LocalServiceList { repeated LocalService services = 1; }
+
+message IntegrationTarget {
+  string thread_id = 1;
+  string head = 2;
+}
+message WorkspaceIntegrateRequest {
+  string project_id = 1;
+  string baseline = 2;
+  string baseline_head = 3;
+  string verify_digest = 4;
+  repeated IntegrationTarget targets = 5;
+  bool draft_pull_requests = 6;
+}
+message IntegrationResult {
+  string thread_id = 1;
+  string step = 2;
+  repeated string conflicts = 3;
+  string terminal_id = 4;
+  string pull_request_url = 5;
+  string recovery_ref = 6;
+  optional int32 exit_code = 7;
+}
+message WorkspaceIntegrateResponse { repeated IntegrationResult results = 1; }

@@ -66,34 +66,35 @@ import Testing
 }
 
 @Suite struct OperationTests {
-    @Test func scopesAreOrdered() {
-        #expect(VPScope.full.permits(.approve))
-        #expect(VPScope.approve.permits(.readOnly))
-        #expect(!VPScope.readOnly.permits(.approve))
-        #expect(!VPScope.unspecified.permits(.readOnly))
-        #expect(!VPScope.UNRECOGNIZED(99).permits(.readOnly))
-    }
-
-    @Test func everyMutatingCallRequiresAtLeastApproveScope() {
+    @Test func everyMutatingOpIsACall() {
         for op in VPOperation.allCases where op.requiresCommandID {
-            #expect(op.requiredScope >= .approve, "\(op.rawValue)")
             #expect(op.shape == .call, "\(op.rawValue)")
         }
-    }
-
-    @Test func approveScopeCanOnlyRespondToRequests() {
-        let approveOnly = VPOperation.allCases.filter { $0.requiredScope == .approve }
-        #expect(approveOnly == [.requestRespond])
-    }
-
-    @Test func surfacePrewarmIsAFullScopeActionWhileListStaysReadOnly() {
-        #expect(VPOperation.surfaceList.requiredScope == .readOnly)
-        #expect(VPOperation.surfacePrewarm.requiredScope == .full)
         #expect(VPOperation.surfacePrewarm.shape == .call)
     }
 
     @Test func opNamesAreUnique() {
         let names = VPOperation.allCases.map(\.rawValue)
         #expect(Set(names).count == names.count)
+    }
+
+    @Test func theGeneratedTableIsConsistent() {
+        for op in VPOperation.allCases {
+            if op.requiresCommandID { #expect(op.isOrdered, "\(op.rawValue)") }
+            if op.shape != .call { #expect(!op.isOrdered, "\(op.rawValue)") }
+        }
+        // Typed descriptors carry their operation and message types.
+        let add: VPOp<VPProjectAddRequest, VPProjectAddResponse> = .projectAdd
+        #expect(add.operation == .projectAdd)
+        #expect(ObjectIdentifier(VPOperation.projectAdd.requestType) == ObjectIdentifier(VPProjectAddRequest.self))
+        #expect(ObjectIdentifier(VPOperation.projectAdd.responseType) == ObjectIdentifier(VPProjectAddResponse.self))
+        #expect(ObjectIdentifier(VPOperation.shellSubscribe.responseType) == ObjectIdentifier(VPShellUpdate.self))
+    }
+
+    @Test func theSchemaFingerprintIsASHA256() {
+        #expect(VPProtocol.schemaFingerprint.count == 64)
+        let hex = VPProtocol.schemaFingerprint.allSatisfy { $0.isHexDigit }
+        #expect(hex)
+        #expect(VPProtocol.shortFingerprint("") == "none")
     }
 }

@@ -77,6 +77,12 @@ private final class FakePowerBackend: PowerAssertionBackend, @unchecked Sendable
         #expect(!(await controller.isHoldingAssertion))
         #expect(backend.state.withLock { $0.active.isEmpty && $0.released.count == 1 })
 
+        // Disabling the sleep policy also bypasses grace, without permanently stopping.
+        await controller.setActive(true)
+        await controller.setActive(false)
+        await controller.setActive(false, allowGrace: false)
+        #expect(!(await controller.isHoldingAssertion))
+
         // stop() releases immediately.
         await controller.setActive(true)
         #expect(await controller.isHoldingAssertion)

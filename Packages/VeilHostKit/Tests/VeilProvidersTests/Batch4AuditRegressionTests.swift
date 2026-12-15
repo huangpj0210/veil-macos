@@ -15,6 +15,21 @@ private final class DummyPooledServer: PooledServer, @unchecked Sendable {
 }
 
 @Suite struct Batch4AuditRegressionTests {
+    @Test func appServerPoolRetriesAFailedLaunchWithTheSameKey() async throws {
+        let pool = AppServerPool<DummyPooledServer>()
+        let instance = InstanceID.make()
+        await #expect(throws: CancellationError.self) {
+            _ = try await pool.server(instance: instance, stamp: "s", revision: 1, workspace: "/w") {
+                throw CancellationError()
+            }
+        }
+        let server = try await pool.server(instance: instance, stamp: "s", revision: 1, workspace: "/w") {
+            DummyPooledServer()
+        }
+        #expect(!server.isClosed)
+        await pool.close(instance: instance)
+    }
+
     @Test func openCodeMappingSniffsImageHeaderLargerThanTwelveBytes() throws {
         let dir = NSTemporaryDirectory() + "veil-batch4-mime-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -37,13 +52,18 @@ private final class DummyPooledServer: PooledServer, @unchecked Sendable {
         let instance = InstanceID.make()
         let launched = OSAllocatedUnfairLock(initialState: 0)
 
+        let firstLaunchStarted = AsyncStream<Void>.makeStream()
+        let releaseFirstLaunch = AsyncStream<Void>.makeStream()
         let t1 = Task<DummyPooledServer, any Error> {
             try await pool.server(instance: instance, stamp: "s", revision: 1, workspace: "/w") {
                 launched.withLock { $0 += 1 }
-                try? await Task.sleep(for: .milliseconds(120))
+                firstLaunchStarted.continuation.yield(())
+                firstLaunchStarted.continuation.finish()
+                for await _ in releaseFirstLaunch.stream { break }
                 return DummyPooledServer()
             }
         }
+        for await _ in firstLaunchStarted.stream { break }
         let t2 = Task<DummyPooledServer, any Error> {
             try await pool.server(instance: instance, stamp: "s", revision: 1, workspace: "/w") {
                 launched.withLock { $0 += 1 }
@@ -52,6 +72,8 @@ private final class DummyPooledServer: PooledServer, @unchecked Sendable {
         }
         try await Task.sleep(for: .milliseconds(30))
         t1.cancel()
+        releaseFirstLaunch.continuation.yield(())
+        releaseFirstLaunch.continuation.finish()
 
         let result2 = try await t2.value
         #expect(!result2.isClosed)

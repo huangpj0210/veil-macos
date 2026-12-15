@@ -411,18 +411,18 @@ enum DiffParser {
             switch line.first ?? " " {
             case "+":
                 hunk?.lines.append(DiffLine(kind: .added, oldNumber: nil, newNumber: newLine, text: text))
-                newLine += 1
-                newRemaining -= 1
+                if newLine < Int.max { newLine += 1 }
+                if newRemaining > 0 { newRemaining -= 1 }
             case "-":
                 hunk?.lines.append(DiffLine(kind: .removed, oldNumber: oldLine, newNumber: nil, text: text))
-                oldLine += 1
-                oldRemaining -= 1
+                if oldLine < Int.max { oldLine += 1 }
+                if oldRemaining > 0 { oldRemaining -= 1 }
             default:
                 hunk?.lines.append(DiffLine(kind: .context, oldNumber: oldLine, newNumber: newLine, text: text))
-                oldLine += 1
-                newLine += 1
-                oldRemaining -= 1
-                newRemaining -= 1
+                if oldLine < Int.max { oldLine += 1 }
+                if newLine < Int.max { newLine += 1 }
+                if oldRemaining > 0 { oldRemaining -= 1 }
+                if newRemaining > 0 { newRemaining -= 1 }
             }
         }
         closeFile()
@@ -435,8 +435,10 @@ enum DiffParser {
         guard parts.count >= 4, parts[0] == "@@", parts[3] == "@@", parts[1].hasPrefix("-"), parts[2].hasPrefix("+") else { return nil }
         func range(_ text: Substring) -> (Int, Int)? {
             let numbers = text.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
-            guard let start = Int(numbers[0]) else { return nil }
-            return (start, numbers.count > 1 ? Int(numbers[1]) ?? 1 : 1)
+            guard let start = Int(numbers[0]), start >= 0 else { return nil }
+            let count = numbers.count > 1 ? (Int(numbers[1]) ?? 1) : 1
+            guard count >= 0 else { return nil }
+            return (start, count)
         }
         guard let old = range(parts[1]), let new = range(parts[2]) else { return nil }
         return DiffHunk(oldStart: old.0, oldCount: old.1, newStart: new.0, newCount: new.1, section: parts.count > 4 ? String(parts[4]) : "", lines: [])

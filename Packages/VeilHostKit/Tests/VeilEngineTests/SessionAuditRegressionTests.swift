@@ -89,7 +89,7 @@ import VeilProtocol
         #expect(h.state.browserPages[validPersonalPage]?.status == .open)
     }
 
-    @Test func markReviewedDismissesTurnInterruptedByRestart() throws {
+    @Test func dismissRestartInterruptionDismissesTurnInterruptedByRestart() throws {
         var h = Harness()
         let project = try h.addProject(git: false)
         let (thread, maybeTurn) = try h.createThread(project: project)
@@ -102,7 +102,7 @@ import VeilProtocol
         #expect(!h.thread(thread).weakAttention)
         #expect(h.turn(turn).error?.code == VPErrorCode.turnInterruptedByRestart)
 
-        try h.run(.markReviewed(threadID: thread))
+        try h.run(.dismissRestartInterruption(threadID: thread))
         #expect(h.turn(turn).error == nil)
         #expect(h.thread(thread).status == .idle)
         #expect(h.thread(thread).group == .inProgress)
@@ -239,8 +239,7 @@ import VeilProtocol
         _ = h.takeOutbox()
 
         try h.run(.respondToRequest(requestID: reqID,
-                                    decision: RequestDecision(kind: .answer, answers: [RequestDecision.Answer(questionID: "token", values: ["super-secret-123"])]),
-                                    signatureVerified: true))
+                                    decision: RequestDecision(kind: .answer, answers: [RequestDecision.Answer(questionID: "token", values: ["super-secret-123"])])))
 
         // Stored request.resolution must have empty values for secret questions.
         let stored = try #require(h.state.requests[reqID]?.resolution)

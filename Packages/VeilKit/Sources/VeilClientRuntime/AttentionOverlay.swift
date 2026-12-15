@@ -80,6 +80,7 @@ public struct AttentionOverlayPlan: Equatable, Sendable {
         for thread in shell.threads.values {
             guard thread.id != activeThreadID else { continue }
             guard !dismissedThreadIDs.contains(thread.id) else { continue }
+            guard !AttentionRules.waitingOnParent(thread) else { continue }
             let projectName = shell.projects[thread.projectID]?.name
             let title = thread.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayTitle = title.isEmpty ? thread.id : title
@@ -121,7 +122,7 @@ public struct AttentionOverlayPlan: Equatable, Sendable {
                         updatedAtMs: thread.updatedAtMs
                     )
                 )
-            } else if thread.turnCompletedAtMs > 0 || thread.status == .needsReview {
+            } else if thread.turnCompletedAtMs > 0 {
                 recentFinished.append(
                     AttentionPiPItem(
                         threadID: thread.id,

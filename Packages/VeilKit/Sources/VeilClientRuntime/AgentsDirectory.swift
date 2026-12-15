@@ -1,6 +1,10 @@
 import Foundation
 import VeilProtocol
 
+extension VPProviderInstance {
+    public var updateFromVersion: String { installedAppVersion.isEmpty ? version : installedAppVersion }
+}
+
 /// Filter pills for the master engine list on the Mac Agents page.
 public enum AgentEngineFilter: String, CaseIterable, Sendable {
     case all
@@ -33,7 +37,7 @@ public struct AgentEngineGroup: Identifiable, Equatable, Sendable {
 
     public var hasUpdate: Bool {
         !isSynthetic && !isUnsupported && accounts.contains {
-            [.updateAvailable, .versionTooLow, .cannotAutoUpdate].contains($0.state)
+            !$0.availableVersion.isEmpty || [.updateAvailable, .versionTooLow, .cannotAutoUpdate].contains($0.state)
         }
     }
 
@@ -94,10 +98,10 @@ public enum AgentsDirectory {
         var selection = VPModelSelection.with { $0.instanceID = provider.id }
         let prefs = provider.preferences
         let resolvedModel: VPModelInfo?
-        if !prefs.defaultModel.isEmpty, let match = provider.models.first(where: { $0.id == prefs.defaultModel }) {
+        if !prefs.defaultModel.isEmpty, let match = provider.models.first(where: { $0.id == prefs.defaultModel && !$0.hidden }) {
             selection.model = match.id
             resolvedModel = match
-        } else if let catalogDefault = provider.models.first(where: \.isDefault) {
+        } else if let catalogDefault = provider.models.first(where: { $0.isDefault && !$0.hidden }) {
             selection.model = catalogDefault.id
             resolvedModel = catalogDefault
         } else {
@@ -123,20 +127,25 @@ public enum AgentsDirectory {
     /// preference when natively supported.
     public static func defaultRuntimeMode(for provider: VPProviderInstance,
                                           fallback: VPRuntimeMode = .autoAcceptEdits) -> VPRuntimeMode {
-        let available = provider.capabilities.permissionModes
-        guard !available.isEmpty else { return .supervised }
         let preferred = provider.preferences.defaultRuntimeMode
-        if preferred != .unspecified, available.contains(preferred) {
+        if preferred != .unspecified, provider.capabilities.permissionModes.contains(preferred) {
             return preferred
         }
-        if available.contains(fallback) {
-            return fallback
-        }
-        if let mapped = provider.capabilities.modeSupport.first(where: { $0.mode == fallback })?.fallback,
+        return supportedRuntimeMode(fallback, for: provider)
+    }
+
+    /// A saved instance preference cannot override an existing thread or an
+    /// explicit request. Fall back only to modes advertised by this target.
+    public static func supportedRuntimeMode(_ requested: VPRuntimeMode, for provider: VPProviderInstance) -> VPRuntimeMode {
+        let available = provider.capabilities.permissionModes
+        guard !available.isEmpty else { return .supervised }
+        if available.contains(requested) { return requested }
+        if let mapped = provider.capabilities.modeSupport.first(where: { $0.mode == requested })?.fallback,
            mapped != .unspecified, available.contains(mapped) {
             return mapped
         }
-        return available.contains(.supervised) ? .supervised : available[0]
+        let byPermission: [VPRuntimeMode] = [.supervised, .autoAcceptEdits, .auto, .fullAccess]
+        return byPermission.first(where: available.contains) ?? available[0]
     }
 
     /// Candidates eligible for "Set up all" in Onboarding step 2 (ONB-01 §5.3).

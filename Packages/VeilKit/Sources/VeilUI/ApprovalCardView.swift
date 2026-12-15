@@ -1,11 +1,7 @@
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
-#if canImport(AppKit)
 import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 /// Pure presentation and decision helpers for `ApprovalCardView` (unit-testable).
 enum ApprovalCardPresentation: Sendable {
@@ -28,6 +24,9 @@ enum ApprovalCardPresentation: Sendable {
         if request.kind == .surfaceAccess && request.reason == "device" {
             return VeilLabels.string("request.kind.surface_access.device")
         }
+        if request.kind == .switchSuggestion && request.reason.hasPrefix("role.") {
+            return VeilLabels.string("request.role.title")
+        }
         return VeilLabels.requestKind(request.kind)
     }
 
@@ -35,6 +34,25 @@ enum ApprovalCardPresentation: Sendable {
     static func options(for request: VPRuntimeRequest) -> [VPDecisionOption] {
         if !request.options.isEmpty { return request.options }
         return [.with { $0.kind = .accept }, .with { $0.kind = .decline }]
+    }
+
+    /// The full and compact cards must distinguish even two identically named
+    /// choices. Keep the original order and IDs for clicks and numeric shortcuts.
+    static func choices(for request: VPRuntimeRequest) -> [(option: VPDecisionOption, label: String)] {
+        let options = options(for: request)
+        let pipeline = VeilLabels.pipelineGate(request) != nil
+        let labels = options.map { option in
+            if pipeline, option.kind == .decline { return VeilLabels.string("request.pipeline.revise") }
+            if pipeline, request.reason == "pipeline.retry", option.kind == .accept {
+                return VeilLabels.string("request.pipeline.resume")
+            }
+            return VeilLabels.decision(option)
+        }
+        let counts = Dictionary(labels.map { ($0, 1) }, uniquingKeysWith: +)
+        return zip(options, labels).map { option, label in
+            guard counts[label] != 1, !option.id.isEmpty else { return (option, label) }
+            return (option, "\(label) · \(HiddenControlVisuals.visualize(option.id))")
+        }
     }
 
     /// High-risk approvals always require an explicit click (APR-04).
@@ -62,6 +80,17 @@ enum ApprovalCardPresentation: Sendable {
             $0.kind = .decline
             $0.feedback = feedback
         }
+    }
+
+    /// The command exactly as it will run, for the approval decision boundary.
+    /// Display compression (newline joining, workspace-path stripping) belongs in
+    /// summaries: here it could let a crafted command read as benign — a `#`
+    /// comment on one line would appear to swallow later lines once joined, and
+    /// pasting the compressed form into a shell would behave differently than the
+    /// real execution. Hidden control characters are still visualized so nothing
+    /// invisible rides along.
+    static func reviewableCommand(_ command: String) -> String {
+        HiddenControlVisuals.visualize(command.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 
@@ -195,13 +224,13 @@ public struct ApprovalCardView: View {
                 }
             } else {
                 RequestButtonLayout(spacing: 8) {
-                    ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
+                    ForEach(Array(ApprovalCardPresentation.choices(for: request).enumerated()), id: \.offset) { idx, choice in
                         Button {
-                            submit(ApprovalCardPresentation.decision(for: option, feedback: draft.declineFeedback), optionIndex: idx)
+                            submit(ApprovalCardPresentation.decision(for: choice.option, feedback: draft.declineFeedback), optionIndex: idx)
                         } label: {
-                            Text(verbatim: VeilLabels.decision(option))
+                            Text(verbatim: choice.label)
                         }
-                        .buttonStyle(AnyCapsuleStyle(primary: option.kind == .accept))
+                        .buttonStyle(AnyCapsuleStyle(primary: choice.option.kind == .accept))
                         .disabled(draft.isSubmitting)
                     }
                 }
@@ -219,16 +248,37 @@ public struct ApprovalCardView: View {
     private var compactPreview: String {
         let root = request.cwd.isEmpty ? nil : request.cwd
         if !request.command.isEmpty {
-            let cmd = CommandPresentation.displayText(request.command, workspaceRoot: root)
-            return cmd.isEmpty ? request.command : cmd
+            // Same decision-boundary fidelity as the full card: the two-line
+            // truncation honestly signals compression, rewriting must not.
+            return ApprovalCardPresentation.reviewableCommand(request.command)
         }
         if request.kind == .surfaceAccess {
             return VeilLabels.string(request.reason == "device" ? "request.surface_access.explain.device" : "request.surface_access.explain.browser")
         }
+        if let explanation = roleExplanation { return explanation }
         if !request.paths.isEmpty {
-            return request.paths.map { ActivityPathFormatter.relative($0, workspaceRoot: root) }.joined(separator: ", ")
+            return request.paths.map { HiddenControlVisuals.visualize(ActivityPathFormatter.relative($0, workspaceRoot: root)) }.joined(separator: ", ")
         }
         return request.reason
+    }
+
+    private var roleExplanation: String? {
+        if let gate = VeilLabels.pipelineGate(request) { return gate }
+        guard request.kind == .switchSuggestion else { return nil }
+        let role = request.paths.first ?? ""
+        switch request.reason {
+        case "role.unavailable":
+            return VeilLabels.string("request.role.unavailable \(role)")
+        case "role.fanout":
+            return VeilLabels.string("request.role.fanout \(role)")
+        case "role.depth":
+            return VeilLabels.string("request.role.depth \(role)")
+        case "role.tokens":
+            return VeilLabels.string("request.role.tokens \(role) \(request.paths.last ?? "")")
+        case "role.timeout":
+            return VeilLabels.string("request.role.timeout \(role) \(request.paths.dropFirst().first ?? "")")
+        default: return nil
+        }
     }
 
     // MARK: - Full Interactive Card
@@ -251,13 +301,11 @@ public struct ApprovalCardView: View {
                 declineNoteBar
             }
 
-            #if os(macOS)
             if !menuBar {
                 Text(request.risk == .high ? "request.approval.high_risk.hint" : "request.approval.keyboard.hint", bundle: .module)
                     .font(.system(size: 11))
                     .foregroundStyle(VeilTheme.tertiaryText)
             }
-            #endif
         }
         .padding(14)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
@@ -265,9 +313,7 @@ public struct ApprovalCardView: View {
             RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous)
                 .strokeBorder(request.risk == .high ? VeilTheme.danger.opacity(0.45) : VeilTheme.border)
         )
-        #if os(macOS)
         .onKeyPress { press in handleKeyPress(press) }
-        #endif
     }
 
     private var headerBar: some View {
@@ -307,7 +353,7 @@ public struct ApprovalCardView: View {
         let root = request.cwd.isEmpty ? nil : request.cwd
 
         if !request.command.isEmpty {
-            commandBlock(workspaceRoot: root)
+            commandBlock()
         }
 
         if request.kind == .browserSite && !request.reason.isEmpty {
@@ -338,7 +384,7 @@ public struct ApprovalCardView: View {
 
             guidanceStrip
         } else if request.kind != .browserSite && request.kind != .browserPermission && !request.reason.isEmpty {
-            Text(verbatim: request.reason)
+            Text(verbatim: roleExplanation ?? request.reason)
                 .font(.system(size: 13))
                 .foregroundStyle(VeilTheme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
@@ -357,9 +403,8 @@ public struct ApprovalCardView: View {
         }
     }
 
-    private func commandBlock(workspaceRoot: String?) -> some View {
-        let cmd = CommandPresentation.displayText(request.command, workspaceRoot: workspaceRoot)
-        let rendered = cmd.isEmpty ? request.command : cmd
+    private func commandBlock() -> some View {
+        let rendered = ApprovalCardPresentation.reviewableCommand(request.command)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "terminal")
@@ -452,7 +497,7 @@ public struct ApprovalCardView: View {
                     Image(systemName: "doc")
                         .font(.system(size: 11))
                         .foregroundStyle(VeilTheme.secondaryText)
-                    Text(verbatim: ActivityPathFormatter.relative(path, workspaceRoot: workspaceRoot))
+                    Text(verbatim: HiddenControlVisuals.visualize(ActivityPathFormatter.relative(path, workspaceRoot: workspaceRoot)))
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(VeilTheme.primaryText)
                         .lineLimit(1)
@@ -489,24 +534,24 @@ public struct ApprovalCardView: View {
 
     private var decisionRows: some View {
         VStack(spacing: 6) {
-            ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
+            ForEach(Array(ApprovalCardPresentation.choices(for: request).enumerated()), id: \.offset) { idx, choice in
                 ApprovalOptionRow(
-                    iconName: optionIconName(for: option.kind),
-                    iconTint: optionIconTint(for: option.kind),
-                    label: VeilLabels.decision(option),
+                    iconName: optionIconName(for: choice.option.kind),
+                    iconTint: optionIconTint(for: choice.option.kind),
+                    label: choice.label,
                     shortcut: numericShortcutsEnabled && idx < 9 ? "\(idx + 1)" : nil,
                     isSubmittingThisRow: submittingIndex == idx,
                     isDisabled: draft.isSubmitting
                 ) {
-                    submit(ApprovalCardPresentation.decision(for: option, feedback: draft.declineFeedback), optionIndex: idx)
+                    submit(ApprovalCardPresentation.decision(for: choice.option, feedback: draft.declineFeedback), optionIndex: idx)
                 }
             }
 
-            if !draft.writingNote {
+            if !draft.writingNote && supportsNote {
                 ApprovalOptionRow(
                     iconName: "text.bubble",
                     iconTint: VeilTheme.secondaryText,
-                    label: VeilLabels.string("request.decline_with_note"),
+                    label: VeilLabels.pipelineGate(request) == nil ? VeilLabels.string("request.decline_with_note") : VeilLabels.string("request.pipeline.feedback"),
                     shortcut: numericShortcutsEnabled && options.count < 9 ? "\(options.count + 1)" : nil,
                     isSubmittingThisRow: false,
                     isDisabled: draft.isSubmitting,
@@ -548,6 +593,10 @@ public struct ApprovalCardView: View {
     }
 
     // MARK: - Helpers & Actions
+
+    private var supportsNote: Bool {
+        VeilLabels.pipelineGate(request) == nil || options.contains { $0.kind == .decline }
+    }
 
     private func optionIconName(for kind: VPDecisionKind) -> String {
         switch kind {
@@ -592,15 +641,10 @@ public struct ApprovalCardView: View {
     }
 
     private func copyToPasteboard(_ text: String) {
-        #if canImport(AppKit)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        #elseif canImport(UIKit)
-        UIPasteboard.general.string = text
-        #endif
     }
 
-    #if os(macOS)
     private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
         if press.key == .escape, draft.writingNote {
             draft.writingNote = false
@@ -614,14 +658,13 @@ public struct ApprovalCardView: View {
         if idx < options.count {
             submit(ApprovalCardPresentation.decision(for: options[idx], feedback: draft.declineFeedback), optionIndex: idx)
             return .handled
-        } else if idx == options.count {
+        } else if idx == options.count && supportsNote {
             draft.writingNote = true
             noteFocused = true
             return .handled
         }
         return .ignored
     }
-    #endif
 }
 
 private struct ApprovalOptionRow: View {
@@ -646,15 +689,14 @@ private struct ApprovalOptionRow: View {
                     .font(.system(size: 12.5, weight: secondaryLabel ? .regular : .medium))
                     .foregroundStyle(secondaryLabel ? VeilTheme.secondaryText : VeilTheme.primaryText)
                     .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if isSubmittingThisRow {
                     ProgressView().controlSize(.mini)
                 } else {
-                    #if os(macOS)
                     if let shortcut {
                         RequestShortcutKeycap(text: shortcut)
                     }
-                    #endif
                 }
             }
             .padding(.horizontal, 10)

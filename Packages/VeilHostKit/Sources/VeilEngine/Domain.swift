@@ -16,7 +16,7 @@ public enum ThreadLifecycle: String, Codable, Sendable { case active, done, late
 public enum ThreadStatus: String, Codable, Sendable {
     case idle, queued, preparing, starting, running
     case waitingApproval, waitingAnswer, waitingGate
-    case needsReview, failed, limited, cannotRun, waitingHandback, interrupted
+    case failed, limited, cannotRun, waitingHandback, interrupted
 }
 
 public enum ThreadGroup: String, Codable, Sendable { case pinned, needsYou, inProgress, done, later, archived }
@@ -296,6 +296,11 @@ public struct RuntimeModeSupport: Codable, Sendable, Equatable {
 /// What an agent natively supports (§7.3). Only declared capabilities are ever
 /// offered; nothing is simulated.
 public struct Capabilities: Codable, Sendable, Equatable {
+    public var supervisedReadOnly: Bool?
+    public var nativeCompactWindow: Bool?
+    public var toolFreeGeneration: Bool?
+    public var longRunningGoal: Bool?
+    public var reportsCacheExpiry: Bool?
     public var permissionModes: Set<RuntimeMode>
     /// Declared native realization for supported unified modes (APR-08).
     public var modeSupport: [RuntimeMode: RuntimeModeSupport] = [:]
@@ -321,6 +326,7 @@ public struct Capabilities: Codable, Sendable, Equatable {
     public var isSynthetic = false
     public var loginTargetKind: LoginTargetKind = .accountPlan
     public var apiKeyEnvVar: String? = nil
+    public var cloudProviders: [String]? = nil
     public var skillCommandPrefix: String? = nil
     public var declineFeedbackInApproval = false
     public var modelProviders: [ModelProviderOption] = []
@@ -382,6 +388,8 @@ public struct ProjectRecord: Codable, Sendable, Equatable {
 }
 
 public enum WorkspaceState: Codable, Sendable, Equatable {
+    /// A merged checkout can be restored when the user reopens the thread.
+    case released
     case preparing
     case ready(path: String, branch: String?, isGit: Bool)
     case failed(DomainError)
@@ -406,16 +414,24 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var id: ThreadID
     public var projectID: ProjectID?
     public var title: String?
+    public var suggestTitle: Bool?
+    public var completionSummary: String?
     public var lifecycle: ThreadLifecycle
     public var pinned: Bool
     public var workMode: WorkMode
     public var workspaceMode: WorkspaceMode
     public var workspace: WorkspaceState
+    public var releasedWorktree: ReleasedWorktree?
     public var selection: ModelSelection
     public var runtimeMode: RuntimeMode
     public var parentThreadID: ThreadID?
+    public var delegation: Delegation?
+    public var pipeline: PipelineRun?
+    public var orchestrationPrompt: String?
     public var forkedFromThreadID: ThreadID? = nil
     public var forkedUpToOrdinal: UInt64? = nil
+    /// Leading transcript rows imported without running a turn (ONB-18).
+    public var importedThroughOrdinal: UInt64?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -439,8 +455,6 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var baseCheckpoint: String?
     /// Parent for the next checkpoint commit.
     public var lastCheckpoint: String?
-    /// The latest turn whose changes the user has not reviewed yet (§5.11).
-    public var unreviewedTurnID: TurnID?
 
     // Derived on the host (§5.3); clients only render these.
     public var status: ThreadStatus = .idle
@@ -449,6 +463,9 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var statusError: DomainError?
     public var pendingRequestCount = 0
     public var changeStats = ChangeStats()
+    public var checkpointPaths: [String]?
+    public var workspaceOverlaps: [WorkspaceOverlap]?
+    public var overlapScanPartial: Bool?
     /// Workspace-relative paths attributed to this thread on shared checkouts (`.main`); nil for isolated checkouts.
     public var attributedPaths: [String]? = nil
     /// Start of the active or latest turn, and its end once it finished.
@@ -456,6 +473,16 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var turnCompletedAt: Date?
     /// The measurement applicable to the composer's selection (THR-14).
     public var context: SessionContext?
+    /// Reset timestamp reported by the latest rate-limited turn (PRV-09).
+    public var limitResetAt: Date? = nil
+    /// Scheduled automatic resume time after rate-limit reset (PRV-09).
+    public var resumeAfterResetAt: Date? = nil
+    /// Last turn ordinal/ID for which idle compaction was already evaluated/prompted (THR-16).
+    public var lastIdleCompactionTurnID: TurnID? = nil
+    /// Set on team chats (MA-50): every turn belongs to a member.
+    public var chat: ChatBinding? = nil
+    /// The team member of the active or latest turn; nil outside chats.
+    public var lastMemberID: String? = nil
 }
 
 /// Occupancy of a single native context, never accumulated across requests.
@@ -501,6 +528,9 @@ public struct TurnRecord: Codable, Sendable, Equatable {
     public var selection: ModelSelection
     /// Single-turn routing: after this turn the thread returns to its default (MA-23).
     public var isRouted: Bool
+    /// Consecutive failed default turns immediately before this one, captured before eviction.
+    public var priorFailures: Int?
+    public var role: RoleAssignment?
     public var inputItemIDs: [ItemID]
     public var sessionID: SessionID?
     public var nativeTurnID: String?
@@ -521,6 +551,7 @@ public struct TurnRecord: Codable, Sendable, Equatable {
     /// Why a queued turn cannot start (agent missing, not logged in…).
     public var blockedBy: DomainError?
     /// The user pressed stop before the agent acknowledged the turn (§7.10).
+    public var delegationStopped: Bool?
     public var interruptRequested = false
     /// Message bodies waiting for the turn to start; cleared once handed over.
     public var pendingInput: [TurnInput] = []
@@ -531,6 +562,14 @@ public struct TurnRecord: Codable, Sendable, Equatable {
     /// A maintenance turn compacting the session's context (THR-13): no
     /// steering in or out, same busy semantics as a normal turn.
     public var compaction = false
+    /// Context tokens snapshotted right before compaction starts (THR-13).
+    public var compactionBeforeTokens: UInt64? = nil
+    public var compactionWindowTokens: UInt64? = nil
+    /// This turn was already restarted on a fresh session after the agent
+    /// reported its stored one gone. A second loss fails the turn.
+    public var restartedAfterLostSession: Bool? = nil
+    /// Why a team chat turn started (MA-56).
+    public var cause: TurnCause? = nil
 }
 
 public struct CommandDetails: Codable, Sendable, Equatable {
@@ -582,6 +621,7 @@ public struct NativeSubagent: Codable, Sendable, Equatable {
     public var toolCount: UInt32 = 0
     public var reportedOutcome = false
     public var stepCount: UInt64 = 0
+    public var reportedTokens: UInt64?
 
     public init(driver: String, name: String? = nil, model: String? = nil) {
         self.driver = driver
@@ -672,7 +712,6 @@ public struct ModelInfo: Codable, Sendable, Equatable {
     public var efforts: [String]
     public var defaultEffort: String?
     /// The adapter checked this model even if the agent offered no levels.
-    /// Distinguishes a confirmed empty result from an older, incomplete catalog.
     public var effortOptionsKnown: Bool
     /// Left out of the agent's default list.
     public var hidden: Bool
@@ -715,6 +754,11 @@ public struct InstancePreferences: Codable, Sendable, Equatable {
     public var defaultServiceTier: String?
     public var defaultRuntimeMode: RuntimeMode?
     public var showHiddenModels: Bool
+    public var compactWindow: UInt32?
+    public var idleCompactionMode: String?
+    public var fallbackInstanceID: InstanceID?
+    public var autoSwitchOnLimit: Bool?
+    public var autoSwitchAfterFailures: Int?
 
     public init(defaultModel: String? = nil, defaultEffort: String? = nil, defaultServiceTier: String? = nil,
                 defaultRuntimeMode: RuntimeMode? = nil, showHiddenModels: Bool = false) {
@@ -752,6 +796,7 @@ public struct InstanceRecord: Codable, Sendable, Equatable {
     public var driver: String
     public var displayName: String?
     public var authMode: AuthMode
+    public var cloudProvider: String? = nil
     public var state: ProviderSetupState
     public var capabilities: Capabilities
     public var models: [ModelInfo]
@@ -761,7 +806,8 @@ public struct InstanceRecord: Codable, Sendable, Equatable {
     public var account: AccountInfo?
     public var error: DomainError?
     public var checkedAt: Date?
-    /// The version the manifest recommends updating to, when newer than `version` (ONB-05).
+    /// Bundle update baseline, kept separate from the CLI version (ONB-05).
+    public var installedAppVersion: String?
     public var availableVersion: String?
     public var environmentRevision: UInt64?
     public var isDefault: Bool
@@ -797,6 +843,8 @@ public struct InstanceRecord: Codable, Sendable, Equatable {
 public enum SessionStatus: String, Codable, Sendable { case active, parked, closed }
 
 public struct SessionRecord: Codable, Sendable, Equatable {
+    public var roleBinding: RoleAssignment?
+    public var orchestrationPrompt: String?
     public var id: SessionID
     public var threadID: ThreadID
     public var instanceID: InstanceID
@@ -805,7 +853,8 @@ public struct SessionRecord: Codable, Sendable, Equatable {
     /// Nil for native sessions with in-place switching. Headless CLI models
     /// retain their own resume id and context cursor within the same thread.
     public var boundModelID: String? = nil
-    /// Older model-bound sessions used the CLI's default level.
+    /// The reasoning level selected when this model-bound session was created;
+    /// nil if the provider had not yet published it.
     public var boundEffort: String? = nil
     public var status: SessionStatus
     /// Last timeline ordinal this session has seen (§8.3).
@@ -817,4 +866,10 @@ public struct SessionRecord: Codable, Sendable, Equatable {
     public var context: SessionContext?
     public var environmentRevision: UInt64? = nil
     public var createdAt: Date
+    /// The team member this session belongs to (MA-50), and the handbook revision it was opened with.
+    public var memberID: String? = nil
+    public var memberRevision: Int? = nil
+    /// The team state (roster and notes) this member's session was last told,
+    /// as `MemberBrief.digest`. Nil until a turn went out on it.
+    public var briefDigest: String? = nil
 }

@@ -155,7 +155,7 @@ Run an isolated development daemon without touching `~/.veil`:
 make run-host
 # In another terminal:
 eval "$(make cli-dev)"
-Apps/VeilCLI/.build/debug/veil status
+.build/debug/veil status
 ```
 
 ### `veil` CLI Overview
@@ -183,12 +183,13 @@ Run `veil --help` for the full command list (`approve`, `deny`, `git`, `workspac
 
 ---
 
-## Roadmap
+## Orchestration and devices
 
-Designed in [`docs/`](./docs/README.md) and scheduled for upcoming milestones:
+Configure role presets in Workflow settings. In a Git thread, use the team menu or the Pipelines inspector to start a gated run. Review the isolated changes before applying them to the parent workspace.
 
-- **Role-based Multi-Agent Orchestrator & Pipelines** ([Requirements §4.7](./docs/01-requirements.md)): Assign dedicated models per role (explore, code, review, verify) with structured approval gates.
-- **Live Mobile Surfaces**: Side-by-side iOS Simulator / device (`veil-devicebridge`) and Android Emulator / device (`adb` + `scrcpy-server`) streaming and takeover inside the Mac inspector.
+The Devices inspector offers low-rate previews through Xcode and Android SDK tools. Only simulators started by Veil and explicitly shared with a thread can be used by an agent. Streaming video, iOS gesture input and agent access to physical devices remain open.
+
+[Setup, validation and remaining milestones](./docs/04-orchestration.en.md) · [简体中文](./docs/04-orchestration.md)
 
 ---
 

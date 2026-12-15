@@ -105,6 +105,140 @@ final class Harness: Sendable {
         await harness.shutdown()
     }
 
+
+    @Test func kernelExitDoesNotWaitForGrandchildrenHoldingStdout() async throws {
+        let directory = NSTemporaryDirectory() + "veil-fake-kernel-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let executable = directory + "/fake-browser.app/Contents/MacOS/veil-browser"
+        try FileManager.default.createDirectory(atPath: executable.replacingOccurrences(of: "/veil-browser", with: ""), withIntermediateDirectories: true)
+        let script = """
+        #!/usr/bin/env python3
+        import json, struct, subprocess, sys
+
+        payload = json.dumps({"ev": "ready", "layer": False}).encode()
+        body = bytes([0x81]) + payload
+        sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
+        sys.stdout.buffer.flush()
+        subprocess.Popen(["/bin/sleep", "2"], stdout=sys.stdout, stderr=subprocess.DEVNULL)
+        """
+        try script.write(toFile: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable)
+
+        let exited = OSAllocatedUnfairLock(initialState: Int32?.none)
+        let kernel = try await BrowserKernel.launch(
+            BrowserKernelConfiguration(appPath: directory + "/fake-browser.app", rootDirectory: directory + "/root", downloadsDirectory: directory + "/downloads"),
+            handlers: KernelHandlers(
+                event: { _, _ in },
+                devtools: { _, _, _ in },
+                video: { _, _ in },
+                exited: { status, _ in exited.withLock { $0 = status } }
+            ),
+            environment: ProcessInfo.processInfo.environment
+        )
+        let deadline = ContinuousClock.now + .seconds(1)
+        while exited.withLock({ $0 == nil }), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(exited.withLock { $0 } != nil)
+        _ = kernel
+    }
+
+
+    @Test func materializeJoinsInFlightEvenAfterThePageIsRegistered() async throws {
+        let harness = try await Harness(app: "/nonexistent-veil-browser.app")
+        defer { Task { await harness.shutdown() } }
+        let surface = SurfaceID.make()
+        let channel = DevToolsChannel(page: 1) { _ in }
+        let partial = LivePage(surface: surface, kernelPage: 1, driver: PageDriver(page: 1, channel: channel))
+        harness.service.state.withLock {
+            $0.pages[surface] = partial
+            $0.materializing[surface] = Task<LivePage, any Error> {
+                try await Task.sleep(for: .milliseconds(150))
+                return partial
+            }
+        }
+
+        let started = ContinuousClock.now
+        let page = try await harness.service.materialize(surface, url: "about:blank", consoleCapture: false, policy: [:])
+        #expect(page === partial)
+        let elapsed = started.duration(to: .now)
+        let elapsedMs = elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+        #expect(elapsedMs >= 100)
+        await harness.shutdown()
+    }
+
+
+    @Test func failedInitialMaterializeClosesThePageRecord() async throws {
+        let harness = try await Harness(app: "/nonexistent-veil-browser.app")
+        defer { Task { await harness.shutdown() } }
+
+        await #expect(throws: KernelError.self) {
+            _ = try await harness.service.openForPerson(thread: nil, url: "about:blank")
+        }
+        var openPages = await harness.processor.read { $0.browserPages.values.filter { $0.status == .open } }
+        #expect(openPages.isEmpty)
+
+        let opened = await harness.call("veil_browser_open", ["url": JSON("about:blank"), "show": false])
+        #expect(opened.isError)
+        openPages = await harness.processor.read { $0.browserPages.values.filter { $0.status == .open } }
+        #expect(openPages.isEmpty)
+        await harness.shutdown()
+    }
+
+
+    @Test func ensureLiveDiscardsZombiePageWhoseKernelIsGone() async throws {
+        let harness = try await Harness(app: "/nonexistent-veil-browser.app")
+        defer { Task { await harness.shutdown() } }
+        let surface = SurfaceID.make()
+        _ = try await harness.processor.submit(.browser(.pageOpened(BrowserPageSeed(id: surface, threadID: nil, origin: .user, url: "about:blank"))))
+        let channel = DevToolsChannel(page: 1) { _ in }
+        let zombie = LivePage(surface: surface, kernelPage: 1, driver: PageDriver(page: 1, channel: channel),
+                              kernelStamp: ProcessStamp(pid: 900_003, startSeconds: 3, startMicros: 3))
+        harness.service.state.withLock {
+            $0.pages[surface] = zombie
+            $0.byKernel[BrowserService.State.KernelPageKey(stamp: zombie.kernelStamp, page: 1)] = zombie
+        }
+
+        do {
+            _ = try await harness.service.ensureLive(surface)
+            Issue.record("ensureLive should fail because the test browser is not installed")
+        } catch {}
+        #expect(harness.service.live(surface) == nil)
+        let record = await harness.processor.read { $0.browserPages[surface] }
+        #expect(record?.status == .open)
+        await harness.shutdown()
+    }
+
+    @Test func kernelExitOnlyDetachesPagesFromThatKernelGeneration() async throws {
+        let harness = try await Harness(app: "/nonexistent-veil-browser.app")
+        defer { Task { await harness.shutdown() } }
+
+        let oldStamp = ProcessStamp(pid: 900_001, startSeconds: 1, startMicros: 1)
+        let newStamp = ProcessStamp(pid: 900_002, startSeconds: 2, startMicros: 2)
+        let oldSurface = SurfaceID.make()
+        let newSurface = SurfaceID.make()
+        let oldChannel = DevToolsChannel(page: 1) { _ in }
+        let newChannel = DevToolsChannel(page: 1) { _ in }
+        let oldPage = LivePage(surface: oldSurface, kernelPage: 1, driver: PageDriver(page: 1, channel: oldChannel), kernelStamp: oldStamp)
+        let newPage = LivePage(surface: newSurface, kernelPage: 1, driver: PageDriver(page: 1, channel: newChannel), kernelStamp: newStamp)
+        harness.service.state.withLock {
+            $0.pages[oldSurface] = oldPage
+            $0.pages[newSurface] = newPage
+            $0.byKernel[BrowserService.State.KernelPageKey(stamp: oldStamp, page: 1)] = oldPage
+            $0.byKernel[BrowserService.State.KernelPageKey(stamp: newStamp, page: 1)] = newPage
+        }
+
+        harness.service.kernelExited(0, kernelStamp: oldStamp)
+        #expect(harness.service.live(oldSurface) == nil)
+        #expect(harness.service.live(newSurface) === newPage)
+        let mappedNewPage = harness.service.state.withLock { $0.byKernel[BrowserService.State.KernelPageKey(stamp: newStamp, page: 1)] }
+        #expect(mappedNewPage === newPage)
+
+        harness.service.kernelExited(0, kernelStamp: newStamp)
+        #expect(harness.service.live(newSurface) == nil)
+        await harness.shutdown()
+    }
+
     @Test func snapshotActAndFinish() async throws {
         guard let app = Kernel.appPath else { return }
         let fixture = try Fixture()
@@ -192,7 +326,7 @@ final class Harness: Sendable {
         let opened = await harness.call("veil_browser_open", ["url": JSON(fixture.base + "/index.html")])
         #expect(opened.isError == false)
 
-        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil)
         let refused = await harness.call("veil_browser_snapshot")
         #expect(refused.json["error"]?["code"]?.string == "control_taken")
         #expect(refused.json["snapshot"] == nil)
@@ -200,7 +334,7 @@ final class Harness: Sendable {
         let space = await harness.processor.read { $0.browserSpaces[harness.thread] }
         #expect(space?.waitingHandback == true)
 
-        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil)
         let after = await harness.call("veil_browser_snapshot")
         #expect(after.isError == false)
         #expect((after.json["epoch"]?.int ?? 0) > (opened.json["epoch"]?.int ?? 0))
@@ -333,12 +467,12 @@ final class Harness: Sendable {
         let kernel = try await BrowserKernel.launch(
             configuration,
             handlers: KernelHandlers(
-                event: { event in
+                event: { event, _ in
                     if event["ev"]?.string == "created" { created.withLock { $0 = true } }
                 },
-                devtools: { _, _ in },
-                video: { _ in },
-                exited: { _ in }
+                devtools: { _, _, _ in },
+                video: { _, _ in },
+                exited: { _, _ in }
             ),
             environment: ProcessInfo.processInfo.environment
         )

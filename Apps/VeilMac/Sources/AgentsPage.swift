@@ -11,6 +11,8 @@ struct AgentsPage: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
     @State private var refreshing = false
+    @State private var checkResult: String?
+    @State private var checkFailed = false
     @State private var updateAll = false
     @State private var copiedPrompt = false
     @State private var addAccountDriver: AddAccountSelection?
@@ -43,6 +45,8 @@ struct AgentsPage: View {
     private var installedEnginesCount: Int { realGroups.filter(\.isInstalled).count }
     private var totalAccountsCount: Int { realGroups.reduce(0) { $0 + $1.accounts.count } }
 
+    private var updateCount: Int { realGroups.filter(\.hasUpdate).count }
+
     /// Installs Veil may update by itself (ONB-05); deduplicate by driver so
     /// multiple accounts sharing one CLI update once.
     private var updatable: [VPProviderInstance] {
@@ -61,8 +65,8 @@ struct AgentsPage: View {
                         HStack(spacing: 6) {
                             summaryPill(String(localized: "agents.summary.installed \(installedEnginesCount) \(realGroups.count)"))
                             summaryPill(String(localized: "agents.summary.accounts \(totalAccountsCount)"))
-                            if !updatable.isEmpty {
-                                summaryPill(String(localized: "agents.summary.updatable \(updatable.count)"), accent: true)
+                            if updateCount > 0 {
+                                summaryPill(String(localized: "agents.summary.updatable \(updateCount)"), accent: true)
                             }
                         }
                     }
@@ -115,6 +119,20 @@ struct AgentsPage: View {
                 }
             }
 
+            if let checkResult {
+                Text(verbatim: checkResult)
+                    .font(.callout)
+                    .foregroundStyle(checkFailed ? VeilTheme.warning : VeilTheme.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .task(id: checkResult) {
+                        guard !checkFailed else { return }
+                        try? await Task.sleep(for: .seconds(6))
+                        if !Task.isCancelled { self.checkResult = nil }
+                    }
+            }
+
             if groups.isEmpty && !host.shell.hasSnapshot {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if groups.isEmpty {
@@ -135,6 +153,13 @@ struct AgentsPage: View {
                             selectedAccountID: $selectedAccountID,
                             activeTab: $activeTab,
                             onAddAccount: { driver in addAccountDriver = AddAccountSelection(driver: driver) },
+                            onUpdate: { provider in
+                                Task {
+                                    if let plan = await host.setupPlan(instance: provider.id, forUpdate: true) {
+                                        pendingPlan = SetupPlanItem(provider: provider, plan: plan)
+                                    }
+                                }
+                            },
                             onRefreshInstance: { instanceID in refresh(instanceID) },
                             onOpenSetupPlan: { provider in
                                 if provider.usesModelProviders && provider.state == .notLoggedIn {
@@ -176,9 +201,7 @@ struct AgentsPage: View {
             .environment(host)
         }
         .sheet(item: $pendingPlan) { item in
-            SetupConfirmSheet(provider: item.provider, plan: item.plan) {
-                Task { await host.startSetup(instance: item.provider.id, action: item.plan.action) }
-            }
+            AccountLoginSheet(provider: item.provider, target: "", plan: item.plan)
         }
     }
 
@@ -214,9 +237,23 @@ struct AgentsPage: View {
     }
 
     private func refresh(_ instance: String) {
+        guard !refreshing else { return }
         refreshing = true
+        checkResult = nil
         Task {
-            await host.refreshProviders(instance: instance)
+            if let response = await host.checkAgentUpdates(instance: instance) {
+                let checked = response.providers.filter { !$0.isSynthetic && (instance.isEmpty || $0.id == instance) }
+                let failures = response.updateCheckFailures.map(VeilLabels.driver).joined(separator: ", ")
+                checkFailed = !failures.isEmpty
+                let count = Set(checked.filter { !$0.availableVersion.isEmpty }.map(\.driver)).count
+                if checkFailed {
+                    checkResult = String(localized: "agents.check_failed \(failures)")
+                } else if count > 0 {
+                    checkResult = String(localized: "agents.summary.updatable \(count)")
+                } else {
+                    checkResult = String(localized: "agents.no_updates")
+                }
+            }
             if host.connection == .connected { await host.agentLibrary.load(host) }
             refreshing = false
         }
@@ -289,9 +326,7 @@ struct AgentCard: View {
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .topLeading)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
         .sheet(item: Binding(get: { plan.map(PlanBox.init) }, set: { plan = $0?.plan })) { box in
-            SetupConfirmSheet(provider: provider, plan: box.plan) {
-                Task { await host.startSetup(instance: provider.id, action: box.plan.action) }
-            }
+            AccountLoginSheet(provider: provider, target: "", plan: box.plan)
         }
         .sheet(item: $sheet) { sheet in
             Group {
@@ -302,6 +337,7 @@ struct AgentCard: View {
                 case .diagnostics: DiagnosticsSheet(instanceID: provider.id, driver: provider.driver)
                 case .rename: RenameAccountSheet(provider: provider)
                 case .apiKey: APIKeySheet(provider: provider)
+                case .cloudAuth: CloudAuthSheet(provider: provider)
                 }
             }
             .environment(host)
@@ -315,7 +351,11 @@ struct AgentCard: View {
             }
             Button("setup.confirm.cancel", role: .cancel) {}
         } message: {
-            Text("agents.account.delete.message \(name)")
+            if siblingCount == 1 {
+                Text("agents.account.delete.last \(name)")
+            } else {
+                Text("agents.account.delete.message \(name)")
+            }
         }
     }
 
@@ -377,11 +417,9 @@ struct AgentCard: View {
         if let onAddAccount {
             Button("agents.account.add_another") { onAddAccount(provider.driver) }
         }
-        if siblingCount > 1 {
-            Divider()
-            Button("agents.account.delete", role: .destructive) { confirmDelete = true }
-                .disabled(setup.isRunning)
-        }
+        Divider()
+        Button("agents.account.delete", role: .destructive) { confirmDelete = true }
+            .disabled(setup.isRunning)
     }
 
     @ViewBuilder private var action: some View {
@@ -440,7 +478,7 @@ struct AgentCard: View {
         case .ready, .updateAvailable, .cannotAutoUpdate:
             // 可更新 shows current → new instead of the plain version (§5.4).
             if provider.state != .ready, !provider.availableVersion.isEmpty {
-                line(String(localized: "agents.version_arrow \(provider.version) \(provider.availableVersion)"), .primary)
+                line(String(localized: "agents.version_arrow \(provider.updateFromVersion) \(provider.availableVersion)"), .primary)
             } else {
                 line(summary, .secondary)
             }
@@ -481,6 +519,9 @@ struct AgentCard: View {
             if installed, !provider.isSynthetic, !setup.isRunning, !provider.capabilities.apiKeyEnvVar.isEmpty {
                 footerLink(provider.authMode == .apiKey ? "agents.apikey.manage" : "agents.apikey.use") { sheet = .apiKey }
             }
+            if installed, !provider.isSynthetic, !setup.isRunning, !provider.capabilities.cloudProviders.isEmpty {
+                footerLink(provider.authMode == .cloudProvider ? "agents.cloud.manage" : "agents.cloud.use") { sheet = .cloudAuth }
+            }
             if installed, !provider.isSynthetic, !setup.isRunning, provider.usesModelProviders {
                 footerLink("agents.providers.manage") { window.providerSetup = .modelProviders(provider) }
             } else if provider.isReady, !setup.isRunning, !provider.capabilities.accountLoginTargets.isEmpty {
@@ -488,7 +529,7 @@ struct AgentCard: View {
                     .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
             }
             if showsOutput { footerLink("setup.output.show") { sheet = .output } }
-            if let browserLink { footerLink("agents.continue_in_browser") { NSWorkspace.shared.open(browserLink) } }
+            if browserLink != nil { footerLink("agents.continue_in_browser") { setup.openLogin() } }
             if showsDiagnostics { footerLink("agents.diagnostics") { sheet = .diagnostics } }
             if installed, !showsOutput, browserLink == nil, !showsDiagnostics {
                 Text(verbatim: location)

@@ -1,5 +1,6 @@
 #include "page.h"
 
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <time.h>
 
@@ -17,9 +18,43 @@
 #include "kernel.h"
 #include "protocol.h"
 
+@interface VeilDevToolsWindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic, assign) veil::Page* page;
+@end
+
+@implementation VeilDevToolsWindowDelegate
+
+- (void)windowDidResize:(NSNotification*)notification {
+  NSPanel* panel = (NSPanel*)notification.object;
+  NSView* content = panel.contentView;
+  for (NSView* subview in content.subviews) {
+    subview.frame = content.bounds;
+    subview.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  }
+}
+
+- (void)windowWillClose:(NSNotification*)notification {
+  (void)notification;
+  if (_page) {
+    veil::Page* page = _page;
+    _page = nullptr;
+    page->OnDevToolsWindowClosed();
+  }
+}
+
+@end
+
 namespace veil {
 
 namespace {
+
+class DevToolsClient : public CefClient {
+ public:
+  DevToolsClient() = default;
+
+ private:
+  IMPLEMENT_REFCOUNTING(DevToolsClient);
+};
 
 constexpr int kInternalDevToolsIdBase = 1000000000;
 constexpr int kMaxInitialScreenshotRetries = 5;
@@ -397,6 +432,9 @@ void Page::Resize(int width, int height, double scale) {
   }
   if (presenting_ && window_host_) {
     if (uint32_t cid = window_host_->context_id(); cid != 0) {
+      // A same-size resize asks us to resync a viewer that missed the last
+      // report. A static page may never change its context or size again.
+      if (!size_changed) reported_context_ = -1;
       ReportLayer(cid, pixel_width, pixel_height, eff);
     }
   }
@@ -779,6 +817,92 @@ void Page::SendDevTools(const std::string& json) {
   browser_->GetHost()->SendDevToolsMessage(json.data(), json.size());
 }
 
+void Page::ShowDevTools(bool open) {
+  if (!browser_) return;
+  if (!open) {
+    CloseDevToolsWindow();
+    return;
+  }
+  if (devtools_window_ != nullptr) {
+    NSPanel* existing = (__bridge NSPanel*)devtools_window_;
+    if (browser_->GetHost()->HasDevTools()) {
+      [existing makeKeyAndOrderFront:nil];
+      [existing orderFrontRegardless];
+      return;
+    }
+    CloseDevToolsWindow();
+  }
+
+  NSPanel* panel = [[NSPanel alloc]
+      initWithContentRect:NSMakeRect(160, 120, 1040, 740)
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                          NSWindowStyleMaskResizable
+                  backing:NSBackingStoreBuffered
+                    defer:NO];
+  panel.releasedWhenClosed = NO;
+  panel.hidesOnDeactivate = NO;
+  panel.title = @"Veil DevTools";
+  panel.minSize = NSMakeSize(520, 360);
+  panel.contentView.autoresizesSubviews = YES;
+
+  VeilDevToolsWindowDelegate* delegate = [[VeilDevToolsWindowDelegate alloc] init];
+  delegate.page = this;
+  panel.delegate = delegate;
+
+  devtools_window_ = (__bridge_retained void*)panel;
+  devtools_delegate_ = (__bridge_retained void*)delegate;
+
+  CefWindowInfo window_info;
+  window_info.SetAsChild(CAST_NSVIEW_TO_CEF_WINDOW_HANDLE(panel.contentView), CefRect(0, 0, 1040, 740));
+  CefBrowserSettings settings;
+  browser_->GetHost()->ShowDevTools(window_info, new DevToolsClient(), settings, CefPoint());
+
+  NSView* content = panel.contentView;
+  for (NSView* subview in content.subviews) {
+    subview.frame = content.bounds;
+    subview.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  }
+  [panel makeKeyAndOrderFront:nil];
+  [panel orderFrontRegardless];
+}
+
+void Page::CloseDevToolsWindow() {
+  if (devtools_delegate_ != nullptr) {
+    VeilDevToolsWindowDelegate* delegate = (__bridge_transfer VeilDevToolsWindowDelegate*)devtools_delegate_;
+    devtools_delegate_ = nullptr;
+    delegate.page = nullptr;
+  }
+  NSPanel* panel = nil;
+  if (devtools_window_ != nullptr) {
+    panel = (__bridge_transfer NSPanel*)devtools_window_;
+    devtools_window_ = nullptr;
+    panel.delegate = nil;
+  }
+  if (browser_ && browser_->GetHost()->HasDevTools()) {
+    browser_->GetHost()->CloseDevTools();
+  }
+  if (panel != nil) {
+    [panel orderOut:nil];
+    [panel close];
+  }
+}
+
+void Page::OnDevToolsWindowClosed() {
+  if (devtools_delegate_ != nullptr) {
+    VeilDevToolsWindowDelegate* delegate = (__bridge_transfer VeilDevToolsWindowDelegate*)devtools_delegate_;
+    devtools_delegate_ = nullptr;
+    delegate.page = nullptr;
+  }
+  if (devtools_window_ != nullptr) {
+    NSPanel* panel = (__bridge_transfer NSPanel*)devtools_window_;
+    devtools_window_ = nullptr;
+    panel.delegate = nil;
+  }
+  if (browser_ && browser_->GetHost()->HasDevTools()) {
+    browser_->GetHost()->CloseDevTools();
+  }
+}
+
 // MARK: Life span
 
 bool Page::OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id,
@@ -832,6 +956,7 @@ void Page::ClearPopup(int page_id) {
 }
 
 void Page::DetachForShutdown() {
+  CloseDevToolsWindow();
   ++present_generation_;
   ++initial_screenshot_generation_;
   ++resize_screenshot_generation_;
@@ -892,12 +1017,14 @@ void Page::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
 }
 
 bool Page::DoClose(CefRefPtr<CefBrowser> browser) {
+  CloseDevToolsWindow();
   StopScreencast();
   if (window_host_) window_host_->CloseWindow();
   return true;
 }
 
 void Page::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
+  CloseDevToolsWindow();
   for (auto& entry : dialogs_) {
     CefRefPtr<CefDictionaryValue> event = Event("dialogClosed");
     event->SetInt("id", entry.first);

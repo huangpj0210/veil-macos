@@ -117,7 +117,9 @@ actor SessionManager {
         let instanceID: InstanceID
         let driver: String
         let revision: UInt64
+        let compactWindow: UInt32?
         let mcpTokens: [String]
+        let toolScope: SessionToolScope
         let tracker: TurnTracker
         let reader: Task<Void, Never>
     }
@@ -125,6 +127,9 @@ actor SessionManager {
     enum StartTurnOutcome: Sendable {
         case delivered
         case skippedInactive
+        /// The stored native session could not be resumed. The session never
+        /// opened, so none of the turn's input was sent.
+        case resumeRefused
     }
 
     struct TurnLaunchState: Sendable {
@@ -132,7 +137,13 @@ actor SessionManager {
         var isInterruptRequested: Bool
         var runtimeMode: RuntimeMode?
 
-        init(isActive: Bool, isInterruptRequested: Bool = false, runtimeMode: RuntimeMode? = nil) {
+        var modeUnavailable: Bool
+        var toolScope: SessionToolScope
+
+        init(isActive: Bool, isInterruptRequested: Bool = false, runtimeMode: RuntimeMode? = nil,
+             modeUnavailable: Bool = false, toolScope: SessionToolScope = .init(.ordinary)) {
+            self.toolScope = toolScope
+            self.modeUnavailable = modeUnavailable
             self.isActive = isActive
             self.isInterruptRequested = isInterruptRequested
             self.runtimeMode = runtimeMode
@@ -145,6 +156,7 @@ actor SessionManager {
     private let instance: @Sendable (InstanceID) async -> InstanceRecord?
     private let observer: any ProcessObserver
     private let traceDirectory: String?
+    private let diagnostics: ProtocolDiagnostics?
     /// Issues a host MCP credential for a thread's session (§8.6).
     private let mcp: HostMCPServer?
     private let commandOutput: CommandOutputHub?
@@ -158,7 +170,7 @@ actor SessionManager {
 
     init(drivers: DriverRegistry, pump: EventPump, library: AgentLibrary,
          instance: @escaping @Sendable (InstanceID) async -> InstanceRecord?, observer: any ProcessObserver, traceDirectory: String?,
-         mcp: HostMCPServer? = nil, commandOutput: CommandOutputHub? = nil, blobs: Blobs? = nil,
+         diagnostics: ProtocolDiagnostics? = nil, mcp: HostMCPServer? = nil, commandOutput: CommandOutputHub? = nil, blobs: Blobs? = nil,
          turnLaunchState: @escaping @Sendable (TurnID) async -> TurnLaunchState = { _ in TurnLaunchState(isActive: true) }) {
         self.drivers = drivers
         self.pump = pump
@@ -166,6 +178,7 @@ actor SessionManager {
         self.instance = instance
         self.observer = observer
         self.traceDirectory = traceDirectory
+        self.diagnostics = diagnostics
         self.mcp = mcp
         self.commandOutput = commandOutput
         self.blobs = blobs
@@ -174,16 +187,22 @@ actor SessionManager {
 
     var liveCount: Int { live.count }
 
-    private func ensure(_ effect: StartTurnEffect) async throws -> Live {
+    private func ensure(_ effect: StartTurnEffect, toolScope: SessionToolScope) async throws -> Live {
         guard !closing else { throw ProviderFailure(VPErrorCode.hostShuttingDown) }
         closedInstances.remove(effect.instanceID)
         // The effect worker serializes opens in the thread's lane. Only a
         // cache miss needs the environment, MCP endpoint or native resume id.
         let revision = await library.revision(effect.instanceID)
+        let compactWindow = await instance(effect.instanceID)?.preferences.compactWindow
         // The lane is idle between turns. Never terminate a different thread
         // that still has a command, approval or stream in flight.
-        let obsolete = live.filter { $0.value.threadID == effect.threadID &&
-            $0.value.instanceID == effect.instanceID && $0.value.revision != revision }
+        // A native client may cache tools/list. Refresh its credential and
+        // catalog when this session's member permissions change.
+        let obsolete = live.filter { id, entry in
+            entry.threadID == effect.threadID && entry.instanceID == effect.instanceID &&
+                (entry.revision != revision || entry.compactWindow != compactWindow ||
+                 (id == effect.sessionID && entry.toolScope != toolScope))
+        }
         for (id, entry) in obsolete {
             live[id] = nil
             revokeTokens(entry.mcpTokens)
@@ -200,17 +219,17 @@ actor SessionManager {
         if let task = inFlightEnsures[effect.sessionID] {
             return try await task.value
         }
-        let task = Task<Live, any Error> { try await openLiveSession(effect) }
+        let task = Task<Live, any Error> { try await openLiveSession(effect, toolScope: toolScope) }
         inFlightEnsures[effect.sessionID] = task
         defer { inFlightEnsures.removeValue(forKey: effect.sessionID) }
         return try await task.value
     }
 
-    private func openLiveSession(_ effect: StartTurnEffect) async throws -> Live {
+    private func openLiveSession(_ effect: StartTurnEffect, toolScope: SessionToolScope) async throws -> Live {
         guard let driver = drivers[effect.driver] else { throw ProviderFailure(VPErrorCode.providerNotFound, ["driver": effect.driver]) }
         guard let record = await instance(effect.instanceID) else { throw ProviderFailure(VPErrorCode.providerNotFound) }
         let selected = record.models.first { $0.id == effect.selection.model }
-        let includeServers = selected?.supportsExternalMCP ?? true
+        let includeServers = effect.readOnlyRole != true && toolScope.context != .answer && (selected?.supportsExternalMCP ?? true)
         let launch: (environment: [String: String], revision: UInt64, servers: [SessionMCPServer])
         let compatSpecs: [CompatServerSpec]
         do {
@@ -231,8 +250,10 @@ actor SessionManager {
                                      environment: launch.environment,
                                      executablePath: record.executablePath, processObserver: observer,
                                      traceDirectory: (launch.servers.isEmpty && compatSpecs.isEmpty) ? traceDirectory : nil)
+        request.diagnostics = diagnostics
         request.externalMCP = launch.servers
         request.environmentRevision = launch.revision
+        if record.capabilities.nativeCompactWindow == true { request.compactWindow = record.preferences.compactWindow }
         request.selectedModel = selected
         request.defaultModelID = record.models.first(where: \.isDefault)?.id
         request.environment["VEIL_THREAD_ID"] = effect.threadID.rawValue
@@ -242,12 +263,13 @@ actor SessionManager {
         }
         var issuedTokens: [String] = []
         let disabledBuiltin = await library.disabledBuiltinGroups(for: record, projectID: effect.projectID)
-        if disabledBuiltin.count < VPBuiltinMcpGroup.allCases.count,
+        if effect.stageReport == true, disabledBuiltin.contains(.tasks) { throw ProviderFailure(VPErrorCode.providerUnsupported) }
+        if effect.readOnlyRole != true || effect.stageReport == true, disabledBuiltin.count < VPBuiltinMcpGroup.allCases.count,
            let builtinEndpoint = mcp?.issue(
-            for: effect.threadID,
-            videoInput: record.capabilities.videoInput,
+            for: effect.threadID, sessionID: effect.sessionID, reportOnly: effect.readOnlyRole == true,
+            stageReporting: effect.stageReport == true, videoInput: record.capabilities.videoInput,
             inlineVideoResource: record.capabilities.mcpInlineVideoResource,
-            disabledGroups: disabledBuiltin
+            disabledGroups: disabledBuiltin, scope: toolScope
         ) {
             request.mcp = builtinEndpoint
             issuedTokens.append(builtinEndpoint.token)
@@ -345,7 +367,7 @@ actor SessionManager {
             await self?.ended(sessionID, tracker: tracker, error: exitError)
         }
         let entry = Live(session: session, threadID: threadID, instanceID: effect.instanceID, driver: effect.driver, revision: launch.revision,
-                         mcpTokens: issuedTokens, tracker: tracker, reader: reader)
+                         compactWindow: record.preferences.compactWindow, mcpTokens: issuedTokens, toolScope: toolScope, tracker: tracker, reader: reader)
         live[effect.sessionID] = entry
         return entry
     }
@@ -384,6 +406,14 @@ actor SessionManager {
 
     func isLive(_ id: SessionID) -> Bool { live[id] != nil }
 
+    /// Skip preparatory work for an outbox turn that has already finished.
+    func isTurnActive(_ id: TurnID) async -> Bool { await turnLaunchState(id).isActive }
+
+    private func unavailableMode(_ effect: StartTurnEffect) -> (Command, StartTurnOutcome) {
+        (.turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.providerUnsupportedMode),
+                          sessionIsLive: live[effect.sessionID] != nil), .skippedInactive)
+    }
+
     func startTurn(_ effect: StartTurnEffect) async -> (command: Command, outcome: StartTurnOutcome) {
         let initial = await turnLaunchState(effect.turnID)
         guard initial.isActive else { return (.effectCompleted, .skippedInactive) }
@@ -392,12 +422,26 @@ actor SessionManager {
                                                      turnID: effect.turnID, event: .turnCompleted(.interrupted))]),
                     .skippedInactive)
         }
+        guard !initial.modeUnavailable else { return unavailableMode(effect) }
         var effectiveEffect = effect
         if let latestMode = initial.runtimeMode {
             effectiveEffect.runtimeMode = latestMode
         }
+        let entry: Live
         do {
-            let entry = try await ensure(effectiveEffect)
+            entry = try await ensure(effectiveEffect, toolScope: initial.toolScope)
+        } catch let failure as ProviderFailure {
+            let isLive = live[effect.sessionID] != nil
+            // A live entry was never asked to resume anything.
+            let refusedResume = !isLive && effect.resumeNativeSessionID != nil && failure.error.code == VPErrorCode.providerSessionLost
+            return (.turnStartFailed(turnID: effect.turnID, error: failure.error, sessionIsLive: isLive),
+                    refusedResume ? .resumeRefused : .skippedInactive)
+        } catch {
+            log.error("open session failed: \(String(describing: error), privacy: .public)")
+            return (.turnStartFailed(turnID: effect.turnID, error: DomainError(VPErrorCode.turnStartFailed),
+                                     sessionIsLive: live[effect.sessionID] != nil), .skippedInactive)
+        }
+        do {
             let postEnsure = await turnLaunchState(effect.turnID)
             guard postEnsure.isActive else { return (.effectCompleted, .skippedInactive) }
             if postEnsure.isInterruptRequested {
@@ -405,6 +449,7 @@ actor SessionManager {
                                                          turnID: effect.turnID, event: .turnCompleted(.interrupted))]),
                         .skippedInactive)
             }
+            guard !postEnsure.modeUnavailable else { return unavailableMode(effect) }
             let launchMode = postEnsure.runtimeMode ?? effectiveEffect.runtimeMode
             if launchMode != effectiveEffect.runtimeMode {
                 try? await entry.session.setRuntimeMode(launchMode)
@@ -451,11 +496,23 @@ actor SessionManager {
         return .effectCompleted
     }
 
-    func deliver(sessionID: SessionID, nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async -> Command {
-        do { try await live[sessionID]?.session.respond(nativeRequestID: nativeRequestID, kind: kind, decision: decision) } catch {
-            log.error("deliver decision failed: \(String(describing: error), privacy: .public)")
+    func deliver(sessionID: SessionID, requestID: RequestID, nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async -> Command {
+        guard let session = live[sessionID]?.session else { return .decisionDelivered(requestID: requestID, delivery: .failed) }
+        let delivery = await Self.delivery(to: session, requestID: requestID, nativeRequestID: nativeRequestID, kind: kind, decision: decision)
+        return .decisionDelivered(requestID: requestID, delivery: delivery)
+    }
+
+    static func delivery(to session: any ProviderSession, requestID: RequestID, nativeRequestID: String,
+                         kind: RequestKind, decision: RequestDecision) async -> DecisionDelivery {
+        do {
+            return try await session.deliverDecision(requestID: requestID, nativeRequestID: nativeRequestID, kind: kind, decision: decision)
+        } catch DecisionSendError.notPending {
+            return .failed
+        } catch {
+            // A partial write, lost reply or timeout may have reached the agent.
+            // Do not retry or log provider errors containing the answer.
+            return .uncertain
         }
-        return .effectCompleted
     }
 
     func rollback(sessionID: SessionID, threadID: ThreadID, instanceID: InstanceID, driver: String,
@@ -465,7 +522,7 @@ actor SessionManager {
                                      instanceID: instanceID, driver: driver, selection: selection,
                                      runtimeMode: runtimeMode, workspacePath: workspacePath,
                                      resumeNativeSessionID: resumeNativeSessionID, input: [])
-        let entry = try await ensure(effect)
+        let entry = try await ensure(effect, toolScope: live[sessionID]?.toolScope ?? .init(.ordinary))
         try await entry.session.rollback(turns: turns)
     }
 

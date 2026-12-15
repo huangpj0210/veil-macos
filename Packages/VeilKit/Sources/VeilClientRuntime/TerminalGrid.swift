@@ -87,6 +87,9 @@ public struct TerminalGrid: Sendable {
 
     private var lines: [TerminalLine]
     private var head: Int = 0
+    /// Stable row coordinates for a reader while the bounded buffer rolls.
+    public private(set) var firstRowID = 0
+    public private(set) var historyStartID = 0
     /// Number of lines currently stored (scrollback + active rows). Always >= rows.
     public private(set) var totalLines: Int
     public private(set) var generation: UInt64 = 1
@@ -136,6 +139,8 @@ public struct TerminalGrid: Sendable {
 
     public mutating func clearAll(blank: TerminalCell = .blank) {
         let gen = nextGeneration()
+        firstRowID &+= totalLines
+        historyStartID = firstRowID
         head = 0
         totalLines = rows
         for i in 0..<rows {
@@ -145,6 +150,8 @@ public struct TerminalGrid: Sendable {
 
     public mutating func clearScrollback() {
         guard scrollbackCount > 0 else { return }
+        firstRowID &+= scrollbackCount
+        historyStartID = firstRowID
         head = (head + scrollbackCount) % lines.count
         totalLines = rows
         _ = nextGeneration()
@@ -167,6 +174,7 @@ public struct TerminalGrid: Sendable {
                     let newBottom = (head + totalLines) % lines.count
                     lines[newBottom].reset(cols: cols, blank: blank, generation: gen)
                     head = (head + 1) % lines.count
+                    firstRowID &+= 1
                 }
             }
             return
@@ -242,6 +250,7 @@ public struct TerminalGrid: Sendable {
         let maxTotal = rows + maxScrollback
         if totalLines > maxTotal {
             let excess = totalLines - maxTotal
+            firstRowID &+= excess
             head = (head + excess) % lines.count
             totalLines = maxTotal
         }
@@ -260,7 +269,8 @@ public struct TerminalGrid: Sendable {
         var result = ""
         for absRow in minRow...maxRow {
             let line = line(atAbsoluteRow: absRow)
-            let c0 = absRow == minRow ? max(0, min(cols, start.col)) : 0
+            var c0 = absRow == start.row ? max(0, min(cols, start.col)) : 0
+            if c0 > 0 && c0 < cols && line.cells[c0].isWideContinuation { c0 -= 1 }
             let c1 = absRow == maxRow ? max(0, min(cols, end.col + 1)) : cols
             if c0 < c1 {
                 var sliceEnd = c1
@@ -279,7 +289,7 @@ public struct TerminalGrid: Sendable {
                 }
                 for col in c0..<sliceEnd {
                     let cell = line.cells[col]
-                    if cell.isWideContinuation { continue }
+                    if cell.isWideContinuation || cell.flagSet.contains(.wrapPadding) { continue }
                     if cell.hasGrapheme, let g = line.graphemes?[UInt32(col)] {
                         result.append(g)
                     } else if let scalar = Unicode.Scalar(cell.codepoint) {
@@ -318,57 +328,6 @@ public struct TerminalGrid: Sendable {
             anchor: TerminalPoint(row: point.row, col: left),
             active: TerminalPoint(row: point.row, col: right)
         )
-    }
-
-    public func search(_ query: String, maxMatches: Int = 2000) -> [TerminalSearchMatch] {
-        guard !query.isEmpty, totalLines > 0 else { return [] }
-        let needle = query.lowercased()
-        var matches: [TerminalSearchMatch] = []
-        matches.reserveCapacity(min(64, maxMatches))
-
-        for absRow in 0..<totalLines {
-            let line = line(atAbsoluteRow: absRow)
-            // Build cell-to-character offset mapping only if line contains text.
-            var text = ""
-            var charToCol: [Int] = []
-            text.reserveCapacity(cols)
-            charToCol.reserveCapacity(cols)
-            var lastNonSpace = 0
-            for col in 0..<cols {
-                let cell = line.cells[col]
-                if cell.isWideContinuation { continue }
-                if cell.codepoint != 0x20 || cell.hasGrapheme {
-                    lastNonSpace = col + 1
-                }
-                if cell.hasGrapheme, let g = line.graphemes?[UInt32(col)] {
-                    for ch in g.lowercased() {
-                        text.append(ch)
-                        charToCol.append(col)
-                    }
-                } else if let scalar = Unicode.Scalar(cell.codepoint) {
-                    let lower = String(scalar).lowercased()
-                    for ch in lower {
-                        text.append(ch)
-                        charToCol.append(col)
-                    }
-                }
-            }
-            guard lastNonSpace > 0 else { continue }
-            var searchStart = text.startIndex
-            while let range = text.range(of: needle, range: searchStart..<text.endIndex) {
-                let startCharIdx = text.distance(from: text.startIndex, to: range.lowerBound)
-                let endCharIdx = text.distance(from: text.startIndex, to: range.upperBound) - 1
-                if startCharIdx < charToCol.count, endCharIdx >= startCharIdx, endCharIdx < charToCol.count {
-                    let startCol = charToCol[startCharIdx]
-                    let endCol = charToCol[endCharIdx]
-                    let endCellWidth = line.cells[endCol].isWide ? 2 : 1
-                    matches.append(TerminalSearchMatch(row: absRow, col: startCol, length: max(1, endCol - startCol + endCellWidth)))
-                    if matches.count >= maxMatches { return matches }
-                }
-                searchStart = range.upperBound
-            }
-        }
-        return matches
     }
 
     private mutating func ensureCapacity(_ needed: Int) {

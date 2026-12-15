@@ -58,56 +58,6 @@ extension HostContext {
         await browser?.refreshPolicies()
     }
 
-    func surfaceDataCall(_ op: VPOperation, payload: Data) async throws -> [UInt8] {
-        switch op {
-        case .surfaceDataList:
-            let request = try VPSurfaceDataListRequest(serializedBytes: payload)
-            let limit = request.limit == 0 ? 200 : Int(request.limit)
-            let history = browser?.dataStore.listHistory(query: request.query, limit: limit) ?? []
-            let downloads = browser?.dataStore.listDownloads(query: request.query, limit: limit) ?? []
-            return try Self.encode(VPSurfaceDataListResponse.with {
-                $0.kernelAvailable = browser?.isAvailable ?? false
-                $0.history = history.map { entry in
-                    .with {
-                        $0.id = entry.id
-                        $0.url = entry.url
-                        $0.title = entry.title
-                        $0.visitedAtMs = entry.visitedAtMs
-                        $0.visitCount = entry.visitCount
-                    }
-                }
-                $0.downloads = downloads.map { entry in
-                    .with {
-                        $0.id = entry.id
-                        $0.name = entry.name
-                        $0.path = entry.path
-                        $0.url = entry.url
-                        $0.state = entry.state
-                        $0.receivedBytes = entry.receivedBytes
-                        $0.totalBytes = entry.totalBytes
-                        $0.createdAtMs = entry.createdAtMs
-                    }
-                }
-            })
-        case .surfaceDataClear:
-            let request = try VPSurfaceDataClearRequest(serializedBytes: payload)
-            let outcome = await browser?.clearData(
-                clearHistory: request.clearHistory_p,
-                clearDownloads: request.clearDownloads_p,
-                clearSiteData: request.clearSiteData_p,
-                deleteHistoryIDs: request.deleteHistoryIds,
-                deleteDownloadIDs: request.deleteDownloadIds
-            ) ?? (removedHistory: 0, removedDownloads: 0, clearedSiteData: false)
-            return try Self.encode(VPSurfaceDataClearResponse.with {
-                $0.removedHistory = UInt32(outcome.removedHistory)
-                $0.removedDownloads = UInt32(outcome.removedDownloads)
-                $0.clearedSiteData = outcome.clearedSiteData
-            })
-        default:
-            throw DomainError(VPErrorCode.protocolWrongShape, ["op": op.rawValue])
-        }
-    }
-
     static func vpBrowserPolicy(_ policy: BrowserPolicySetting) -> VPBrowserPolicy {
         switch policy {
         case .ask: .ask
@@ -122,6 +72,66 @@ extension HostContext {
         case .allow: .allow
         case .deny: .deny
         case .unspecified, .UNRECOGNIZED: nil
+        }
+    }
+}
+
+/// The VP calls of one feature, with exactly the host services they use.
+struct SurfaceDataRoutes {
+    let browser: BrowserService?
+
+    init(_ host: HostContext) {
+        browser = host.browser
+    }
+
+    /// Routes for surfaceDataClear, surfaceDataList.
+    static func register(_ routes: inout HostRouter.Builder) {
+        routes.on(.surfaceDataList) { host, request, call in try await Self(host).handleSurfaceDataList(request, call) }
+        routes.on(.surfaceDataClear) { host, request, call in try await Self(host).handleSurfaceDataClear(request, call) }
+    }
+
+    func handleSurfaceDataList(_ request: VPSurfaceDataListRequest, _ call: CallContext) async throws -> VPSurfaceDataListResponse {
+        let limit = request.limit == 0 ? 200 : Int(request.limit)
+        let history = browser?.dataStore.listHistory(query: request.query, limit: limit) ?? []
+        let downloads = browser?.dataStore.listDownloads(query: request.query, limit: limit) ?? []
+        return VPSurfaceDataListResponse.with {
+            $0.kernelAvailable = browser?.isAvailable ?? false
+            $0.history = history.map { entry in
+                .with {
+                    $0.id = entry.id
+                    $0.url = entry.url
+                    $0.title = entry.title
+                    $0.visitedAtMs = entry.visitedAtMs
+                    $0.visitCount = entry.visitCount
+                }
+            }
+            $0.downloads = downloads.map { entry in
+                .with {
+                    $0.id = entry.id
+                    $0.name = entry.name
+                    $0.path = entry.path
+                    $0.url = entry.url
+                    $0.state = entry.state
+                    $0.receivedBytes = entry.receivedBytes
+                    $0.totalBytes = entry.totalBytes
+                    $0.createdAtMs = entry.createdAtMs
+                }
+            }
+        }
+    }
+
+    func handleSurfaceDataClear(_ request: VPSurfaceDataClearRequest, _ call: CallContext) async throws -> VPSurfaceDataClearResponse {
+        let outcome = await browser?.clearData(
+            clearHistory: request.clearHistory_p,
+            clearDownloads: request.clearDownloads_p,
+            clearSiteData: request.clearSiteData_p,
+            deleteHistoryIDs: request.deleteHistoryIds,
+            deleteDownloadIDs: request.deleteDownloadIds
+        ) ?? (removedHistory: 0, removedDownloads: 0, clearedSiteData: false)
+        return VPSurfaceDataClearResponse.with {
+            $0.removedHistory = UInt32(outcome.removedHistory)
+            $0.removedDownloads = UInt32(outcome.removedDownloads)
+            $0.clearedSiteData = outcome.clearedSiteData
         }
     }
 }

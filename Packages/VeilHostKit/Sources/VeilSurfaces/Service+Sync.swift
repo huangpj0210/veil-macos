@@ -50,6 +50,16 @@ final class SerialGate: Sendable {
     }
 }
 
+extension LivePage.State {
+    /// Enqueue the kernel command under the same page lock as the size change.
+    /// BrowserKernel.control only queues the write on its serial writer.
+    mutating func resize(to size: LivePage.Viewport, page: Int, kernel: BrowserKernel?) {
+        viewport = size
+        kernel?.control(["op": "resize", "page": JSON(page), "width": JSON(size.width),
+                         "height": JSON(size.height), "scale": JSON(size.scale)])
+    }
+}
+
 /// Viewer-facing synchronization helpers for `BrowserService`:
 /// cursor arrival acknowledgement, panel visibility state, and viewport overrides.
 extension BrowserService {
@@ -66,6 +76,29 @@ extension BrowserService {
         }
     }
 
+    public func watchPresent(thread: ThreadID) -> AsyncStream<PresentState> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            let stopping = state.withLock { state -> Bool in
+                if state.stopping { return true }
+                state.presentWatchers[thread, default: [:]][id] = continuation
+                return false
+            }
+            if stopping {
+                continuation.finish()
+                return
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.state.withLock { state in
+                    state.presentWatchers[thread]?.removeValue(forKey: id)
+                    if state.presentWatchers[thread]?.isEmpty == true {
+                        state.presentWatchers.removeValue(forKey: thread)
+                    }
+                }
+            }
+        }
+    }
+
     public func viewportOverride(for surface: SurfaceID) -> (width: Int, height: Int, scale: Double)? {
         live(surface)?.state.withLock { $0.viewportOverride }
     }
@@ -73,23 +106,15 @@ extension BrowserService {
     @discardableResult
     func clearViewportOverride(on page: LivePage) async -> (width: Int, height: Int, scale: Double) {
         let fallback = resolvedInitialViewport(for: page.threadID) ?? (1280, 800, 2.0)
-        let restored = page.state.withLock { state -> (width: Int, height: Int, scale: Double) in
+        _ = try? await page.driver.call("Emulation.clearDeviceMetricsOverride", timeout: .seconds(5))
+        let kernel = kernel(for: page)
+        let restored = page.state.withLock { state -> LivePage.Viewport in
             let target = state.preOverrideSize ?? fallback
             state.viewportOverride = nil
             state.preOverrideSize = nil
-            state.width = target.width
-            state.height = target.height
-            state.scale = target.scale
+            state.resize(to: target, page: page.kernelPage, kernel: kernel)
             return target
         }
-        _ = try? await page.driver.call("Emulation.clearDeviceMetricsOverride", timeout: .seconds(5))
-        state.withLock { $0.kernel }?.control([
-            "op": "resize",
-            "page": JSON(page.kernelPage),
-            "width": JSON(restored.width),
-            "height": JSON(restored.height),
-            "scale": JSON(restored.scale),
-        ])
         let deadline = ContinuousClock.now + .milliseconds(500)
         while ContinuousClock.now < deadline {
             if let metrics = try? await page.driver.call("Page.getLayoutMetrics", timeout: .seconds(2)),
@@ -110,12 +135,16 @@ extension BrowserService {
     }
 
     func setPresent(_ visible: Bool, thread: ThreadID, surface: SurfaceID?) async {
-        let seq = state.withLock { state -> UInt64 in
+        let (nextState, watchers) = state.withLock { state -> (PresentState, [AsyncStream<PresentState>.Continuation]) in
             let next = (state.presentState[thread]?.seq ?? 0) + 1
             state.presentState[thread] = (visible: visible, seq: next, surfaceID: surface)
-            return next
+            let snapshot = PresentState(visible: visible, seq: next, surfaceID: surface)
+            let watchers = state.presentWatchers[thread].map { Array($0.values) } ?? []
+            return (snapshot, watchers)
         }
-        _ = seq
+        for watcher in watchers {
+            watcher.yield(nextState)
+        }
         for page in await pages(in: thread) {
             page.broadcast(.page(page.liveState()))
         }
@@ -133,6 +162,7 @@ extension BrowserService {
     /// (§5.2.5 / P2 alignment). Returns immediately when no viewer is watching.
     func waitForCursorArrival(surface: SurfaceID, moveSeq: UInt64, maxWait: Duration = .milliseconds(220)) async {
         guard let page = live(surface), page.hasWatchers, !Task.isCancelled else { return }
+        let kernelStamp = page.kernelStamp
         let token = UUID()
         let timeoutTask = Task.detached { [weak self] in
             try? await Task.sleep(for: maxWait)
@@ -144,7 +174,7 @@ extension BrowserService {
                     if state.stopping || Task.isCancelled || state.pages[surface]?.hasWatchers != true {
                         return true
                     }
-                    state.cursorWaiters[token] = State.CursorWaiter(moveSeq: moveSeq, continuation: continuation)
+                    state.cursorWaiters[token] = State.CursorWaiter(moveSeq: moveSeq, kernelStamp: kernelStamp, continuation: continuation)
                     return false
                 }
                 if shouldResumeNow {
@@ -195,20 +225,6 @@ extension BrowserService {
         }
     }
 
-    func flushDeferredResizes(_ thread: ThreadID) async {
-        let pending = state.withLock { s -> [(SurfaceID, (width: Int?, height: Int?, scale: Double?))] in
-            var mine: [(SurfaceID, (width: Int?, height: Int?, scale: Double?))] = []
-            for (surface, size) in s.deferredResizes where s.pages[surface]?.threadID == thread {
-                mine.append((surface, size))
-                s.deferredResizes.removeValue(forKey: surface)
-            }
-            return mine
-        }
-        for (surface, size) in pending {
-            try? await configure(surface, width: size.width, height: size.height, scale: size.scale, zoom: nil)
-        }
-    }
-
     func beginPageActivity(_ thread: ThreadID, on live: LivePage, space: BrowserSpaceRecord) {
         state.withLock { _ = $0.acting.insert(thread) }
         reconcileViewers(live)
@@ -220,7 +236,6 @@ extension BrowserService {
         reconcileViewers(live)
         Task.detached { [weak self] in
             guard let self else { return }
-            await self.flushDeferredResizes(thread)
             guard let latest = await self.processor.read({ $0.browserSpaces[thread] }),
                   latest.controller == .agent(thread), !latest.waitingHandback else { return }
             live.broadcast(.overlay(self.overlay(latest, acting: false, page: live)))
@@ -243,7 +258,7 @@ extension BrowserService {
     /// so freshly loaded pages never drop clicks before Viz hit-test registration
     /// and offscreen windowed pages never drop key events.
     func dispatchHumanInput(_ page: LivePage, _ events: [HumanInput]) async {
-        let kernel = state.withLock { $0.kernel }
+        let kernel = kernel(for: page)
         let size = page.size
         let needsFocus = events.contains { event in
             switch event {
@@ -306,7 +321,7 @@ extension BrowserService {
             case let .key(down, key, code, native, text, modifiers):
                 let keyDefinition = Keys.definition(key)
                 let codeDefinition = Keys.definition(forCode: code)
-                let definition = (keyDefinition?.keyCode ?? 0) != 0 ? keyDefinition : (codeDefinition ?? keyDefinition)
+                let definition = codeDefinition ?? keyDefinition
                 let cdp = Self.cdpModifiers(modifiers)
                 var params: [String: JSON] = [
                     "key": JSON(key), "code": JSON(code),

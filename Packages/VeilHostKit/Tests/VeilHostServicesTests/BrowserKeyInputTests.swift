@@ -24,7 +24,7 @@ import VeilProtocol
         <input id="q" style="position:fixed;left:20px;top:20px;width:240px;height:40px"
                onfocus="if(document.title==='Ready')document.title='focused'"
                oninput="document.title='v:'+this.value"
-               onkeydown="if(event.key==='Enter'){document.title='enter:'+this.value}else if(event.key==='x'&&event.code==='KeyX'&&!event.metaKey){document.title='keydown:'+event.key+':'+event.code+':'+event.repeat}">
+               onkeydown="if(event.key==='Enter'){document.title='enter:'+this.value}else if(event.key==='x'&&event.code==='KeyX'&&!event.metaKey){document.title='keydown:'+event.key+':'+event.code+':'+event.repeat}else if(event.key==='1'&&event.code==='Numpad1'){document.title='numpad:'+event.keyCode+':'+event.code}">
         </body></html>
         """
         let opened: VPSurfaceOpenResponse = try await client.call(.surfaceOpen, VPSurfaceOpenRequest.with {
@@ -119,6 +119,9 @@ import VeilProtocol
 
         sendKey("x", code: "KeyX", nativeKeyCode: 7)
         #expect(try await waitTitle("keydown:x:KeyX:false") == "keydown:x:KeyX:false")
+
+        sendKey("1", code: "Numpad1", nativeKeyCode: 83)
+        #expect(try await waitTitle("numpad:97:Numpad1") == "numpad:97:Numpad1")
 
         client.close()
         await host.shutdown()

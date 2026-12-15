@@ -18,7 +18,9 @@ struct InspectorNewTabView: View {
     let isActive: Bool
     let onOpenTool: (InspectorTool) -> Void
     let onOpenURL: (String) -> Void
+    let onOpenURLIncognito: (String) -> Void
     let onOpenBrowser: () -> Void
+    let onOpenBrowserIncognito: () -> Void
     let onOpenTerminal: () -> Void
     let onOpenFilesWithQuery: (String) -> Void
     var onOpenFilePath: ((String) -> Void)? = nil
@@ -171,37 +173,59 @@ struct InspectorNewTabView: View {
     }
 
     private func openURLRow(_ url: String) -> some View {
-        Button {
-            onOpenURL(url)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "globe")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(VeilTheme.accent)
-                    .frame(width: 20)
-                Text("inspector.new_tab.open_url \(url)")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(VeilTheme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                Text("inspector.new_tab.open_in_browser")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(VeilTheme.secondaryText)
+        HStack(spacing: 8) {
+            Button {
+                onOpenURL(url)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(VeilTheme.accent)
+                        .frame(width: 20)
+                    Text("inspector.new_tab.open_url \(url)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text("inspector.new_tab.open_in_browser")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(VeilTheme.border.opacity(0.45), lineWidth: 1)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(VeilTheme.border.opacity(0.45), lineWidth: 1)
+            .buttonStyle(HoverHighlightStyle())
+
+            if host.isConnected {
+                Button {
+                    onOpenURLIncognito(url)
+                } label: {
+                    Label("inspector.new_tab.open_incognito", systemImage: "eye.slash")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(VeilTheme.border.opacity(0.45), lineWidth: 1)
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(HoverHighlightStyle())
+                .help(Text("browser.incognito.tooltip"))
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(HoverHighlightStyle())
     }
 
     // MARK: Workspace Files
@@ -240,9 +264,23 @@ struct InspectorNewTabView: View {
 
     private func appsSection(tools: [InspectorTool]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("inspector.new_tab.open")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(VeilTheme.secondaryText)
+            HStack {
+                Text("inspector.new_tab.open")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                Spacer(minLength: 8)
+                if host.isConnected, tools.contains(.browser) {
+                    Button {
+                        onOpenBrowserIncognito()
+                    } label: {
+                        Label("inspector.new_tab.open_incognito_browser", systemImage: "eye.slash")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                    }
+                    .buttonStyle(HoverHighlightStyle())
+                    .help(Text("browser.incognito.tooltip"))
+                }
+            }
 
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 112, maximum: 148), spacing: 10)],
@@ -261,6 +299,11 @@ struct InspectorNewTabView: View {
                             onOpenTerminal()
                         } else {
                             onOpenTool(tool)
+                        }
+                    }
+                    .contextMenu {
+                        if host.isConnected, tool == .browser {
+                            Button("browser.open_new_incognito", action: onOpenBrowserIncognito)
                         }
                     }
                 }
@@ -441,6 +484,6 @@ private struct NewTabFileRow: View {
 
     private func openExternally() {
         guard FileManager.default.fileExists(atPath: absolute) else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: absolute))
+        SafeExternalOpen.open(absolute)
     }
 }

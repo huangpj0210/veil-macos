@@ -37,11 +37,20 @@ struct KeychainMCPSecrets: MCPSecretStore {
 /// Serializes library changes across windows. Only the public catalog, version
 /// counters and opaque Keychain references are persisted in host.sqlite.
 actor AgentLibrary {
+    struct CloudCredentialConfig: Codable, Sendable, Equatable {
+        var provider: String
+        var region: String
+        var projectID: String
+        var awsProfile: String
+        var endpoint: String
+    }
+
     struct State: Codable {
         var catalog = Data()
         var keys: [String: String] = [:]
         var revisions: [String: UInt64] = [:]
         var commands: [String] = []
+        var cloudConfigs: [String: CloudCredentialConfig]? = nil
     }
     static let key = "provider.library.v1"
     let environment: AgentEnvironment
@@ -61,7 +70,7 @@ actor AgentLibrary {
         self.drivers = drivers
         self.secrets = secrets
         self.apiKeys = apiKeys
-        packages = SkillPackages(root: environment.data.appendingPathComponent("skills"))
+        packages = SkillPackages(root: environment.data.appendingPathComponent(DataDirectory.skills))
         let state = try store.setting(Self.key, as: State.self) ?? State()
         self.state = state
         catalog = try VPAgentLibrary(serializedBytes: state.catalog)
@@ -92,6 +101,33 @@ actor AgentLibrary {
         (try? apiKeys.get(apiKeyEntryName(for: id, environmentVariable: environmentVariable)))?.isEmpty == false
     }
 
+    func setCloudConfig(_ config: CloudCredentialConfig, secret: String?, for id: InstanceID) throws {
+        var next = state
+        var configs = next.cloudConfigs ?? [:]
+        configs[id.rawValue] = config
+        next.cloudConfigs = configs
+        try store.setSetting(Self.key, next)
+        state = next
+        let secretKey = "\(id.rawValue)/cloud_secret"
+        if let secret, !secret.isEmpty {
+            try apiKeys.set(secretKey, value: secret)
+        } else if secret == "" {
+            try? apiKeys.delete(secretKey)
+        }
+    }
+
+    func removeCloudConfig(for id: InstanceID) throws {
+        var next = state
+        next.cloudConfigs?.removeValue(forKey: id.rawValue)
+        try store.setSetting(Self.key, next)
+        state = next
+        try? apiKeys.delete("\(id.rawValue)/cloud_secret")
+    }
+
+    func cloudConfig(for id: InstanceID) -> CloudCredentialConfig? {
+        state.cloudConfigs?[id.rawValue]
+    }
+
     /// A login or preferences terminal can change native state without
     /// changing any of the public library entries.
     func invalidate(_ id: InstanceID) throws -> UInt64 {
@@ -109,6 +145,9 @@ actor AgentLibrary {
         let raw = id.rawValue
         var next = state, lib = catalog
         var changed = next.revisions.removeValue(forKey: raw) != nil
+        if next.cloudConfigs?.removeValue(forKey: raw) != nil {
+            changed = true
+        }
         if lib.environments.contains(where: { $0.instanceID == raw }) {
             lib.environments.removeAll { $0.instanceID == raw }
             changed = true
@@ -262,21 +301,71 @@ actor AgentLibrary {
         let row = settings(record)
         let profile = isolation(for: record.driver)
         var env = try environment.make(record, isolation: profile, grants: row)
-        switch drivers[record.driver]?.descriptor.apiKeySupport {
-        case let .environmentVariable(varName):
-            if let key = try apiKeys.get(apiKeyEntryName(for: record.id)), !key.isEmpty {
-                env[varName] = key
+        if record.authMode == .cloudProvider, let cloud = state.cloudConfigs?[record.id.rawValue] {
+            if let flags = drivers[record.driver]?.descriptor.cloudProviderSupport?.environmentFlags[cloud.provider] {
+                for (k, v) in flags { env[k] = v }
             }
-        case let .modelProviders(environmentVariables, _):
-            let prefix = "\(record.id.rawValue)/"
-            let allowed = Set(environmentVariables.values)
-            for name in try apiKeys.listNames() where name.hasPrefix(prefix) {
-                let varName = String(name.dropFirst(prefix.count))
-                guard allowed.contains(varName), let key = try apiKeys.get(name), !key.isEmpty else { continue }
-                env[varName] = key
+            let baseEnv = environment.base()
+            let realHome = baseEnv["HOME"] ?? NSHomeDirectory()
+            switch cloud.provider {
+            case "bedrock":
+                if !cloud.region.isEmpty {
+                    env["AWS_REGION"] = cloud.region
+                    env["AWS_DEFAULT_REGION"] = cloud.region
+                }
+                if !cloud.awsProfile.isEmpty {
+                    env["AWS_PROFILE"] = cloud.awsProfile
+                }
+                let defaultCreds = (realHome as NSString).appendingPathComponent(".aws/credentials")
+                if let explicit = baseEnv["AWS_SHARED_CREDENTIALS_FILE"], !explicit.isEmpty {
+                    env["AWS_SHARED_CREDENTIALS_FILE"] = explicit
+                } else if FileManager.default.fileExists(atPath: defaultCreds) {
+                    env["AWS_SHARED_CREDENTIALS_FILE"] = defaultCreds
+                }
+                let defaultConfig = (realHome as NSString).appendingPathComponent(".aws/config")
+                if let explicit = baseEnv["AWS_CONFIG_FILE"], !explicit.isEmpty {
+                    env["AWS_CONFIG_FILE"] = explicit
+                } else if FileManager.default.fileExists(atPath: defaultConfig) {
+                    env["AWS_CONFIG_FILE"] = defaultConfig
+                }
+            case "vertex":
+                if !cloud.region.isEmpty {
+                    env["CLOUD_ML_REGION"] = cloud.region
+                }
+                if !cloud.projectID.isEmpty {
+                    env["ANTHROPIC_VERTEX_PROJECT_ID"] = cloud.projectID
+                    env["GOOGLE_CLOUD_PROJECT"] = cloud.projectID
+                }
+                if let gac = baseEnv["GOOGLE_APPLICATION_CREDENTIALS"], !gac.isEmpty {
+                    env["GOOGLE_APPLICATION_CREDENTIALS"] = gac
+                }
+            case "azure":
+                if !cloud.endpoint.isEmpty {
+                    env["AZURE_OPENAI_ENDPOINT"] = cloud.endpoint
+                }
+                if let secret = try? apiKeys.get("\(record.id.rawValue)/cloud_secret"), !secret.isEmpty {
+                    env["AZURE_OPENAI_API_KEY"] = secret
+                }
+            default:
+                break
             }
-        case .vendorCLILogin, nil:
-            break
+        } else {
+            switch drivers[record.driver]?.descriptor.apiKeySupport {
+            case let .environmentVariable(varName):
+                if let key = try apiKeys.get(apiKeyEntryName(for: record.id)), !key.isEmpty {
+                    env[varName] = key
+                }
+            case let .modelProviders(environmentVariables, _):
+                let prefix = "\(record.id.rawValue)/"
+                let allowed = Set(environmentVariables.values)
+                for name in try apiKeys.listNames() where name.hasPrefix(prefix) {
+                    let varName = String(name.dropFirst(prefix.count))
+                    guard allowed.contains(varName), let key = try apiKeys.get(name), !key.isEmpty else { continue }
+                    env[varName] = key
+                }
+            case .vendorCLILogin, nil:
+                break
+            }
         }
         if projectSkills, let profile {
             guard row.isolated else { throw DomainError(VPErrorCode.isolationUnsupported) }

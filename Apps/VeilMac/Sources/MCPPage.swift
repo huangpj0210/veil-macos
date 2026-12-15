@@ -21,11 +21,6 @@ enum MCPFilter: String, CaseIterable, Identifiable {
     }
 }
 
-enum MCPSelection: Hashable {
-    case builtin(VPBuiltinMcpGroup)
-    case server(String)
-}
-
 enum MCPInspectorTab: String, CaseIterable, Identifiable {
     case scope, tools, config
 
@@ -94,8 +89,12 @@ extension VPMcpServer {
     }
 
     func supports(_ environment: VPAgentEnvironment) -> Bool {
-        if isCompat { return environment.http || environment.stdio }
-        return isRemote ? environment.http : environment.stdio
+        supports(http: environment.http, stdio: environment.stdio)
+    }
+
+    func supports(http: Bool, stdio: Bool) -> Bool {
+        if isCompat { return http || stdio }
+        return isRemote ? http : stdio
     }
 
     func incompatibilityReason(for environment: VPAgentEnvironment) -> String {
@@ -117,7 +116,7 @@ struct MCPPage: View {
     @Environment(HostStore.self) private var host
     @State private var search = ""
     @State private var filter: MCPFilter = .all
-    @State private var selection: MCPSelection = .builtin(.browser)
+    @State private var selection: MCPListItem.ID = .builtin(.browser)
     @State private var activeTab: MCPInspectorTab = .scope
     @State private var editorTarget: EditorTarget?
     @State private var compatSetupTarget: CompatSetupTarget?
@@ -129,93 +128,79 @@ struct MCPPage: View {
     private var library: AgentLibraryModel { host.agentLibrary }
     private var catalog: VPAgentLibrary { library.catalog }
 
-    private var totalItemCount: Int {
-        (catalog.hasBuiltinMcp ? VPBuiltinMcpGroup.allCases.count : 0) + catalog.servers.count
-    }
-
-    private var enabledItemCount: Int {
-        let builtinEnabled = catalog.hasBuiltinMcp
-            ? VPBuiltinMcpGroup.allCases.filter { builtinPolicy(for: $0).isActiveAnywhere }.count
-            : 0
-        return builtinEnabled + catalog.servers.filter(\.isActiveAnywhere).count
-    }
-
-    private var discoveredToolCount: Int {
-        let builtinCount: Int = {
-            guard catalog.hasBuiltinMcp, catalog.builtinMcp.available else { return 0 }
-            return VPBuiltinMcpGroup.allCases.reduce(0) { sum, group in
-                guard builtinPolicy(for: group).isActiveAnywhere else { return sum }
-                return sum + VPBuiltinMcpGroup.tools(in: group, from: catalog.builtinMcp.tools).count
+    private func discoveredToolCount(_ items: [MCPListItem]) -> Int {
+        items.reduce(0) { count, item in
+            switch item {
+            case .builtin(let group, let policy) where catalog.builtinMcp.available && policy.isActiveAnywhere:
+                return count + VPBuiltinMcpGroup.tools(in: group, from: catalog.builtinMcp.tools).count
+            case .server(let server, _) where server.isActiveAnywhere:
+                guard case .success(let tools) = library.results[server.id] else { return count }
+                return count + tools.count
+            default: return count
             }
-        }()
-        let externalCount = catalog.servers.reduce(0) { sum, server in
-            guard server.isActiveAnywhere, case let .success(tools) = library.results[server.id] else { return sum }
-            return sum + tools.count
-        }
-        return builtinCount + externalCount
-    }
-
-    private var errorCount: Int {
-        let builtinDown = (catalog.hasBuiltinMcp && !catalog.builtinMcp.available) ? 1 : 0
-        let serverErrors = catalog.servers.filter {
-            if case .failure = library.results[$0.id] { return true }
-            return false
-        }.count
-        return builtinDown + serverErrors
-    }
-
-    private var filteredBuiltinGroups: [VPBuiltinMcpGroup] {
-        guard catalog.hasBuiltinMcp else { return [] }
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let builtin = catalog.builtinMcp
-        let providerNames = builtin.instanceIds.compactMap { host.shell.providers[$0] }.map { VeilLabels.instance($0) }
-        return VPBuiltinMcpGroup.allCases.filter { group in
-            let policy = builtinPolicy(for: group)
-            let tools = VPBuiltinMcpGroup.tools(in: group, from: builtin.tools)
-            let available = builtin.available && !tools.isEmpty
-            switch filter {
-            case .all, .builtin, .stdio, .http: break
-            case .enabled: guard policy.isActiveAnywhere else { return false }
-            case .error:
-                let failed: Bool = {
-                    if !available { return true }
-                    if case .failure = library.results[builtin.name] { return true }
-                    return false
-                }()
-                guard failed else { return false }
-            }
-            guard !q.isEmpty else { return true }
-            let toolDescs = tools.compactMap { MCPBuiltinGroupWorkspace.toolDescription($0) }
-            let fields = [group.localizedTitle, group.localizedSummary, String(localized: "mcp.transport.builtin_tag")]
-                + tools + toolDescs + providerNames
-            return fields.contains { $0.localizedCaseInsensitiveContains(q) }
         }
     }
 
-    private var filteredServers: [VPMcpServer] {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return catalog.servers.filter { server in
+    private func matches(_ item: MCPListItem, filter: MCPFilter) -> Bool {
+        switch item {
+        case .builtin(let group, let policy):
             switch filter {
-            case .all: break
-            case .enabled: guard server.isActiveAnywhere else { return false }
+            case .all, .builtin, .stdio, .http: return true
+            case .enabled: return policy.isActiveAnywhere
             case .error:
-                guard case .failure = library.results[server.id] else { return false }
-            case .builtin: return false
-            case .stdio: guard server.isCompat || !server.isRemote else { return false }
-            case .http: guard server.isCompat || server.isRemote else { return false }
+                let builtin = catalog.builtinMcp
+                if case .failure = library.results[builtin.name] { return true }
+                return !builtin.available || VPBuiltinMcpGroup.tools(in: group, from: builtin.tools).isEmpty
             }
-            guard !q.isEmpty else { return true }
+        case .pending:
+            // Only configured services have a transport, activation state or test result.
+            return filter == .all || filter == .builtin
+        case .server(let server, _):
+            switch filter {
+            case .all: return true
+            case .enabled: return server.isActiveAnywhere
+            case .error:
+                if case .failure = library.results[server.id] { return true }
+                return false
+            case .builtin: return server.isCompat
+            case .stdio: return server.supports(http: false, stdio: true)
+            case .http: return server.supports(http: true, stdio: false)
+            }
+        }
+    }
+
+    private func matches(_ item: MCPListItem, query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        switch item {
+        case .builtin(let group, _):
+            let builtin = catalog.builtinMcp
+            let fields = [
+                String(localized: group.title), String(localized: group.summary),
+                String(localized: "mcp.transport.builtin_full"), String(localized: "library.builtin"), builtin.name
+            ] + builtin.instanceIds.compactMap { host.shell.providers[$0] }.map { VeilLabels.instance($0) }
+            return fields.contains { $0.localizedCaseInsensitiveContains(query) }
+                || VPBuiltinMcpGroup.tools(in: group, from: builtin.tools).contains { BuiltinToolLabel.matches($0, query: query) }
+        case .pending(let entry):
+            return entry.matches(query)
+        case .server(let server, let entry):
+            if entry?.matches(query) == true { return true }
             var fields = [server.name, server.command, server.url, server.compatID] + server.arguments + server.secretKeys + Array(server.compatOptions.values)
             if case let .success(tools) = library.results[server.id] {
                 fields.append(contentsOf: tools)
             }
-            return fields.contains { $0.localizedCaseInsensitiveContains(q) }
+            return fields.contains { $0.localizedCaseInsensitiveContains(query) }
         }
     }
 
     var body: some View {
+        let items = MCPListItem.items(in: catalog)
+        let counts = Dictionary(uniqueKeysWithValues: MCPFilter.allCases.map { category in
+            (category, items.filter { matches($0, filter: category) }.count)
+        })
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = items.filter { matches($0, filter: filter) && matches($0, query: query) }
         VStack(spacing: 0) {
-            topBar
+            topBar(counts: counts, tools: discoveredToolCount(items))
             if let error = library.error {
                 errorStrip(error)
             }
@@ -227,13 +212,12 @@ struct MCPPage: View {
                         search: $search,
                         filter: $filter,
                         selection: $selection,
-                        builtinGroups: filteredBuiltinGroups,
-                        servers: filteredServers,
-                        policyForGroup: builtinPolicy(for:),
+                        items: visible,
+                        counts: counts,
                         onAddServer: { showAddSheet = true }
                     )
                     .zIndex(1)
-                    detailWorkspace
+                    detailWorkspace(items.first { $0.id == selection } ?? items.first)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(VeilTheme.background)
                 }
@@ -247,9 +231,15 @@ struct MCPPage: View {
                 inboundLevel = status.accessLevel
             }
         }
-        .onAppear { syncSelection() }
-        .onChange(of: catalog.servers.map(\.id)) { syncSelection() }
-        .onChange(of: catalog.hasBuiltinMcp) { syncSelection() }
+        .onChange(of: items.map(\.id), initial: true) {
+            guard !items.contains(where: { $0.id == selection }) else { return }
+            if case .pending(let compatID) = selection,
+               let saved = catalog.servers.first(where: { $0.compatID == compatID }) {
+                selection = .server(saved.id)
+            } else if let first = items.first {
+                selection = first.id
+            }
+        }
         .sheet(isPresented: $showAddSheet) {
             MCPAddServerSheet { savedID in
                 if let savedID {
@@ -275,20 +265,20 @@ struct MCPPage: View {
             .environment(host)
         }
         .sheet(item: $compatSetupTarget) { target in
-            MCPCompatSetupSheet(entry: target.entry, existing: target.existing) { savedID in
-                if let savedID {
-                    selection = .server(savedID)
-                    activeTab = .tools
-                    Task { await library.test(host, id: savedID) }
-                }
-            }
-            .environment(host)
+            MCPIntegrationSetup(entry: target.entry, existing: target.existing, onSaved: integrationSaved)
+                .environment(host)
         }
         .alert("library.remove.title", isPresented: Binding(get: { removalServer != nil }, set: { if !$0 { removalServer = nil } }), presenting: removalServer) { server in
             Button("library.remove", role: .destructive) {
                 Task {
-                    await library.save(host, .mcpDelete, .with { $0.id = server.id })
-                    syncSelection()
+                    if await library.save(host, .mcpDelete, .with { $0.id = server.id }), server.isCompat,
+                       catalog.mcpCatalog.contains(where: { $0.compatID == server.compatID }) {
+                        if let other = catalog.servers.first(where: { $0.compatID == server.compatID }) {
+                            selection = .server(other.id)
+                        } else {
+                            selection = .pending(server.compatID)
+                        }
+                    }
                 }
             }
             Button("setup.confirm.cancel", role: .cancel) {}
@@ -297,14 +287,17 @@ struct MCPPage: View {
         }
     }
 
-    private var topBar: some View {
-        TopBar {
+    private func topBar(counts: [MCPFilter: Int], tools: Int) -> some View {
+        let enabledItemCount = counts[.enabled, default: 0]
+        let totalItemCount = counts[.all, default: 0]
+        let errorCount = counts[.error, default: 0]
+        return TopBar {
             HStack(spacing: 10) {
-                GlobalPageTitle(image: Image(systemName: AgentLibrarySection.mcp.icon), title: "library.mcp")
+                GlobalPageTitle(image: AgentLibrarySection.mcp.icon, title: "library.mcp")
                 if library.loaded {
                     HStack(spacing: 6) {
                         summaryPill(String(localized: "mcp.summary.enabled \(enabledItemCount) \(totalItemCount)"))
-                        summaryPill(String(localized: "mcp.summary.tools \(discoveredToolCount)"))
+                        summaryPill(String(localized: "mcp.summary.tools \(tools)"))
                         if errorCount > 0 {
                             Button {
                                 jumpToFirstError()
@@ -403,50 +396,40 @@ struct MCPPage: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
-    @ViewBuilder private var detailWorkspace: some View {
-        switch selection {
-        case .builtin(let group):
-            if catalog.hasBuiltinMcp {
-                MCPBuiltinGroupWorkspace(
-                    group: group,
-                    builtin: catalog.builtinMcp,
-                    policy: builtinPolicy(for: group),
-                    activeTab: $activeTab
-                )
-            } else if let first = catalog.servers.first {
-                MCPExternalServerWorkspace(
-                    server: first,
-                    activeTab: $activeTab,
-                    onEdit: { openEdit($0) },
-                    onRemove: { removalServer = $0 }
-                )
-            } else {
-                emptyPlaceholder
-            }
-        case .server(let id):
-            if let server = catalog.servers.first(where: { $0.id == id }) {
-                MCPExternalServerWorkspace(
-                    server: server,
-                    activeTab: $activeTab,
-                    onEdit: { openEdit($0) },
-                    onRemove: { removalServer = $0 }
-                )
-            } else if catalog.hasBuiltinMcp {
-                MCPBuiltinGroupWorkspace(
-                    group: .browser,
-                    builtin: catalog.builtinMcp,
-                    policy: builtinPolicy(for: .browser),
-                    activeTab: $activeTab
-                )
-            } else {
-                emptyPlaceholder
-            }
+    @ViewBuilder private func detailWorkspace(_ item: MCPListItem?) -> some View {
+        switch item {
+        case .builtin(let group, let policy):
+            MCPBuiltinGroupWorkspace(
+                group: group,
+                builtin: catalog.builtinMcp,
+                policy: policy,
+                activeTab: $activeTab
+            )
+        case .pending(let entry):
+            MCPIntegrationSetup(entry: entry, existing: nil, onSaved: integrationSaved)
+                .id(entry.compatID)
+        case .server(let server, let entry):
+            MCPExternalServerWorkspace(
+                server: server,
+                entry: entry,
+                activeTab: $activeTab,
+                onEdit: { openEdit($0) },
+                onRemove: { removalServer = $0 }
+            )
+        case nil:
+            emptyPlaceholder
         }
+    }
+
+    private func integrationSaved(_ id: String) {
+        selection = .server(id)
+        activeTab = .tools
+        Task { await library.test(host, id: id) }
     }
 
     private var emptyPlaceholder: some View {
         ContentUnavailableView {
-            Label("library.mcp.empty", systemImage: AgentLibrarySection.mcp.icon)
+            Label { Text("library.mcp.empty") } icon: { MCPIcon(artwork: .mcpBuiltin, size: 44) }
         } description: {
             Text("library.mcp.hint")
         } actions: {
@@ -466,25 +449,11 @@ struct MCPPage: View {
             .background(VeilTheme.surface, in: Capsule())
     }
 
-    private func builtinPolicy(for group: VPBuiltinMcpGroup) -> VPBuiltinMcpPolicy {
-        if let existing = catalog.builtinPolicies.first(where: { $0.groupID == group.rawValue }) {
-            return existing
-        }
-        return .with {
-            $0.groupID = group.rawValue
-            $0.enabled = true
-        }
-    }
-
     private func jumpToFirstError() {
+        search = ""
         filter = .error
-        if let failing = catalog.servers.first(where: {
-            if case .failure = library.results[$0.id] { return true }
-            return false
-        }) {
-            selection = .server(failing.id)
-        } else if catalog.hasBuiltinMcp {
-            selection = .builtin(.browser)
+        if let failing = MCPListItem.items(in: catalog).first(where: { matches($0, filter: .error) }) {
+            selection = failing.id
         }
     }
 
@@ -493,23 +462,6 @@ struct MCPPage: View {
             compatSetupTarget = CompatSetupTarget(entry: entry, existing: server)
         } else {
             editorTarget = EditorTarget(server: server)
-        }
-    }
-
-    private func syncSelection() {
-        switch selection {
-        case .builtin:
-            if !catalog.hasBuiltinMcp, let first = catalog.servers.first {
-                selection = .server(first.id)
-            }
-        case .server(let id):
-            if !catalog.servers.contains(where: { $0.id == id }) {
-                if catalog.hasBuiltinMcp {
-                    selection = .builtin(.browser)
-                } else if let first = catalog.servers.first {
-                    selection = .server(first.id)
-                }
-            }
         }
     }
 }
@@ -522,5 +474,5 @@ private struct EditorTarget: Identifiable {
 private struct CompatSetupTarget: Identifiable {
     let id = UUID()
     let entry: VPMcpCatalogEntry
-    let existing: VPMcpServer?
+    let existing: VPMcpServer
 }

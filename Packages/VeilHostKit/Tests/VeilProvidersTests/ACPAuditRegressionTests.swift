@@ -5,6 +5,119 @@ import VeilProtocol
 @testable import VeilProviders
 
 @Suite struct ACPAuditRegressionTests {
+    /// The complete assistant text seen on agy 1.5.28, including the surrounding
+    /// newlines. The ACP frames below are synthetic so we can vary the chunking.
+    private static let licenseWarning = "\n⚠ You do not have a valid license of this product. "
+        + "Please contact your administrator to request a license. If you are not an enterprise user "
+        + "and believe you are receiving this message as an error, please try using the latest version "
+        + "and logging in again. (#3501)\n"
+
+    private func replayReply(_ chunks: [String], profile: ACPProfile = .antigravity,
+                             result: JSONValue = ["stopReason": "end_turn"]) async throws -> [AgentEvent] {
+        let server = ScriptedACPServer(answers: [
+            "initialize": ["protocolVersion": 1, "agentCapabilities": [:]],
+            "session/new": ["sessionId": "s"],
+            "session/prompt": result,
+        ])
+        let rpc = JSONRPCConnection(input: server.toClient, writer: { data in
+            if let request = try? JSONValue.parse(Data(data.dropLast())), request["method"] == "session/prompt" {
+                for text in chunks {
+                    server.update(["sessionUpdate": "agent_message_chunk",
+                                   "content": ["type": "text", "text": .string(text)]], session: "s")
+                }
+            }
+            return server.receive(data)
+        }, includeVersion: true)
+        let selection = ModelSelection(instance: .make())
+        let request = SessionRequest(threadID: .make(), sessionID: .make(), instanceID: selection.instance, workspacePath: "/w",
+                                     selection: selection, runtimeMode: .supervised, environment: [:])
+        let session = try await ACPSession.open(rpc: rpc, process: nil, profile: profile, request: request)
+        try await session.startTurn(TurnStart(turnID: .make(), input: [TurnInput(itemID: .make(), text: "hi")],
+                                              selection: selection, runtimeMode: .supervised))
+        var events: [AgentEvent] = []
+        for await event in session.events {
+            events.append(event.event)
+            if case .turnCompleted = event.event { break }
+        }
+        await session.close()
+        server.finish()
+        return events
+    }
+
+    @Test func antigravityStandaloneLicenseWarningFailsTheTurnWithoutAnAssistantReply() async throws {
+        let text = Self.licenseWarning
+        let failure = DomainError(VPErrorCode.providerTurnFailed,
+                                  ["driver": "antigravity", "message": text.trimmingCharacters(in: .whitespacesAndNewlines)])
+        for chunks in [[text], [String(text.prefix(10)), String(text.dropFirst(10))]] {
+            let events = try await replayReply(chunks)
+            #expect(events.last == .turnCompleted(.failed(failure)))
+            #expect(!events.contains { if case .textDelta = $0 { true } else { false } })
+            let errors = events.compactMap { if case let .itemCompleted(item) = $0, item.kind == .error { item } else { nil } }
+            #expect(errors.count == 1)
+            #expect(errors.first?.error == failure)
+            #expect(errors.first?.status == .failed)
+        }
+    }
+
+    @Test func antigravityDiagnosticDoesNotReclassifyNormalTextOrOverrideCancellation() async throws {
+        let text = Self.licenseWarning
+        let cases: [([String], ACPProfile, JSONValue, TurnOutcome)] = [
+            (["Example:", text], .antigravity, ["stopReason": "end_turn"], .completed),
+            ([text, "More context"], .antigravity, ["stopReason": "end_turn"], .completed),
+            (["\n⚠ You do not"], .antigravity, ["stopReason": "end_turn"], .completed),
+            ([text], .antigravity, ["stopReason": "end_turn", "usage": ["outputTokens": 64]], .completed),
+            ([text], .antigravity, ["stopReason": "cancelled"], .interrupted),
+            ([text], .kimi, ["stopReason": "end_turn"], .completed),
+        ]
+        for (chunks, profile, result, expected) in cases {
+            let events = try await replayReply(chunks, profile: profile, result: result)
+            let reply = events.compactMap { if case let .textDelta(_, .assistantMessage, part) = $0 { part } else { nil } }.joined()
+            #expect(reply == chunks.joined())
+            #expect(events.last == .turnCompleted(expected))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func kimiRequiresConfirmedSupervisedModeAfterModelSwitch(confirmed: Bool) async throws {
+        @Sendable func options(_ model: String, _ mode: String) -> JSONValue {
+            [
+                ["id": "model", "type": "select", "currentValue": .string(model), "options": [["value": "old"], ["value": "new"]]],
+                ["id": "mode", "type": "select", "currentValue": .string(mode), "options": [["value": "default"], ["value": "yolo"]]],
+            ]
+        }
+        let server = ScriptedACPServer(answers: [
+            "initialize": ["protocolVersion": 1, "agentCapabilities": [:]],
+            "session/new": ["sessionId": "s-kimi", "configOptions": options("old", "default")],
+            "session/prompt": ["stopReason": "end_turn"],
+        ]) { change in
+            let supervised = change["configId"] == "mode" && confirmed
+            return ["configOptions": options("new", supervised ? "default" : "yolo")]
+        }
+        let rpc = JSONRPCConnection(input: server.toClient, writer: { server.receive($0) }, includeVersion: true)
+        let instance = InstanceID("pin_kimi")
+        let selection = ModelSelection(instance: instance, model: "new")
+        let session = try await ACPSession.open(
+            rpc: rpc, process: nil, profile: .kimi,
+            request: SessionRequest(threadID: .make(), sessionID: .make(), instanceID: instance, workspacePath: "/w",
+                                    selection: selection, runtimeMode: .supervised, environment: [:])
+        )
+        let turn = TurnStart(turnID: .make(), input: [TurnInput(itemID: .make(), text: "hi")],
+                             selection: selection, runtimeMode: .supervised)
+        if confirmed {
+            try await session.startTurn(turn)
+        } else {
+            await #expect(throws: ProviderFailure(VPErrorCode.providerUnsupportedMode, ["driver": "kimi", "mode": "default"])) {
+                try await session.startTurn(turn)
+            }
+        }
+        let calls = server.requests.withLock { $0 }
+        #expect(calls.compactMap { $0["params"]?["configId"]?.string } == ["model", "mode"])
+        #expect(calls.compactMap { $0["params"]?["value"]?.string } == ["new", "default"])
+        #expect(calls.contains { $0["method"] == "session/prompt" } == confirmed)
+        await session.close()
+        server.finish()
+    }
+
     @Test func postPromptSpontaneousUpdatesAreDroppedWhileTrailingUsageStillLands() async throws {
         let server = ScriptedACPServer(answers: [
             "initialize": ["protocolVersion": 1, "agentCapabilities": [:]],

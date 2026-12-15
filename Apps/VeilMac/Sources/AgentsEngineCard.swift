@@ -100,6 +100,10 @@ struct AgentEngineHeaderCard: View {
                 .overlay(Capsule().strokeBorder(VeilTheme.border))
         } else if group.isSynthetic {
             EmptyView()
+        } else if primary.state == .notLoggedIn && !primary.availableVersion.isEmpty {
+            Button("setup.action.update", action: onPrimarySetup)
+                .buttonStyle(SecondaryCapsuleStyle())
+                .disabled(host.connection != .connected)
         } else if let next, [.setUp, .update, .copyCommand, .retry].contains(next) {
             Button(action: {
                 if next == .retry { onRefresh() } else { onPrimarySetup() }
@@ -123,11 +127,11 @@ struct AgentEngineHeaderCard: View {
     private var metadataGrid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 10, alignment: .top)], spacing: 10) {
             metaBox(title: "agents.detail.version") {
-                if primary.state == .updateAvailable, !primary.availableVersion.isEmpty {
-                    Text(verbatim: String(localized: "agents.version_arrow \(primary.version) \(primary.availableVersion)"))
+                if !primary.availableVersion.isEmpty {
+                    Text(verbatim: String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.availableVersion)"))
                         .foregroundStyle(VeilTheme.accent)
-                } else if !primary.version.isEmpty {
-                    Text(verbatim: primary.version)
+                } else if !primary.updateFromVersion.isEmpty {
+                    Text(verbatim: primary.updateFromVersion)
                 } else {
                     Text("agents.engine.not_installed")
                         .foregroundStyle(VeilTheme.secondaryText)

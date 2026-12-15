@@ -72,7 +72,6 @@ import VeilProtocol
         #expect(request.status == .resolved)
         #expect(request.resolution?.decision.kind == .decline)
         #expect(request.resolution?.decision.feedback?.isEmpty == false)
-        #expect(request.resolution?.deviceID == nil)
         #expect(h.turn(turnID).status == .running)
         #expect(h.thread(thread).pendingRequestCount == 0)
         guard case let .deliverDecision(_, _, nativeID, _, decision) = h.takeOutbox().first else {

@@ -13,15 +13,11 @@ public enum PlanPhase: Equatable, Sendable {
     public var tint: Color {
         switch self {
         case .completed: VeilTheme.added
-        case .running: VeilTheme.accent
+        case .running: VeilTheme.link
         case .waiting: VeilTheme.warning
         case .interrupted: VeilTheme.danger
         case .pending, .paused: VeilTheme.secondaryText
         }
-    }
-
-    public var isLiveAnimating: Bool {
-        self == .running
     }
 
     public var badgeText: String {
@@ -41,6 +37,14 @@ public enum PlanStepVisualState: Equatable, Sendable {
     case completed
     case active(PlanPhase)
     case pending
+
+    var phase: PlanPhase {
+        switch self {
+        case .completed: .completed
+        case let .active(phase): phase
+        case .pending: .pending
+        }
+    }
 }
 
 /// Shared presentation model for floating, docked, and inline timeline plan cards.
@@ -103,6 +107,14 @@ public struct PlanPresentation: Equatable, Sendable {
         completedCount >= 2 && completedCount < totalCount
     }
 
+    /// Keep short plans intact. In long plans leave room for work still to come.
+    var foldsCompletedByDefault: Bool { canFoldCompleted && completedCount >= 4 }
+
+    func visibleStepIndices(folded: Bool) -> [Int] {
+        guard canFoldCompleted && folded else { return Array(steps.indices) }
+        return steps.indices.filter { steps[$0].status != .completed }
+    }
+
     public var progressFraction: CGFloat {
         totalCount > 0 ? CGFloat(completedCount) / CGFloat(totalCount) : 0
     }
@@ -111,7 +123,7 @@ public struct PlanPresentation: Equatable, Sendable {
         if let preview = currentStep?.text.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
             return preview
         }
-        return phase == .completed ? VeilLabels.string("plan.all_completed") : ""
+        return phase == .completed ? VeilLabels.string("plan.all_completed") : explanation
     }
 
     public func stepState(at index: Int) -> PlanStepVisualState {
@@ -130,151 +142,120 @@ public struct PlanPresentation: Equatable, Sendable {
             ? VeilLabels.string("plan.step.show_completed \(completedCount)")
             : VeilLabels.string("plan.step.fold_completed \(completedCount)")
     }
-
-    public func activeStepTagText(for phase: PlanPhase) -> String? {
-        switch phase {
-        case .running: VeilLabels.string("plan.status.running")
-        case .waiting: VeilLabels.string("plan.step.waiting")
-        case .interrupted: VeilLabels.string("plan.status.interrupted")
-        case .paused: VeilLabels.string("plan.status.paused")
-        case .pending, .completed: nil
-        }
-    }
 }
 
-/// Compact semantic dot/icon representing the plan's overall execution phase.
-public struct PlanStatusDot: View {
-    public let phase: PlanPhase
-    public let size: CGFloat
+/// One marker per step. In the collapsed view the current marker moves into the summary.
+private struct PlanMarker: View {
+    let phase: PlanPhase
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    public init(phase: PlanPhase, size: CGFloat = 11) {
-        self.phase = phase
-        self.size = size
-    }
-
-    public var body: some View {
-        switch phase {
-        case .completed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(phase.tint)
-        case .interrupted:
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(phase.tint)
-        case .waiting:
-            Image(systemName: "pause.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(phase.tint)
-        case .running:
-            PlanPulseDot(color: phase.tint, size: max(9, size - 1), animated: !reduceMotion)
-        case .paused:
-            Image(systemName: "pause.circle")
-                .font(.system(size: size, weight: .medium))
-                .foregroundStyle(phase.tint)
-        case .pending:
-            Circle()
-                .strokeBorder(VeilTheme.tertiaryText, lineWidth: 1.5)
-                .frame(width: max(8, size - 2), height: max(8, size - 2))
-        }
-    }
-}
-
-/// Tinted capsule badge communicating the current `PlanPhase`.
-public struct PlanStatusBadge: View {
-    public let phase: PlanPhase
-
-    @Environment(\.colorScheme) private var scheme
-
-    public init(phase: PlanPhase) {
-        self.phase = phase
-    }
-
-    public var body: some View {
-        let dark = scheme == .dark
-        HStack(spacing: 5) {
-            PlanStatusDot(phase: phase, size: 10.5)
-            Text(verbatim: phase.badgeText)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(phase.tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2.5)
-        .background(phase.tint.opacity(dark ? 0.16 : 0.11), in: Capsule())
-        .overlay(Capsule().strokeBorder(phase.tint.opacity(0.28), lineWidth: 1))
-        .fixedSize()
-    }
-}
-
-/// Segmented step progress bar (<= 12 steps) or continuous progress track (> 12 steps).
-public struct PlanSegmentedProgressBar: View {
-    public let presentation: PlanPresentation
-
-    public init(presentation: PlanPresentation) {
-        self.presentation = presentation
-    }
-
-    public var body: some View {
-        if presentation.totalCount > 0 {
-            if presentation.totalCount <= 12 {
-                HStack(spacing: 3) {
-                    ForEach(0..<presentation.totalCount, id: \.self) { index in
-                        Capsule()
-                            .fill(segmentColor(at: index))
-                            .frame(height: 3.5)
-                    }
-                }
-            } else {
-                GeometryReader { geo in
-                    let total = CGFloat(presentation.totalCount)
-                    let doneWidth = geo.size.width * presentation.progressFraction
-                    let activeWidth = presentation.focusStepIndex != nil
-                        ? min(max(0, geo.size.width - doneWidth), max(4, geo.size.width / total))
-                        : 0
-
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(VeilTheme.separator)
-                        if doneWidth > 0 {
-                            Capsule()
-                                .fill(VeilTheme.added)
-                                .frame(width: doneWidth)
-                        }
-                        if activeWidth > 0, presentation.phase != .pending, presentation.phase != .completed {
-                            Capsule()
-                                .fill(presentation.phase.tint)
-                                .frame(width: activeWidth)
-                                .offset(x: doneWidth)
-                        }
-                    }
-                }
-                .frame(height: 3.5)
+    var body: some View {
+        Group {
+            switch phase {
+            case .running:
+                PlanActiveRingView(color: phase.tint, size: 14, animated: !reduceMotion)
+            case .waiting:
+                Image(systemName: "hand.raised.fill")
+            case .paused:
+                Image(systemName: "pause.circle.fill")
+            case .interrupted:
+                Image(systemName: "exclamationmark.circle.fill")
+            case .completed:
+                Image(systemName: "checkmark.circle.fill")
+            case .pending:
+                Circle()
+                    .strokeBorder(VeilTheme.primaryText.opacity(contrast == .increased ? 0.72 : 0.49), lineWidth: 1.25)
+                    .frame(width: 11, height: 11)
             }
         }
-    }
-
-    private func segmentColor(at index: Int) -> Color {
-        switch presentation.stepState(at: index) {
-        case .completed:
-            return VeilTheme.added
-        case let .active(phase):
-            return phase.tint
-        case .pending:
-            return VeilTheme.separator
-        }
+        .font(.system(size: 14))
+        .foregroundStyle(phase.tint)
+        .frame(width: 16, height: 18)
+        .accessibilityHidden(true)
     }
 }
 
-/// Expanded plan body shared by floating, docked, and timeline plan cards.
+/// THR-02. The preview yields space first, keeping the count and disclosure visible.
+public struct PlanSummaryView: View {
+    public let presentation: PlanPresentation
+    public let expanded: Bool
+    public let compact: Bool
+
+    public init(presentation: PlanPresentation, expanded: Bool, compact: Bool = false) {
+        self.presentation = presentation
+        self.expanded = expanded
+        self.compact = compact
+    }
+
+    public var body: some View {
+        let phase = presentation.phase
+        HStack(spacing: compact ? 6 : 9) {
+            if expanded {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        checklist
+                        Text("item.plan", bundle: .module)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(VeilTheme.primaryText)
+                        Text(verbatim: phase.badgeText)
+                    }
+                    HStack(spacing: 6) {
+                        checklist
+                        Text(verbatim: phase.badgeText)
+                    }
+                    Text(verbatim: phase.badgeText)
+                }
+                .font(.callout)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                let preview = presentation.pillPreviewText
+                PlanMarker(phase: phase)
+                Text(verbatim: preview.isEmpty ? phase.badgeText : preview)
+                    .font(compact ? .subheadline : .body)
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if presentation.totalCount > 0 {
+                HStack(spacing: 6) {
+                    if !expanded && !compact {
+                        if phase == .running || phase == .completed {
+                            Text("item.plan", bundle: .module)
+                        } else {
+                            Text(verbatim: phase.badgeText)
+                        }
+                    }
+                    Text(verbatim: "\(presentation.completedCount)/\(presentation.totalCount)")
+                        .monospacedDigit()
+                }
+                .font(compact ? .subheadline : .callout)
+                .fixedSize()
+            }
+        }
+        .foregroundStyle(VeilTheme.composerSecondaryText)
+        .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+    }
+
+    private var checklist: some View {
+        Image(systemName: "checklist")
+            .font(.system(size: 13, weight: .medium))
+            .frame(width: 16)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The step list is only scrollable when it exhausts the panel's height budget.
 public struct PlanExpandedBody: View {
     public let presentation: PlanPresentation
     public let itemID: String
     public let compact: Bool
 
-    @State private var foldCompleted = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var foldOverride: Bool?
+    @State private var foldHovered = false
 
     public init(presentation: PlanPresentation, itemID: String, compact: Bool = false) {
         self.presentation = presentation
@@ -283,188 +264,109 @@ public struct PlanExpandedBody: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            PlanSegmentedProgressBar(presentation: presentation)
-
+        let folded = foldOverride ?? presentation.foldsCompletedByDefault
+        let visible = presentation.visibleStepIndices(folded: folded)
+        VStack(alignment: .leading, spacing: 6) {
+            if presentation.canFoldCompleted { foldButton(folded: folded) }
             ViewThatFits(in: .vertical) {
-                stepsList
-                ScrollView { stepsList }
-                    .scrollIndicators(.never)
+                stepsList(visible)
+                ScrollViewReader { proxy in
+                    ScrollView { stepsList(visible) }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .onChange(of: presentation.focusStepIndex, initial: true) { old, index in
+                            // A manual reveal starts at the top so the finished work is visible.
+                            guard let index, old != index || foldOverride == nil else { return }
+                            proxy.scrollTo(index)
+                        }
+                }
             }
+            .id(folded)
         }
-        .onChange(of: itemID) {
-            foldCompleted = false
-        }
+        .onChange(of: itemID) { foldOverride = nil }
         .onChange(of: presentation.canFoldCompleted) { _, canFold in
-            if !canFold { foldCompleted = false }
+            if !canFold { foldOverride = nil }
         }
     }
 
-    private var visibleStepIndices: [Int] {
-        let all = Array(presentation.steps.indices)
-        guard presentation.canFoldCompleted, foldCompleted else { return all }
-        return all.filter { presentation.steps[$0].status != .completed }
-    }
-
-    private var stepsList: some View {
-        let visible = visibleStepIndices
-        return VStack(alignment: .leading, spacing: 6) {
+    private func stepsList(_ visible: [Int]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if !presentation.explanation.isEmpty {
-                Text(InlineText.attributed(presentation.explanation, size: compact ? 12 : 12.5))
-                    .font(.system(size: compact ? 12 : 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
+                Text(InlineText.attributed(presentation.explanation, size: compact ? 12 : 13))
+                    .font(compact ? .subheadline : .body)
+                    .foregroundStyle(VeilTheme.composerSecondaryText)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, visible.isEmpty ? 0 : 10)
             }
-
-            if presentation.canFoldCompleted {
-                Button {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        foldCompleted.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: foldCompleted ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text(verbatim: presentation.foldToggleText(folded: foldCompleted))
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(VeilTheme.link)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(visible.enumerated()), id: \.element) { position, stepIndex in
-                    PlanStepRowView(
-                        step: presentation.steps[stepIndex],
-                        state: presentation.stepState(at: stepIndex),
-                        presentation: presentation,
-                        compact: compact,
-                        showsConnector: position < visible.count - 1
-                    )
-                }
+            ForEach(visible, id: \.self) { index in
+                PlanStepRowView(
+                    step: presentation.steps[index],
+                    state: presentation.stepState(at: index),
+                    compact: compact,
+                    showsConnector: index != visible.last
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func foldButton(folded: Bool) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                foldOverride = !folded
+            }
+        } label: {
+            HStack(spacing: compact ? 6 : 9) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(folded ? 0 : 90))
+                    .frame(width: 16)
+                Text(verbatim: presentation.foldToggleText(folded: folded))
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(foldHovered ? VeilTheme.primaryText : VeilTheme.composerSecondaryText)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { foldHovered = $0 }
+        .accessibilityIdentifier("thread.floating_plan.completed")
     }
 }
 
 private struct PlanStepRowView: View {
     let step: VPPlanStep
     let state: PlanStepVisualState
-    let presentation: PlanPresentation
     let compact: Bool
     let showsConnector: Bool
 
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var isActive: Bool {
+        if case .active = state { return true }
+        return false
+    }
 
     var body: some View {
-        let dark = scheme == .dark
-        let fontSize: CGFloat = compact ? 12.5 : 13
-        let activePhase: PlanPhase? = {
-            if case let .active(phase) = state { return phase }
-            return nil
-        }()
-
-        HStack(alignment: .top, spacing: 8) {
-            VStack(spacing: 2) {
-                stepIcon
-                    .frame(width: 15, height: 16)
-                if showsConnector {
-                    Rectangle()
-                        .fill(connectorColor)
-                        .frame(width: 1, height: 8)
-                }
-            }
-            .padding(.top, 1)
-
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(verbatim: step.text)
-                    .font(.system(size: fontSize, weight: activePhase != nil ? .medium : .regular))
-                    .foregroundStyle(textColor)
-                    .strikethrough(state == .completed, color: VeilTheme.tertiaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if !compact, let activePhase, let tag = presentation.activeStepTagText(for: activePhase) {
-                    Text(verbatim: tag)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(activePhase.tint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(activePhase.tint.opacity(dark ? 0.16 : 0.12), in: Capsule())
-                        .fixedSize()
-                }
+        HStack(alignment: .top, spacing: compact ? 6 : 9) {
+            PlanMarker(phase: state.phase)
+            Text(verbatim: step.text)
+                .font((compact ? Font.subheadline : .body).weight(isActive ? .medium : .regular))
+                .foregroundStyle(isActive ? VeilTheme.primaryText : VeilTheme.composerSecondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                .accessibilityLabel(Text(verbatim: step.text))
+                .accessibilityValue(Text(verbatim: state.phase.badgeText))
+        }
+        .padding(.bottom, showsConnector ? (compact ? 8 : 11) : 0)
+        .background(alignment: .topLeading) {
+            // Let the connector follow the full height of wrapped text.
+            if showsConnector {
+                Rectangle()
+                    .fill(VeilTheme.primaryText.opacity(0.14))
+                    .frame(width: 1)
+                    .padding(.top, 18)
+                    .frame(width: 16)
             }
         }
-        .padding(.horizontal, activePhase != nil ? 8 : 4)
-        .padding(.vertical, activePhase != nil ? 6 : 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if let activePhase {
-                let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-                shape
-                    .fill(activePhase.tint.opacity(dark ? 0.14 : 0.09))
-                    .overlay(shape.strokeBorder(activePhase.tint.opacity(0.24), lineWidth: 1))
-                    .overlay(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(activePhase.tint)
-                            .frame(width: 3)
-                            .padding(.vertical, 4)
-                            .padding(.leading, 1.5)
-                    }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var stepIcon: some View {
-        switch state {
-        case .completed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 12.5))
-                .foregroundStyle(VeilTheme.added)
-        case let .active(phase):
-            switch phase {
-            case .running:
-                PlanActiveRingView(color: phase.tint, size: 13, animated: !reduceMotion)
-            case .waiting:
-                Image(systemName: "pause.circle.fill")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(phase.tint)
-            case .interrupted:
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(phase.tint)
-            case .paused:
-                Image(systemName: "pause.circle")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(phase.tint)
-            case .pending, .completed:
-                Image(systemName: "circle")
-                    .font(.system(size: 12))
-                    .foregroundStyle(VeilTheme.tertiaryText)
-            }
-        case .pending:
-            Image(systemName: "circle")
-                .font(.system(size: 12))
-                .foregroundStyle(VeilTheme.tertiaryText)
-        }
-    }
-
-    private var textColor: Color {
-        switch state {
-        case .completed: VeilTheme.secondaryText
-        case .active: VeilTheme.primaryText
-        case .pending: VeilTheme.secondaryText
-        }
-    }
-
-    private var connectorColor: Color {
-        state == .completed ? VeilTheme.added.opacity(0.35) : VeilTheme.separator.opacity(0.75)
     }
 }
 
@@ -480,34 +382,12 @@ public struct PlanCardView: View {
 
     public var body: some View {
         let presentation = PlanPresentation(item: item, threadStatus: threadStatus)
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let borderColor: Color = switch presentation.phase {
-        case .pending, .paused: VeilTheme.border.opacity(0.65)
-        default: presentation.phase.tint.opacity(0.30)
-        }
-
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "list.bullet.clipboard")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(presentation.phase.tint)
-                Text("item.plan", bundle: .module)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
-                PlanStatusBadge(phase: presentation.phase)
-                Spacer(minLength: 8)
-                if presentation.totalCount > 0 {
-                    Text(verbatim: "\(presentation.completedCount)/\(presentation.totalCount)")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(VeilTheme.secondaryText)
-                }
-            }
-
-            PlanExpandedBody(presentation: presentation, itemID: item.id, compact: false)
+        VStack(alignment: .leading, spacing: 12) {
+            PlanSummaryView(presentation: presentation, expanded: true)
+            PlanExpandedBody(presentation: presentation, itemID: item.id)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VeilTheme.surface, in: shape)
-        .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius))
     }
 }

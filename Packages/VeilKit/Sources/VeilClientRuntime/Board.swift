@@ -3,19 +3,20 @@ import VeilProtocol
 
 /// The task board's columns (MA-02), from the host-derived status only (§5.11).
 public enum BoardColumn: String, CaseIterable, Identifiable, Sendable {
-    case needsYou, inProgress, review, done
+    case needsYou, inProgress, done
 
     public var id: String { rawValue }
 
-    /// Where a thread goes; nil for threads the board does not show (later, archived).
+    /// Where a thread goes; nil for threads the board does not show (later,
+    /// archived, and team chats, which have a page of their own, MA-50).
     public static func of(_ thread: VPThreadSummary) -> BoardColumn? {
+        guard !TeamPlan.isChat(thread) else { return nil }
         switch thread.lifecycle {
         case .done: return .done
         case .later, .archived: return nil
         default: break
         }
         switch thread.status {
-        case .needsReview: return .review
         case .waitingApproval, .waitingAnswer, .waitingGate, .failed, .limited, .cannotRun, .interrupted, .waitingHandback: return .needsYou
         default: return .inProgress
         }

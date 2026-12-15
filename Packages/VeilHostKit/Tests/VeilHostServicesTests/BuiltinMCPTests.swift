@@ -43,7 +43,7 @@ struct BuiltinMCPTests {
         #expect(changed.builtinMcp == builtin && changed.servers.count == 1)
         let state = try #require(try host.context.store.setting(AgentLibrary.key, as: AgentLibrary.State.self))
         #expect(try !VPAgentLibrary(serializedBytes: state.catalog).hasBuiltinMcp)
-        for op: VPOperation in [.mcpPut, .mcpDelete] {
+        for op: VPOp<VPLibraryRequest, VPAgentLibrary> in [.mcpPut, .mcpDelete] {
             do {
                 let _: VPAgentLibrary = try await client.call(op, VPLibraryRequest.with {
                     $0.id = builtin.name; $0.revision = changed.revision; $0.server.name = "veil"; $0.server.command = "other"
@@ -67,6 +67,40 @@ struct BuiltinMCPTests {
         let result: VPMcpTestResult = try await client.call(.mcpTest, VPLibraryRequest.with { $0.id = "veil" })
         #expect(result.tools == HostToolCatalog.tools.map(\.name).sorted())
         client.close()
+        await host.shutdown()
+    }
+
+    @Test func readOnlyPipelineSessionOnlyExposesReportTool() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
+        let host = try await fixture.start()
+        let server = try #require(host.context.mcp)
+        let thread = ThreadID.make()
+        let ordinary = server.issue(for: thread, sessionID: .make())
+        #expect(!ordinary.builtinTools.contains("veil_stage_report"))
+        let endpoint = server.issue(for: thread, sessionID: .make(), reportOnly: true)
+        #expect(endpoint.builtinTools == ["veil_stage_report"])
+        let input = Pipe(), output = Pipe()
+        let body = """
+        {"jsonrpc":"2.0","method":"tools/list","id":1}
+        {"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"veil_thread_read"}}
+        {"jsonrpc":"2.0","method":"resources/list","id":3}
+
+        """
+        try input.fileHandleForWriting.write(contentsOf: Data(body.utf8))
+        try input.fileHandleForWriting.close()
+        try await MCPStdioBridge.forward(address: endpoint.url, token: endpoint.token, input: input.fileHandleForReading,
+                                        output: output.fileHandleForWriting)
+        try output.fileHandleForWriting.close()
+        let replies = try output.fileHandleForReading.readDataToEndOfFile().split(separator: 10).map { try JSONValue.parse(Data($0)) }
+        // tools/call runs concurrently with resources/list. Match their errors by RPC ID.
+        #expect(replies.count == 3)
+        #expect(replies.first?["id"]?.int == 1)
+        #expect(replies.first?["result"]?["tools"]?.array?.compactMap { $0["name"]?.string } == ["veil_stage_report"])
+        #expect(replies.first(where: { $0["id"]?.int == 2 })?["error"]?["code"]?.int == -32602)
+        #expect(replies.first(where: { $0["id"]?.int == 3 })?["error"]?["code"]?.int == -32601)
+        server.revoke(endpoint.token)
+        server.revoke(ordinary.token)
         await host.shutdown()
     }
 

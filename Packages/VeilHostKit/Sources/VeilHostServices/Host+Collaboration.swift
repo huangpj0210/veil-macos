@@ -3,180 +3,189 @@ import SwiftProtobuf
 import VeilEngine
 import VeilProtocol
 
-extension HostContext {
-    func collaborationCall(_ op: VPOperation, payload: Data, commandID: String, origin: Origin) async throws -> [UInt8] {
-        switch op {
-        case .waitList:
-            let request = try VPWaitListRequest(serializedBytes: payload)
-            let jobs = await waitManager.list(threadID: request.threadID.isEmpty ? nil : request.threadID, all: request.all)
-            return try Self.encode(VPWaitListResponse.with {
-                $0.jobs = jobs.map(Self.vpWaitJob)
-            })
+/// The VP calls of one feature, with exactly the host services they use.
+struct CollaborationRoutes {
+    let executionWindows: ExecutionWindowCoordinator
+    let secretService: OneShotSecretService
+    let shareInbox: ShareInbox
+    let taskBoard: TaskBoard
+    let waitManager: WaitManager
 
-        case .waitCancel:
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPWaitCancelRequest(serializedBytes: payload)
-                let cancelled = await waitManager.cancel(jobID: request.jobID)
-                return try Self.encode(VPWaitCancelResponse.with { $0.cancelled = cancelled })
-            }
+    init(_ host: HostContext) {
+        executionWindows = host.executionWindows
+        secretService = host.secretService
+        shareInbox = host.shareInbox
+        taskBoard = host.taskBoard
+        waitManager = host.waitManager
+    }
 
-        case .windowStatus:
-            let snapshot = await executionWindows.status()
-            return try Self.encode(VPWindowStatusResponse.with {
-                $0.maxHeavySlots = UInt32(snapshot.maxHeavySlots)
-                $0.activeHeavy = snapshot.activeHeavy.map(Self.vpWindowJob)
-                if let quiet = snapshot.activeQuiet { $0.activeQuiet = Self.vpWindowJob(quiet) }
-                $0.queuedCount = UInt32(snapshot.queuedCount)
-                $0.resources = .with {
-                    $0.activeCores = UInt32(snapshot.resources.activeCores)
-                    $0.loadAverage1M = snapshot.resources.loadAverage1m
-                    $0.memoryFreeBytes = snapshot.resources.memoryFreeBytes
-                    $0.memoryTotalBytes = snapshot.resources.memoryTotalBytes
-                    $0.diskFreeBytes = snapshot.resources.diskFreeBytes
-                    $0.thermalState = snapshot.resources.thermalState
-                    $0.pressure = snapshot.resources.pressure.rawValue
-                }
-            })
+    /// Routes for secretDelete, secretList, secretPut, shareAnswer, shareList, taskCreate, taskList, taskSlots, taskUpdate, waitCancel, waitList, windowStatus.
+    static func register(_ routes: inout HostRouter.Builder) {
+        routes.on(.waitList) { host, request, call in try await Self(host).handleWaitList(request, call) }
+        routes.on(.waitCancel) { host, request, call in try await Self(host).handleWaitCancel(request, call) }
+        routes.on(.windowStatus) { host, request, call in try await Self(host).handleWindowStatus(request, call) }
+        routes.on(.shareList) { host, request, call in try await Self(host).handleShareList(request, call) }
+        routes.on(.shareAnswer) { host, request, call in try await Self(host).handleShareAnswer(request, call) }
+        routes.on(.taskList) { host, request, call in try await Self(host).handleTaskList(request, call) }
+        routes.on(.taskCreate) { host, request, call in try await Self(host).handleTaskCreate(request, call) }
+        routes.on(.taskUpdate) { host, request, call in try await Self(host).handleTaskUpdate(request, call) }
+        routes.on(.taskSlots) { host, request, call in try await Self(host).handleTaskSlots(request, call) }
+        routes.on(.secretList) { host, request, call in try await Self(host).handleSecretList(request, call) }
+        routes.on(.secretPut) { host, request, call in try await Self(host).handleSecretPut(request, call) }
+        routes.on(.secretDelete) { host, request, call in try await Self(host).handleSecretDelete(request, call) }
+    }
 
-        case .shareList:
-            let request = try VPShareListRequest(serializedBytes: payload)
-            let shares = try await shareInbox.list(threadID: request.threadID.isEmpty ? nil : request.threadID,
-                                                   unreadOnly: request.unreadOnly)
-            return try Self.encode(VPShareListResponse.with { $0.shares = shares.map(Self.vpShareCard) })
-
-        case .shareAnswer:
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPShareAnswerRequest(serializedBytes: payload)
-                var parsedData: [String: [String]] = [:]
-                if !request.answerDataJson.isEmpty, let raw = request.answerDataJson.data(using: .utf8) {
-                    parsedData = (try? JSONDecoder().decode([String: [String]].self, from: raw)) ?? [:]
-                }
-                let updated = try await shareInbox.answer(
-                    id: request.shareID,
-                    text: request.text.isEmpty ? nil : request.text,
-                    data: parsedData,
-                    dismiss: request.dismiss
-                )
-                return try Self.encode(VPShareAnswerResponse.with { $0.share = Self.vpShareCard(updated) })
-            }
-
-        case .taskList:
-            let request = try VPTaskListRequest(serializedBytes: payload)
-            let tasks = try await taskBoard.list(
-                parentID: request.parentID.isEmpty ? nil : request.parentID,
-                projectID: request.projectID.isEmpty ? nil : request.projectID,
-                readyOnly: request.readyOnly,
-                includeFinished: request.includeFinished
-            )
-            return try Self.encode(VPTaskListResponse.with { $0.tasks = tasks.map(Self.vpTaskItem) })
-
-        case .taskCreate:
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPTaskCreateRequest(serializedBytes: payload)
-                let priority: TaskPriority
-                if !request.priority.isEmpty {
-                    guard let parsed = TaskPriority(rawValue: request.priority) else {
-                        throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
-                    }
-                    priority = parsed
-                } else {
-                    priority = .normal
-                }
-                let record = try await taskBoard.create(
-                    title: request.title,
-                    body: request.body,
-                    parentID: request.parentID.isEmpty ? nil : request.parentID,
-                    projectID: request.projectID.isEmpty ? nil : request.projectID,
-                    priority: priority,
-                    blockedBy: request.blockedBy,
-                    labels: request.labels
-                )
-                return try Self.encode(VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) })
-            }
-
-        case .taskUpdate:
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPTaskUpdateRequest(serializedBytes: payload)
-                let actor = request.actor.isEmpty ? "user" : request.actor
-                let status: TaskStatus?
-                if request.status.isEmpty {
-                    status = nil
-                } else {
-                    guard let parsed = TaskStatus(rawValue: request.status) else {
-                        throw DomainError(VPErrorCode.invalidArgument, ["field": "status"])
-                    }
-                    status = parsed
-                }
-                let priority: TaskPriority?
-                if request.priority.isEmpty {
-                    priority = nil
-                } else {
-                    guard let parsed = TaskPriority(rawValue: request.priority) else {
-                        throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
-                    }
-                    priority = parsed
-                }
-                let record = try await taskBoard.update(
-                    id: request.taskID,
-                    actor: actor,
-                    status: status,
-                    claim: request.hasClaim ? request.claim : nil,
-                    forceTakeover: request.forceTakeover,
-                    releaseClaim: request.releaseClaim,
-                    note: request.note.isEmpty ? nil : request.note,
-                    ownerStatus: request.ownerStatus.isEmpty ? nil : request.ownerStatus,
-                    blockedBy: request.setBlockedBy ? request.blockedBy : nil,
-                    body: request.body.isEmpty ? nil : request.body,
-                    priority: priority,
-                    linkThread: request.linkThread.isEmpty ? nil : request.linkThread,
-                    linkCommit: request.linkCommit.isEmpty ? nil : request.linkCommit
-                )
-                return try Self.encode(VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) })
-            }
-
-        case .taskSlots:
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPTaskSlotsRequest(serializedBytes: payload)
-                let res = try await taskBoard.configureSlots(
-                    laneID: request.laneID,
-                    limit: Int(request.limit),
-                    driver: request.driver.isEmpty ? nil : request.driver,
-                    model: request.model.isEmpty ? nil : request.model,
-                    effort: request.effort.isEmpty ? nil : request.effort,
-                    preview: request.preview
-                )
-                return try Self.encode(VPTaskSlotsResponse.with {
-                    $0.laneID = res.config.laneID
-                    $0.limit = UInt32(res.config.limit)
-                    $0.activeCount = UInt32(res.activeCount)
-                    $0.readyToStart = res.readyToStart.map(Self.vpTaskItem)
-                })
-            }
-
-        case .secretList:
-            guard case .local = origin else { throw DomainError(VPErrorCode.notAuthorized, ["op": op.rawValue]) }
-            let names = try await secretService.listNames()
-            return try Self.encode(VPSecretListResponse.with { $0.names = names })
-
-        case .secretPut:
-            guard case .local = origin else { throw DomainError(VPErrorCode.notAuthorized, ["op": op.rawValue]) }
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPSecretPutRequest(serializedBytes: payload)
-                try await secretService.set(request.name, value: request.value)
-                return try Self.encode(VPEmpty())
-            }
-
-        case .secretDelete:
-            guard case .local = origin else { throw DomainError(VPErrorCode.notAuthorized, ["op": op.rawValue]) }
-            return try await idempotent(op, commandID: commandID) {
-                let request = try VPSecretDeleteRequest(serializedBytes: payload)
-                try await secretService.delete(request.name)
-                return try Self.encode(VPEmpty())
-            }
-
-        default:
-            throw DomainError(VPErrorCode.protocolUnknownOp, ["op": op.rawValue])
+    func handleWaitList(_ request: VPWaitListRequest, _ call: CallContext) async throws -> VPWaitListResponse {
+        let jobs = await waitManager.list(threadID: request.threadID.isEmpty ? nil : request.threadID, all: request.all)
+        return VPWaitListResponse.with {
+            $0.jobs = jobs.map(Self.vpWaitJob)
         }
+    }
+
+    func handleWaitCancel(_ request: VPWaitCancelRequest, _ call: CallContext) async throws -> VPWaitCancelResponse {
+        let cancelled = await waitManager.cancel(jobID: request.jobID)
+        return VPWaitCancelResponse.with { $0.cancelled = cancelled }
+    }
+
+    func handleWindowStatus(_ _: VPEmpty, _ call: CallContext) async throws -> VPWindowStatusResponse {
+        let snapshot = await executionWindows.status()
+        return VPWindowStatusResponse.with {
+            $0.maxHeavySlots = UInt32(snapshot.maxHeavySlots)
+            $0.activeHeavy = snapshot.activeHeavy.map(Self.vpWindowJob)
+            if let quiet = snapshot.activeQuiet { $0.activeQuiet = Self.vpWindowJob(quiet) }
+            $0.queuedCount = UInt32(snapshot.queuedCount)
+            $0.resources = .with {
+                $0.activeCores = UInt32(snapshot.resources.activeCores)
+                $0.loadAverage1M = snapshot.resources.loadAverage1m
+                $0.memoryFreeBytes = snapshot.resources.memoryFreeBytes
+                $0.memoryTotalBytes = snapshot.resources.memoryTotalBytes
+                $0.diskFreeBytes = snapshot.resources.diskFreeBytes
+                $0.thermalState = snapshot.resources.thermalState
+                $0.pressure = snapshot.resources.pressure.rawValue
+            }
+        }
+    }
+
+    func handleShareList(_ request: VPShareListRequest, _ call: CallContext) async throws -> VPShareListResponse {
+        let shares = try await shareInbox.list(threadID: request.threadID.isEmpty ? nil : request.threadID,
+                                               unreadOnly: request.unreadOnly)
+        return VPShareListResponse.with { $0.shares = shares.map(Self.vpShareCard) }
+    }
+
+    func handleShareAnswer(_ request: VPShareAnswerRequest, _ call: CallContext) async throws -> VPShareAnswerResponse {
+        var parsedData: [String: [String]] = [:]
+        if !request.answerDataJson.isEmpty, let raw = request.answerDataJson.data(using: .utf8) {
+            parsedData = (try? JSONDecoder().decode([String: [String]].self, from: raw)) ?? [:]
+        }
+        let updated = try await shareInbox.answer(
+            id: request.shareID,
+            text: request.text.isEmpty ? nil : request.text,
+            data: parsedData,
+            dismiss: request.dismiss
+        )
+        return VPShareAnswerResponse.with { $0.share = Self.vpShareCard(updated) }
+    }
+
+    func handleTaskList(_ request: VPTaskListRequest, _ call: CallContext) async throws -> VPTaskListResponse {
+        let tasks = try await taskBoard.list(
+            parentID: request.parentID.isEmpty ? nil : request.parentID,
+            projectID: request.projectID.isEmpty ? nil : request.projectID,
+            readyOnly: request.readyOnly,
+            includeFinished: request.includeFinished
+        )
+        return VPTaskListResponse.with { $0.tasks = tasks.map(Self.vpTaskItem) }
+    }
+
+    func handleTaskCreate(_ request: VPTaskCreateRequest, _ call: CallContext) async throws -> VPTaskItemResponse {
+        let priority: TaskPriority
+        if !request.priority.isEmpty {
+            guard let parsed = TaskPriority(rawValue: request.priority) else {
+                throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
+            }
+            priority = parsed
+        } else {
+            priority = .normal
+        }
+        let record = try await taskBoard.create(
+            title: request.title,
+            body: request.body,
+            parentID: request.parentID.isEmpty ? nil : request.parentID,
+            projectID: request.projectID.isEmpty ? nil : request.projectID,
+            priority: priority,
+            blockedBy: request.blockedBy,
+            labels: request.labels
+        )
+        return VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) }
+    }
+
+    func handleTaskUpdate(_ request: VPTaskUpdateRequest, _ call: CallContext) async throws -> VPTaskItemResponse {
+        let actor = request.actor.isEmpty ? "user" : request.actor
+        let status: TaskStatus?
+        if request.status.isEmpty {
+            status = nil
+        } else {
+            guard let parsed = TaskStatus(rawValue: request.status) else {
+                throw DomainError(VPErrorCode.invalidArgument, ["field": "status"])
+            }
+            status = parsed
+        }
+        let priority: TaskPriority?
+        if request.priority.isEmpty {
+            priority = nil
+        } else {
+            guard let parsed = TaskPriority(rawValue: request.priority) else {
+                throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
+            }
+            priority = parsed
+        }
+        let record = try await taskBoard.update(
+            id: request.taskID,
+            actor: actor,
+            status: status,
+            claim: request.hasClaim ? request.claim : nil,
+            forceTakeover: request.forceTakeover,
+            releaseClaim: request.releaseClaim,
+            note: request.note.isEmpty ? nil : request.note,
+            ownerStatus: request.ownerStatus.isEmpty ? nil : request.ownerStatus,
+            blockedBy: request.setBlockedBy ? request.blockedBy : nil,
+            body: request.body.isEmpty ? nil : request.body,
+            priority: priority,
+            linkThread: request.linkThread.isEmpty ? nil : request.linkThread,
+            linkCommit: request.linkCommit.isEmpty ? nil : request.linkCommit
+        )
+        return VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) }
+    }
+
+    func handleTaskSlots(_ request: VPTaskSlotsRequest, _ call: CallContext) async throws -> VPTaskSlotsResponse {
+        let res = try await taskBoard.configureSlots(
+            laneID: request.laneID,
+            limit: Int(request.limit),
+            driver: request.driver.isEmpty ? nil : request.driver,
+            model: request.model.isEmpty ? nil : request.model,
+            effort: request.effort.isEmpty ? nil : request.effort,
+            preview: request.preview
+        )
+        return VPTaskSlotsResponse.with {
+            $0.laneID = res.config.laneID
+            $0.limit = UInt32(res.config.limit)
+            $0.activeCount = UInt32(res.activeCount)
+            $0.readyToStart = res.readyToStart.map(Self.vpTaskItem)
+        }
+    }
+
+    func handleSecretList(_ _: VPEmpty, _ call: CallContext) async throws -> VPSecretListResponse {
+        let names = try await secretService.listNames()
+        return VPSecretListResponse.with { $0.names = names }
+    }
+
+    func handleSecretPut(_ request: VPSecretPutRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await secretService.set(request.name, value: request.value)
+        return VPEmpty()
+    }
+
+    func handleSecretDelete(_ request: VPSecretDeleteRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await secretService.delete(request.name)
+        return VPEmpty()
     }
 
     static func vpWaitJob(_ job: WaitJobRecord) -> VPWaitJob {

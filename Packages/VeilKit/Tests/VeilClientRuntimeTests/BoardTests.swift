@@ -18,7 +18,6 @@ private func thread(_ id: String, _ status: VPThreadStatus, lifecycle: VPThreadL
     @Test func columnsFollowTheDerivedStatus() {
         #expect(BoardColumn.of(thread("a", .waitingApproval)) == .needsYou)
         #expect(BoardColumn.of(thread("b", .failed)) == .needsYou)
-        #expect(BoardColumn.of(thread("c", .needsReview)) == .review)
         #expect(BoardColumn.of(thread("d", .running)) == .inProgress)
         #expect(BoardColumn.of(thread("e", .idle)) == .inProgress)
         #expect(BoardColumn.of(thread("f", .idle, lifecycle: .done)) == .done)

@@ -338,4 +338,61 @@ private func threadSummary(_ id: String, lifecycle: VPThreadLifecycle = .active)
         #expect(panes.isExpanded(for: "t1"))
         #expect(panes.pane(for: "t3") == .tools)
     }
+
+    @Test func browserPresentationTrackerDeduplicatesResetsOnRestartAndFallbacks() {
+        var tracker = BrowserPresentationTracker()
+        let empty = VPBrowserSpace()
+        #expect(tracker.decide(for: "t1", space: nil, hostStartedAtMs: 100) == .none)
+        #expect(tracker.decide(for: "t1", space: empty, hostStartedAtMs: 100) == .none)
+
+        let openWithEmptyPages = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = true
+            $0.presentSeq = 1
+            $0.presentSurfaceID = "srf_missing"
+        }
+        // Empty pages must not pop open an empty sidebar, yet seq 1 is consumed.
+        #expect(tracker.decide(for: "t1", space: openWithEmptyPages, hostStartedAtMs: 100) == .none)
+        #expect(tracker.decide(for: "t1", space: openWithEmptyPages, hostStartedAtMs: 100) == .none)
+
+        // Next seq with a valid page presents and falls back to the last open page when presentSurfaceID is absent.
+        let openWithPages = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = true
+            $0.presentSeq = 2
+            $0.presentSurfaceID = "srf_missing"
+            $0.pages = [.with { $0.surfaceID = "srf_1" }, .with { $0.surfaceID = "srf_2" }]
+        }
+        #expect(tracker.decide(for: "t1", space: openWithPages, hostStartedAtMs: 100) == .present(surfaceID: "srf_2", pageIDs: ["srf_1", "srf_2"]))
+        // Duplicate or out-of-order seq on same host is ignored.
+        #expect(tracker.decide(for: "t1", space: openWithPages, hostStartedAtMs: 100) == .none)
+        var stale = openWithPages
+        stale.presentSeq = 1
+        #expect(tracker.decide(for: "t1", space: stale, hostStartedAtMs: 100) == .none)
+
+        // Exact match on presentSurfaceID is preserved.
+        let exact = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = true
+            $0.presentSeq = 3
+            $0.presentSurfaceID = "srf_1"
+            $0.pages = [.with { $0.surfaceID = "srf_1" }, .with { $0.surfaceID = "srf_2" }]
+        }
+        #expect(tracker.decide(for: "t1", space: exact, hostStartedAtMs: 100) == .present(surfaceID: "srf_1", pageIDs: ["srf_1", "srf_2"]))
+
+        // Hide emits .hideIfShowingBrowser.
+        let hidden = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = false
+            $0.presentSeq = 4
+        }
+        #expect(tracker.decide(for: "t1", space: hidden, hostStartedAtMs: 100) == .hideIfShowingBrowser)
+
+        // Host restart resets monotonicity for lower seq numbers.
+        #expect(tracker.decide(for: "t1", space: openWithPages, hostStartedAtMs: 200) == .present(surfaceID: "srf_2", pageIDs: ["srf_1", "srf_2"]))
+
+        // Discard clears per-thread tracking.
+        tracker.discard(["t1"])
+        #expect(tracker.decide(for: "t1", space: openWithPages, hostStartedAtMs: 200) == .present(surfaceID: "srf_2", pageIDs: ["srf_1", "srf_2"]))
+    }
 }

@@ -35,8 +35,12 @@ enum BrowserAnnotationScreenshotMode: String, CaseIterable, Identifiable {
 enum BrowserPreferences {
     static let webLinkTargetKey = "browser.open_web_urls"
     static let localLinkTargetKey = "browser.open_local_urls"
+    static let floatAgentPagesKey = "browser.float_agent_pages"
     static let showFullURLKey = "browser.show_full_url"
     static let annotationScreenshotKey = "browser.annotation_screenshot"
+    static let showEdgeGlowKey = "browser.overlay.edgeGlow"
+    static let showAgentCursorKey = "browser.overlay.agentCursor"
+    static let selectedProfileKey = "browser.selected_profile"
 
     static func webLinkTarget(defaults: UserDefaults = .standard) -> BrowserLinkTarget {
         defaults.string(forKey: webLinkTargetKey).flatMap(BrowserLinkTarget.init(rawValue:)) ?? .system
@@ -44,10 +48,6 @@ enum BrowserPreferences {
 
     static func localLinkTarget(defaults: UserDefaults = .standard) -> BrowserLinkTarget {
         defaults.string(forKey: localLinkTargetKey).flatMap(BrowserLinkTarget.init(rawValue:)) ?? .inApp
-    }
-
-    static func annotationScreenshotMode(defaults: UserDefaults = .standard) -> BrowserAnnotationScreenshotMode {
-        defaults.string(forKey: annotationScreenshotKey).flatMap(BrowserAnnotationScreenshotMode.init(rawValue:)) ?? .always
     }
 
     static func isLocalURL(_ url: URL) -> Bool {

@@ -51,6 +51,8 @@ public final class JSONRPCConnection: Sendable {
     private let channel: NDJSONChannel
     private let includeVersion: Bool
     private let log = Logger(subsystem: "com.veildawn.veil.veild", category: "jsonrpc")
+    /// Lines repaired or dropped on this connection.
+    let frameHealth = FrameHealth(driver: "json-rpc")
 
     /// - Parameters:
     ///   - lines: inbound byte chunks (stdout); the connection splits them into lines.
@@ -87,10 +89,8 @@ public final class JSONRPCConnection: Sendable {
     public var isClosed: Bool { requests.isClosed }
 
     private func handle(_ line: Data) {
-        guard let message = try? JSONValue.parse(line), case let .object(object) = message else {
-            log.error("dropping a line that is not a JSON object")
-            return
-        }
+        // A CLI can print a banner or a warning on stdout; that is not a frame.
+        guard let message = frameHealth.parse(line), case let .object(object) = message else { return }
         if let method = object["method"]?.string {
             let params = object["params"] ?? .null
             if let id = object["id"], !id.isNull {
@@ -168,6 +168,10 @@ public final class JSONRPCConnection: Sendable {
     }
 
     public func respond(id: JSONValue, result: JSONValue, preservingNulls: Bool = false) {
+        _ = writeResponse(id: id, result: result, preservingNulls: preservingNulls)
+    }
+
+    func writeResponse(id: JSONValue, result: JSONValue, preservingNulls: Bool = false) -> Bool {
         write(["id": id, "result": preservingNulls ? result : result.compacted])
     }
 

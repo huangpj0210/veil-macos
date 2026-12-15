@@ -54,6 +54,10 @@ extension VPFileReadResponse {
 /// Decoded image representation cached by `FilesPanel` so zooming and panning
 /// never re-parse image bytes during gestures.
 struct DecodedFileImage {
+    /// Pixel-count ceiling for viewer decode: generous for real photos while a
+    /// decompression bomb (huge solid-color PNG) never reaches the renderer.
+    static let maxImagePixels = 100_000_000
+
     let image: NSImage
     let pixelDimensions: (width: Int, height: Int)?
     let vectorDimensions: (width: Int, height: Int)?
@@ -79,6 +83,11 @@ struct DecodedFileImage {
             .max { $0.pixelsWide * $0.pixelsHigh < $1.pixelsWide * $1.pixelsHigh }
 
         let pixelDims = bestPixelRep.map { (width: $0.pixelsWide, height: $0.pixelsHigh) }
+        // Compressed input is already capped host-side, but a small PNG can still
+        // decompress to gigabytes of pixels; refuse before rendering ever tries.
+        if let pixelDims, pixelDims.width * pixelDims.height > Self.maxImagePixels {
+            return nil
+        }
         let display: CGSize
         if nsImage.size.width > 0, nsImage.size.height > 0 {
             display = nsImage.size

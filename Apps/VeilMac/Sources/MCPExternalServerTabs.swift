@@ -15,34 +15,16 @@ extension MCPExternalServerWorkspace {
             }
 
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("library.assignments")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(VeilTheme.primaryText)
-                        Text("library.scope")
-                            .font(.system(size: 12))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
+                mcpScopeTabHeader(
+                    hasCompatibleProviders: !compatibleProviders.isEmpty,
+                    selectAllDisabled: !server.isActiveAnywhere || library.saving || enabledCompatibleCount == compatibleEnvs.count,
+                    excludeAllDisabled: !server.isActiveAnywhere || library.saving || enabledCompatibleCount == 0,
+                    onSelectAll: { updateServer { $0.excludedInstances = [] } },
+                    onExcludeAll: {
+                        let allCompatIDs = compatibleEnvs.map(\.instanceID).sorted()
+                        updateServer { $0.excludedInstances = allCompatIDs }
                     }
-                    Spacer(minLength: 8)
-                    if !compatibleProviders.isEmpty {
-                        HStack(spacing: 8) {
-                            Button("mcp.agents.select_all") {
-                                updateServer { $0.excludedInstances = [] }
-                            }
-                            .buttonStyle(SecondaryCapsuleStyle())
-                            .disabled(!server.isActiveAnywhere || library.saving || enabledCompatibleCount == compatibleEnvs.count)
-
-                            Button("mcp.agents.exclude_all") {
-                                let allCompatIDs = compatibleEnvs.map(\.instanceID).sorted()
-                                updateServer { $0.excludedInstances = allCompatIDs }
-                            }
-                            .buttonStyle(SecondaryCapsuleStyle())
-                            .disabled(!server.isActiveAnywhere || library.saving || enabledCompatibleCount == 0)
-                        }
-                    }
-                }
+                )
 
                 if compatibleProviders.isEmpty {
                     Text("library.no.compatible")
@@ -144,7 +126,6 @@ extension MCPExternalServerWorkspace {
                             ForEach(visible, id: \.self) { tool in
                                 mcpToolCard(
                                     name: tool,
-                                    description: nil,
                                     copied: copiedTool == tool,
                                     onCopy: {
                                         copyToPasteboard(tool)

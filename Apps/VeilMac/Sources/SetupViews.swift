@@ -21,21 +21,53 @@ final class SetupStore {
     var lastLine: String? {
         screen.lines.lazy.reversed().map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
     }
-    /// The newest web link in the output: an official login page to continue in the browser.
-    var link: URL? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
-        let text = screen.text
-        return detector.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
-            .compactMap(\.url).last { $0.scheme == "https" || $0.scheme == "http" }
+    private(set) var link: URL?
+    @ObservationIgnored private var login = TerminalScreen(maxLines: 32)
+    @ObservationIgnored private var launch: Task<Void, Never>?
+    @ObservationIgnored private var browser = SetupAuthorization()
+
+    private func authorization(_ update: VPProviderSetupUpdate) {
+        let state = update.flow
+        launch?.cancel()
+        if update.reset || state.step != flow?.step || state.startedAtMs != flow?.startedAtMs {
+            login.reset()
+            link = nil
+            browser = SetupAuthorization()
+        }
+        guard state.phase == .running, state.stepAction == .login else { link = nil; return }
+        // A subscription snapshot can include installer output. Never act on it.
+        let candidate = browser.receive(driver: state.driver, bytes: update.output, snapshot: update.reset)
+        guard !update.reset || state.action == .login else { return }
+        login.feed(update.output)
+        let text = login.text
+        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+            link = detector.matches(in: text, range: NSRange(text.startIndex..., in: text))
+                .compactMap(\.url).last { $0.scheme == "https" || $0.scheme == "http" } ?? link
+        }
+        guard let url = candidate else { return }
+        link = url
+        launch = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            self?.openLogin()
+        }
+    }
+
+    func openLogin() {
+        guard let link else { return }
+        browser.suppress()
+        launch?.cancel()
+        SafeExternalOpen.open(link)
     }
 
     func attach(_ client: VPClient) {
-        task?.cancel()
+        detach()
         task = Task { [instanceID] in
             let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instanceID })
             do {
                 for try await item in stream.items {
                     let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
+                    guard !Task.isCancelled else { return }
+                    authorization(update)
                     if update.reset { screen.reset() }
                     screen.feed(update.output)
                     flow = update.flow
@@ -45,6 +77,7 @@ final class SetupStore {
     }
 
     func detach() {
+        launch?.cancel()
         task?.cancel()
         task = nil
     }
@@ -312,12 +345,10 @@ struct SetupTerminal: View {
                         .font(.system(size: 12, design: .monospaced))
                         .onSubmit(send)
                     Button("setup.terminal.send", action: send).buttonStyle(SecondaryCapsuleStyle())
-                    if flow.action == .configure {
-                        control("arrow.up", "\u{1B}[A", "library.up")
-                        control("arrow.down", "\u{1B}[B", "library.down")
-                        control("return", "\r", "library.enter")
-                        control("escape", "\u{1B}", "library.escape")
-                    }
+                    control("arrow.up", "\u{1B}[A", "library.up")
+                    control("arrow.down", "\u{1B}[B", "library.down")
+                    control("return", "\r", "library.enter")
+                    control("escape", "\u{1B}", "library.escape")
                 }
             }
         }
@@ -383,7 +414,17 @@ struct SetupAllSheet: View {
         return Array(Set(automaticRows.flatMap(\.plan.domains))).sorted()
     }
 
+    @State private var started = false
+
     var body: some View {
+        if started, let batch = automaticRows {
+            SetupBatchProgress(providers: batch.map(\.provider))
+        } else {
+            confirmation
+        }
+    }
+
+    private var confirmation: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("onboarding.agents.setup_all.title").font(.title3.weight(.semibold))
             Text("onboarding.agents.setup_all.explain").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -489,7 +530,7 @@ struct SetupAllSheet: View {
 
     private func start() {
         guard let automaticRows else { return }
-        dismiss()
+        started = true
         Task {
             for row in automaticRows {
                 await host.startSetup(instance: row.provider.id, action: row.plan.action)

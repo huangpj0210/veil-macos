@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import VeilTestSupport
 import VeilClientRuntime
 import VeilProtocol
 @testable import VeilHostServices
@@ -48,7 +49,7 @@ import VeilProtocol
         // Attach with small initial credit to test credit replenishment flow control.
         let session = TerminalSession(info: opened.terminal)
         session.attach(client: client)
-        try await waitUntil(timeout: .seconds(5), label: "initial_attach") {
+        try await waitUntil("initial_attach", timeout: .seconds(5)) {
             session.snapshot().attached && session.snapshot().totalBytes > 0
         }
 
@@ -62,7 +63,7 @@ import VeilProtocol
 
         let echoStart = ContinuousClock.now
         session.sendText("stty size; echo VEIL_E2E_READY\n")
-        try await waitUntil(timeout: .seconds(5), label: "echo") {
+        try await waitUntil("echo", timeout: .seconds(5)) {
             session.withEmulator { emu in
                 let text = (0..<emu.rows).map { emu.activeGrid.line(atScreenRow: $0).renderedText() }.joined(separator: "\n")
                 return text.contains("40 132") && text.contains("VEIL_E2E_READY")
@@ -78,7 +79,7 @@ import VeilProtocol
 
         // Burst 3,000 numbered lines to exercise credit-controlled streaming without loss.
         session.sendText("awk 'BEGIN{for(i=1;i<=3000;i++) printf \"BURST_%04d\\n\", i}'; echo BURST_DONE\n")
-        try await waitUntil(timeout: .seconds(8), label: "burst") {
+        try await waitUntil("burst", timeout: .seconds(8)) {
             session.withEmulator { emu in
                 let grid = emu.activeGrid
                 let recent = (max(0, grid.totalLines - 10)..<grid.totalLines).map { grid.line(atAbsoluteRow: $0).renderedText() }.joined(separator: "\n")
@@ -90,7 +91,7 @@ import VeilProtocol
         session.detach()
         let reconnected = TerminalSession(info: opened.terminal)
         reconnected.attach(client: client, rows: 40, cols: 132)
-        try await waitUntil(timeout: .seconds(5), label: "reconnect") {
+        try await waitUntil("reconnect", timeout: .seconds(5)) {
             reconnected.withEmulator { emu in
                 let grid = emu.activeGrid
                 let all = (0..<grid.totalLines).map { grid.line(atAbsoluteRow: $0).renderedText() }.joined(separator: "\n")
@@ -104,16 +105,5 @@ import VeilProtocol
         })
         let afterClose: VPTerminalListResponse = try await client.call(.terminalList, VPTerminalListRequest())
         #expect(!afterClose.terminals.contains { $0.terminalID == terminalID })
-    }
-
-    private func waitUntil(timeout: Duration, label: String = "", condition: @escaping @Sendable () -> Bool, onTimeout: @Sendable () -> Void = {}) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(15))
-        }
-        onTimeout()
-        Issue.record("Timed out waiting for terminal condition: \(label)")
-        throw CancellationError()
     }
 }

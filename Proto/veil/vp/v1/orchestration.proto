@@ -1,0 +1,110 @@
+syntax = "proto3";
+package veil.vp.v1;
+import "veil/vp/v1/model.proto";
+option swift_prefix = "VP";
+
+enum RoleWorkspace {
+  ROLE_WORKSPACE_UNSPECIFIED = 0;
+  ROLE_WORKSPACE_READ_ONLY = 1;
+  ROLE_WORKSPACE_SHARED = 2;
+  ROLE_WORKSPACE_WORKTREE = 3;
+  ROLE_WORKSPACE_TOOL_FREE = 4;
+}
+
+message RoleProfile {
+  string id = 1;
+  string name = 2;
+  ModelSelection selection = 3;
+  repeated ModelSelection fallbacks = 4;
+  RuntimeMode ceiling = 5;
+  RoleWorkspace workspace = 6;
+  string instructions = 7;
+  uint32 max_concurrent = 8;
+}
+
+message OrchestratorProfile {
+  string name = 1;
+  ModelSelection primary = 2;
+  repeated RoleProfile roles = 3;
+  optional string instructions = 4;
+  optional uint32 max_depth = 5;
+  optional uint32 max_fanout = 6;
+  optional uint32 max_seconds = 7;
+  optional uint64 max_tokens = 8;
+}
+message OrchestratorScope {
+  string project_id = 1;
+  string thread_id = 2;
+}
+message OrchestratorSettings {
+  repeated OrchestratorProfile presets = 1;
+  string active = 2;
+  WorkMode default_mode = 3;
+}
+message OrchestratorPutRequest {
+  OrchestratorSettings settings = 1;
+  // A thread override is a partial profile. Omit profile to remove.
+  string thread_id = 2;
+  OrchestratorProfile profile = 3;
+}
+message OrchestratorState {
+  OrchestratorSettings settings = 1;
+  OrchestratorProfile effective = 2;
+  OrchestratorProfile overrides = 3;
+  map<string,string> issues = 4;
+  string prompt = 5;
+}
+message RoleTestRequest {
+  OrchestratorScope scope = 1;
+  string role_id = 2;
+}
+message PipelineStartRequest {
+  string thread_id = 1;
+  string template = 2;
+  string task = 3;
+  repeated RoleProfile roles = 4;
+  uint32 max_rounds = 5;
+  string verify_digest = 6;
+  string parallel_review_role = 7;
+}
+
+message PipelineReadRequest { string thread_id = 1; }
+message PipelineStageResult {
+  string stage = 1;
+  string thread_id = 2;
+  uint32 round = 3;
+  string verdict = 4;
+  string summary = 5;
+  repeated string findings = 6;
+  string terminal_id = 7;
+  optional int32 exit_code = 8;
+}
+message PipelineState {
+  string template = 1;
+  string status = 2;
+  string stage = 3;
+  uint32 round = 4;
+  string active_thread_id = 5;
+  repeated PipelineStageResult results = 6;
+  repeated string parallel_thread_ids = 8;
+  string active_terminal_id = 9;
+  string task = 7;
+}
+
+message DelegationListRequest { string thread_id = 1; }
+message DelegationList {
+  repeated ThreadSummary children = 1;
+  map<string,Usage> thread_usage = 2;
+  map<string,Usage> project_usage = 3;
+  map<string,Usage> child_usage = 4;
+}
+
+// Only an explicit local action on the exact reviewed snapshot can apply a child patch.
+message DelegationApplyRequest {
+  string thread_id = 1;
+  string parent_thread_id = 2;
+  string checkpoint = 3;
+}
+message DelegationApplyResponse {
+  string recovery_checkpoint = 1;
+}

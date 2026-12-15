@@ -279,6 +279,16 @@ public final class TimelineFindController {
         }
     }
 
+    /// Wait out a background scan, including a replacement started by a
+    /// concurrent snapshot. Never move selection for an abandoned search.
+    public func selectNewMatch(excluding known: Set<String>, query expected: String) async -> String? {
+        while let scanTask, isOpen, query == expected, !Task.isCancelled { await scanTask.value }
+        guard isOpen, query == expected, !Task.isCancelled,
+              let index = matches.lastIndex(where: { !known.contains($0) }) else { return nil }
+        currentIndex = index
+        return matches[index]
+    }
+
     public func step(_ delta: Int) -> String? {
         guard !matches.isEmpty else { return nil }
         let count = matches.count
@@ -395,8 +405,6 @@ public struct TimelineFindBar: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
         .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
         .onAppear { focused = true }
-        #if os(macOS)
         .onExitCommand { onClose() }
-        #endif
     }
 }

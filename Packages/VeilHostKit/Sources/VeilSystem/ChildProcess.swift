@@ -47,9 +47,11 @@ public final class ChildProcess: Sendable {
     public let stamp: ProcessStamp
     public var pid: Int32 { stamp.pid }
 
-    /// Raw stdout chunks, then finish at EOF.
+    /// Raw stdout chunks. The stream finishes at EOF, or shortly after the child exits
+    /// when a surviving descendant keeps the inherited pipe open.
     public let stdout: AsyncStream<Data>
-    /// Raw stderr chunks, then finish at EOF.
+    /// Raw stderr chunks. The stream finishes at EOF, or shortly after the child exits
+    /// when a surviving descendant keeps the inherited pipe open.
     public let stderr: AsyncStream<Data>
 
     /// Thread-safe non-blocking pipe writer: `close()` never races `write()` onto a recycled descriptor.
@@ -118,14 +120,13 @@ public final class ChildProcess: Sendable {
     }
 
     private let stdinPipe: StdinPipe?
-    private let finishStdout: @Sendable () -> Void
-    private let finishStderr: @Sendable () -> Void
     private let exit: OSAllocatedUnfairLock<ExitState>
     private let exitSource: DispatchSourceProcess
 
     private struct ExitState {
         var status: Int32?
         var reaped = false
+        var survivors: [ProcessStamp] = []
         var waiters: [CheckedContinuation<Int32, Never>] = []
     }
 
@@ -209,32 +210,44 @@ public final class ChildProcess: Sendable {
         let stderrPipe = Self.stream(from: errPipe[0])
         stdout = stdoutPipe.stream
         stderr = stderrPipe.stream
-        finishStdout = stdoutPipe.finish
-        finishStderr = stderrPipe.finish
 
         let exit = OSAllocatedUnfairLock(initialState: ExitState())
         self.exit = exit
         let childPID = pid
+        let finishOut = stdoutPipe.finish
+        let finishErr = stderrPipe.finish
         let reap: @Sendable (Int32) -> Bool = { flags in
             if exit.withLock({ $0.reaped }) { return true }
-            var status: Int32 = 0
-            var waited: pid_t
+            // WNOWAIT keeps the leader's pid reserved while we record its group.
+            var info = siginfo_t()
+            var result: Int32
             repeat {
-                waited = waitpid(childPID, &status, flags)
-            } while waited == -1 && errno == EINTR
-            guard waited == childPID else {
-                return exit.withLock { $0.reaped }
-            }
-            let code = Self.exitCode(status)
-            let waiters = exit.withLock { state -> [CheckedContinuation<Int32, Never>]? in
+                result = waitid(P_PID, id_t(childPID), &info, WEXITED | WNOWAIT | flags)
+            } while result == -1 && errno == EINTR
+            guard result == 0, info.si_pid == childPID else { return exit.withLock { $0.reaped } }
+            let finished = exit.withLock { state -> (Int32, [CheckedContinuation<Int32, Never>])? in
                 guard !state.reaped else { return nil }
+                let survivors = Self.groupMembers(leader: childPID)
+                var status: Int32 = 0
+                var waited: pid_t
+                repeat {
+                    waited = waitpid(childPID, &status, WNOHANG)
+                } while waited == -1 && errno == EINTR
+                guard waited == childPID else { return nil }
+                state.survivors = survivors
                 state.reaped = true
+                let code = Self.exitCode(status)
                 state.status = code
                 let pending = state.waiters
                 state.waiters = []
-                return pending
+                return (code, pending)
             }
-            waiters?.forEach { $0.resume(returning: code) }
+            guard let (code, waiters) = finished else { return exit.withLock { $0.reaped } }
+            waiters.forEach { $0.resume(returning: code) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+                finishOut()
+                finishErr()
+            }
             return true
         }
         exitSource = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
@@ -276,6 +289,23 @@ public final class ChildProcess: Sendable {
             }
         }
         source.setCancelHandler {
+            // Final non-blocking drain: the finish backstop can fire before a
+            // starved read handler runs, and everything the child wrote before
+            // exiting is already sitting in the pipe. Yield it instead of dropping
+            // the tail of large fast output. Serialized with the event handler per
+            // source, so the fd is still valid here. Bounded for the descendant case.
+            var drainBuffer = [UInt8](repeating: 0, count: 65_536)
+            var drained = 0
+            while drained < (1 << 20) {
+                let count = Darwin.read(fd, &drainBuffer, drainBuffer.count)
+                if count > 0 {
+                    continuation.yield(Data(drainBuffer[0..<count]))
+                    drained += count
+                    continue
+                }
+                if count < 0, errno == EINTR { continue }
+                break
+            }
             continuation.finish()
             let shouldClose = closed.withLock { didClose -> Bool in
                 guard !didClose else { return false }
@@ -297,13 +327,6 @@ public final class ChildProcess: Sendable {
 
     public func closeStdin() {
         stdinPipe?.close()
-    }
-
-    /// Finishes stdout/stderr without discarding chunks already read into their streams.
-    /// Used after a child exits when a grandchild keeps the pipe open.
-    func finishOutput() {
-        finishStdout()
-        finishStderr()
     }
 
     public var exitStatus: Int32? { exit.withLock { $0.status } }
@@ -352,10 +375,36 @@ public final class ChildProcess: Sendable {
         _ = await wait()
     }
 
+    private static func groupMembers(leader: pid_t) -> [ProcessStamp] {
+        let type = UInt32(PROC_PGRP_ONLY)
+        let size = proc_listpids(type, UInt32(leader), nil, 0)
+        guard size > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(size) / MemoryLayout<pid_t>.stride + 16)
+        let bytes = pids.withUnsafeMutableBytes {
+            proc_listpids(type, UInt32(leader), $0.baseAddress, Int32($0.count))
+        }
+        guard bytes > 0 else { return [] }
+        return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).compactMap { pid in
+            guard pid > 1, pid != leader, getpgid(pid) == leader else { return nil }
+            return ProcessStamp.current(pid: pid)
+        }
+    }
+
+    static func verifiedSurvivors(_ members: [ProcessStamp], leader: pid_t) -> [ProcessStamp] {
+        members.filter { $0.pid > 1 && $0.pid != leader && getpgid($0.pid) == leader && $0.isAlive }
+    }
+
     public func signalGroup(_ signal: Int32) {
-        let reaped = exit.withLock { $0.reaped }
-        if !reaped || stamp.isAlive {
-            _ = killpg(pid, signal)
+        exit.withLock { state in
+            // Serialize group signalling with waitpid. After reaping, a numeric
+            // group ID alone cannot prove ownership, even when the group exists.
+            if !state.reaped {
+                _ = killpg(pid, signal)
+            } else {
+                for member in Self.verifiedSurvivors(state.survivors, leader: pid) {
+                    _ = kill(member.pid, signal)
+                }
+            }
         }
     }
 

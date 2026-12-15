@@ -10,7 +10,8 @@ struct Veil: AsyncParsableCommand {
                              subcommands: [Status.self, Agents.self, ProjectCommand.self, ThreadCommand.self,
                                            Approve.self, Deny.self, Doctor.self, GitCommand.self,
                                            WorkspaceCommand.self, WaitCommand.self, WindowCommand.self,
-                                           ShareCommand.self, TaskCommand.self, ScheduleCommand.self, SecretCommand.self,
+                                           ShareCommand.self, TaskCommand.self, ScheduleCommand.self,
+                                           TriggerCommand.self, PipelineCommand.self, SecretCommand.self,
                                            SetupPrompt.self])
     }
 }
@@ -43,7 +44,7 @@ struct Status: AsyncParsableCommand {
                     },
                 ]
                 let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-                print(String(decoding: data, as: UTF8.self))
+                Swift.print(String(decoding: data, as: UTF8.self))
             } else {
                 print(L("cli.status.host \(info.hostName) \(info.appVersion)"))
                 print(L("cli.status.counts \(Int(shell.counts.running)) \(Int(shell.counts.needsYou))"))
@@ -74,14 +75,15 @@ struct Agents: AsyncParsableCommand {
             try await VeilCLI.run {
                 let client = try await connect(options)
                 let list: VPProviderListResponse = refresh
-                    ? try await client.call(.providerRefresh, VPProviderRefreshRequest())
+                    ? try await client.call(.providerRefresh, VPProviderRefreshRequest.with { $0.checkUpdates = true })
                     : try await client.call(.providerList)
                 try emit(list, options) {
+                    for driver in list.updateCheckFailures { print(L("cli.agents.check_failed \(driver)")) }
                     let all = sortedProviders(list.providers)
                     let counts = Dictionary(grouping: all, by: \.driver).mapValues(\.count)
                     for provider in all {
                         let models = provider.models.filter { !$0.hidden }.map(\.id).joined(separator: ", ")
-                        print(L("cli.agents.row \(instanceBadge(provider, counts: counts)) \(Labels.provider(provider.state)) \(provider.version)"))
+                        print(L("cli.agents.row \(instanceBadge(provider, counts: counts)) \(Labels.provider(provider.state)) \(provider.updateFromVersion)"))
                         print("    \(provider.id)")
                         if !provider.executablePath.isEmpty { print("    \(provider.executablePath)") }
                         if !provider.availableVersion.isEmpty { print("    " + L("cli.agents.update \(provider.availableVersion)")) }
@@ -206,11 +208,8 @@ struct Approve: AsyncParsableCommand {
     func run() async throws {
         try await VeilCLI.run {
             let client = try await connect(options)
-            let reply: VPEmpty = try await client.call(.requestRespond, VPRequestRespondRequest.with {
-                $0.requestID = request
-                $0.decision = .with { $0.kind = session ? .acceptForSession : .accept }
-            })
-            try emit(reply, options) { print(L("cli.approved")) }
+            try await client.respond(to: request, decision: .with { $0.kind = session ? .acceptForSession : .accept })
+            try emit(VPEmpty(), options) { print(L("cli.approved")) }
             client.close()
         }
     }
@@ -229,13 +228,11 @@ struct Deny: AsyncParsableCommand {
             var reply: VPEmpty?
             for (idx, kind) in kinds.enumerated() {
                 do {
-                    reply = try await client.call(.requestRespond, VPRequestRespondRequest.with {
-                        $0.requestID = request
-                        $0.decision = .with {
-                            $0.kind = kind
-                            $0.feedback = feedback ?? ""
-                        }
+                    try await client.respond(to: request, decision: .with {
+                        $0.kind = kind
+                        $0.feedback = feedback ?? ""
                     })
+                    reply = VPEmpty()
                     break
                 } catch let error as VPRemoteError
                     where idx < kinds.count - 1

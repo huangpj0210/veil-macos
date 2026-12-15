@@ -8,6 +8,7 @@ import VeilUI
 struct SettingsProjectsSection: View {
     @Environment(HostStore.self) private var host
     let settings: VPHostSettings?
+    let save: (VPHostSettings) -> Void
     let hostConnected: Bool
     let loading: Bool
     let retry: () -> Void
@@ -15,6 +16,7 @@ struct SettingsProjectsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if host.isConnected, let settings { CleanupPolicyCard(settings: settings, save: save) }
             SettingsCard(
                 title: "settings.projects",
                 subtitle: "settings.projects.explain",
@@ -101,6 +103,9 @@ struct SettingsProjectsSection: View {
                 }
             }
 
+            if host.isConnected, project?.isGitRepo == true {
+                WorktreeManagerButton(projectID: overview.projectID)
+            }
             if overview.hasConfigFile_p {
                 Divider().overlay(VeilTheme.separator)
 
@@ -117,6 +122,9 @@ struct SettingsProjectsSection: View {
                         .background(accessTint(effectiveBrowser).opacity(0.12), in: Capsule())
                 }
 
+                if host.isConnected, overview.hasConfigFile_p {
+                    ProjectSetupControl(projectID: overview.projectID)
+                }
                 if hasSummaryDetails(overview) {
                     VStack(alignment: .leading, spacing: 4) {
                         if !overview.defaultDriver.isEmpty {

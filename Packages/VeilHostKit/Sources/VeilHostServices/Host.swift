@@ -36,6 +36,7 @@ final class EnvironmentBox: Sendable {
 
 /// Everything a connection needs to serve calls.
 final class HostContext: Sendable {
+    let diagnostics = ProtocolDiagnostics()
     let processor: CommandProcessor
     let store: EngineStore
     let drivers: DriverRegistry
@@ -50,7 +51,10 @@ final class HostContext: Sendable {
     /// One-shot catalog harvests for session-catalog agents (ACP, zcode) — see `ProviderDriver.harvestCatalog`.
     let harvester: CatalogHarvester
     /// The signed agent manifest: install/update commands and version policy (§7.8).
-    let manifest: [ManifestEntry]
+    let releases = AgentReleases()
+    private let manifestLock: OSAllocatedUnfairLock<[ManifestEntry]>
+    var manifest: [ManifestEntry] { manifestLock.withLock { $0 } }
+    func replaceManifest(_ entries: [ManifestEntry]) { manifestLock.withLock { $0 = entries } }
     /// The browser control layer and the host MCP server (§8.6, §10.4); nil when unavailable.
     let browser: BrowserService?
     let mcp: HostMCPServer?
@@ -58,30 +62,37 @@ final class HostContext: Sendable {
     let mcpBridgeExecutable: String?
     let taskBoard: TaskBoard
     let shareInbox: ShareInbox
+    let mobiles: MobileDevices
+    let power: HostPower
     let executionWindows: ExecutionWindowCoordinator
     let waitManager: WaitManager
     let secretService: OneShotSecretService
     let scheduledTasks: ScheduledTaskService
-    let keepAwake: KeepAwakeController
+    let team: TeamService
+    let eventRules: EventRuleWatcher
+    let webhook: WebhookServerManager
     let commandOutput = CommandOutputHub()
     let terminals = TerminalService()
+    let inFlightCalls = InFlightCalls()
+    let proposalGate = KeyedLock<ItemID>()
     let instanceCloser = OSAllocatedUnfairLock<(@Sendable (InstanceID) async -> Void)?>(initialState: nil)
     let sessionRollback = OSAllocatedUnfairLock<(@Sendable (SessionID, ThreadID, InstanceID, String, String, ModelSelection, RuntimeMode, String?, Int) async throws -> Void)?>(initialState: nil)
     let rollbackCoordinator = RollbackCoordinator()
     let activeRollbacks = OSAllocatedUnfairLock(initialState: (threads: Set<ThreadID>(), workspaces: Set<String>()))
     private let siblingProber = OSAllocatedUnfairLock<(@Sendable (String, InstanceID) -> Void)?>(initialState: nil)
-    private let activeWatches = OSAllocatedUnfairLock(initialState: [UUID: (surface: SurfaceID, device: DeviceID?)]())
+    private let activeWatches = OSAllocatedUnfairLock(initialState: [UUID: SurfaceID]())
 
-    func openWatch(surface: SurfaceID, device: DeviceID?) -> UUID {
+    func openWatch(surface: SurfaceID) -> UUID {
         let id = UUID()
-        activeWatches.withLock { $0[id] = (surface, device) }
+        activeWatches.withLock { $0[id] = surface }
         return id
     }
 
-    func remainingWatches(closing id: UUID, device: DeviceID?) -> [(surface: SurfaceID, device: DeviceID?)] {
+    /// The surfaces still watched after closing one watch.
+    func remainingWatches(closing id: UUID) -> [SurfaceID] {
         activeWatches.withLock { watches in
             watches.removeValue(forKey: id)
-            return watches.values.filter { $0.device == device }
+            return Array(watches.values)
         }
     }
 
@@ -101,15 +112,15 @@ final class HostContext: Sendable {
         return result
     }
 
-    var blobs: Blobs { Blobs(root: (dataDirectory as NSString).appendingPathComponent("blobs")) }
+    var blobs: Blobs { Blobs(root: DataDirectory(dataDirectory).path(DataDirectory.blobs)) }
 
     init(processor: CommandProcessor, store: EngineStore, drivers: DriverRegistry, environment: EnvironmentBox, hostID: String, appVersion: String,
          dataDirectory: String, observer: any ProcessObserver, library: AgentLibrary, manifest: [ManifestEntry] = ProviderManifest.builtIn,
          loginPollInterval: Duration = .seconds(3), browser: BrowserService? = nil, mcp: HostMCPServer? = nil,
          inboundMCP: InboundMCPService? = nil, mcpBridgeExecutable: String? = nil,
          taskBoard: TaskBoard, shareInbox: ShareInbox, executionWindows: ExecutionWindowCoordinator,
-         waitManager: WaitManager, secretService: OneShotSecretService, scheduledTasks: ScheduledTaskService,
-         keepAwake: KeepAwakeController) {
+         waitManager: WaitManager, secretService: OneShotSecretService, scheduledTasks: ScheduledTaskService, team: TeamService,
+         eventRules: EventRuleWatcher, keepAwake: KeepAwakeController, mobiles: MobileDevices) {
         self.library = library
         self.observer = observer
         self.processor = processor
@@ -123,14 +134,20 @@ final class HostContext: Sendable {
         self.waitManager = waitManager
         self.secretService = secretService
         self.scheduledTasks = scheduledTasks
-        self.keepAwake = keepAwake
+        self.team = team
+        self.eventRules = eventRules
+        self.webhook = WebhookServerManager(dataDirectory: dataDirectory, store: store)
+        self.mobiles = mobiles
+        self.power = HostPower(controller: keepAwake)
         self.store = store
         self.drivers = drivers
         self.environment = environment
         self.hostID = hostID
         self.appVersion = appVersion
         self.dataDirectory = dataDirectory
-        self.manifest = manifest
+        let releases = self.releases
+        let manifestBox = OSAllocatedUnfairLock(initialState: manifest)
+        self.manifestLock = manifestBox
         startedAt = Date()
         let harvester = CatalogHarvester(hooks: CatalogHarvester.Hooks(
             instance: { id in await processor.read { $0.instances[id] } },
@@ -140,12 +157,12 @@ final class HostContext: Sendable {
                 return try await library.variables(record)
             },
             observer: observer),
-            drivers: drivers, scratchRoot: (dataDirectory as NSString).appendingPathComponent("scratch"))
+            drivers: drivers, scratchRoot: DataDirectory(dataDirectory).path(DataDirectory.scratch))
         self.harvester = harvester
         let siblingBox = siblingProber
         setup = SetupFlows(hooks: SetupFlows.Hooks(
             instance: { id in await processor.read { $0.instances[id] } },
-            manifest: { driver in manifest.first { $0.driver == driver } },
+            manifest: { driver in manifestBox.withLock { $0.first { $0.driver == driver } } },
             environment: { environment.current },
             isolated: { record, configure in try await library.variables(record, projectSkills: configure) },
             isolation: { drivers[$0]?.descriptor.isolation },
@@ -181,7 +198,7 @@ final class HostContext: Sendable {
                     return .notLoggedIn
                 }
                 if commit {
-                    var updated = Self.applying(result, to: record, entry: manifest.first { $0.driver == record.driver })
+                    var updated = Self.applying(result, to: record, entry: manifestBox.withLock { $0.first { $0.driver == record.driver } }, latest: releases.latest(record.driver, path: result.executablePath))
                     let hasAccountRoutes = !updated.capabilities.accountLoginTargets.isEmpty
                     if hasAccountRoutes { updated = await harvester.afterSetup(updated) }
                     _ = try? await processor.submit(.updateInstances([updated]))
@@ -208,7 +225,7 @@ final class HostContext: Sendable {
     /// manifest's version policy applied (ONB-05 ~ ONB-07): below the minimum
     /// the agent is blocked, below the recommended version an update is
     /// offered, a known-bad version warns while staying runnable.
-    static func applying(_ result: ProbeResult, to record: InstanceRecord, entry: ManifestEntry? = nil) -> InstanceRecord {
+    static func applying(_ result: ProbeResult, to record: InstanceRecord, entry: ManifestEntry? = nil, latest: SemanticVersion? = nil) -> InstanceRecord {
         var next = record
         next.state = result.state
         next.version = result.version
@@ -235,14 +252,27 @@ final class HostContext: Sendable {
         next.error = result.error
         next.checkedAt = Date()
         next.availableVersion = nil
-        if let entry, result.state.isRunnable, let versionText = result.version, let version = SemanticVersion(versionText) {
+        let updatesBundle = ReleaseSource.sources[record.driver]?.format == .appBundleJSON
+        next.installedAppVersion = updatesBundle ? AgentReleases.appVersion(result.executablePath)?.description : nil
+        if let entry, result.state.isRunnable || result.state == .notLoggedIn || result.state == .versionTooLow,
+           let versionText = result.version, let version = SemanticVersion(versionText) {
             let verdict = VersionPolicy.assess(version, entry: entry)
-            next.availableVersion = verdict.update?.description
+            if updatesBundle {
+                if let latest, let installed = next.installedAppVersion.flatMap(SemanticVersion.init), installed < latest {
+                    next.availableVersion = latest.description
+                }
+            } else {
+                let target = latest ?? verdict.update
+                if let target, version < target, !entry.knownBadVersions.contains(target.description) {
+                    next.availableVersion = target.description
+                }
+            }
+            guard result.state.isRunnable else { return next }
             if verdict.belowMinimum {
                 next.state = .versionTooLow
                 next.error = DomainError(VPErrorCode.providerVersionTooLow, ["driver": record.driver, "minimum": entry.minimumVersion],
                                          recovery: [.runSetup(instance: record.id, driver: record.driver)])
-            } else if verdict.update != nil {
+            } else if next.availableVersion != nil {
                 // The same ownership proof the planner requires decides whether
                 // the card offers Update or Copy Command (§7.8).
                 if case .automatic = SetupPlanner.updateResolution(entry: entry, executablePath: result.executablePath) {
@@ -265,9 +295,8 @@ final class HostContext: Sendable {
 
     func workspace() -> WorkspaceService { WorkspaceService(git: GitClient(environment: environment.current)) }
 
-    func submit(_ command: Command, commandID: String, origin: Origin) async throws -> CommandReceipt {
-        guard let id = CommandID(validating: commandID) else { throw DomainError(VPErrorCode.protocolMissingCommandID) }
-        return try await processor.submit(CommandEnvelope(id: id, origin: origin, issuedAt: Date(), command: command))
+    func submit(_ command: Command, commandID: String, origin: Origin, entryPoint: LocalEntryPoint = .local) async throws -> CommandReceipt {
+        try await processor.submit(command, commandID: commandID, origin: origin, entryPoint: entryPoint)
     }
 
     static func id<Kind>(_ raw: String, _ field: String) throws -> EntityID<Kind> {
@@ -331,6 +360,9 @@ public final class VeilHost: Sendable {
         public var liveChangeStatsMinInterval: Duration = .seconds(1)
         public var liveChangeStatsPollInterval: Duration = .seconds(3)
         public var scheduleClock: (@Sendable () -> Date)? = nil
+        /// How long `veil_member_ask` holds the call for an answer before the
+        /// answer is sent on as a turn of its own (MA-54); tests shorten it.
+        public var memberAnswerWait: TimeInterval = HostToolDispatcher.inlineAnswerSeconds
 
         public init(dataDirectory: String, socketPath: String?, worktreesRoot: String, scratchRoot: String, drivers: [any ProviderDriver],
                     resolveLoginShell: Bool = true, appVersion: String, probeOnStart: Bool = true, traceProtocol: Bool = false) {
@@ -394,12 +426,13 @@ public final class VeilHost: Sendable {
         try fileManager.createDirectory(atPath: configuration.dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // A second launch must never recover another live host's outbox or
         // reap its children. Reserve the data directory and endpoint first.
-        let lease = try HostLease(path: (configuration.dataDirectory as NSString).appendingPathComponent("host.lock"))
+        let data = DataDirectory(configuration.dataDirectory)
+        let lease = try HostLease(path: data.path(DataDirectory.lock))
         let listener = try configuration.socketPath.map { try UnixSocketListener(path: $0) }
         var serving = false
         defer { if !serving { listener?.close() } }
         let bootID = UUID().uuidString
-        let store = try EngineStore(path: (configuration.dataDirectory as NSString).appendingPathComponent("host.sqlite"))
+        let store = try EngineStore(path: data.path(DataDirectory.database))
 
         // Clean up only processes this host recorded in an earlier run (§6.6).
         let stale = try store.takeStaleProcesses(currentBoot: bootID)
@@ -427,6 +460,7 @@ public final class VeilHost: Sendable {
         let globalGuardrails = globalResult.policy
         var engineConfig = EngineConfig(worktreesRoot: configuration.worktreesRoot, scratchRoot: configuration.scratchRoot,
                                         globalGuardrails: globalGuardrails)
+        engineConfig.summaryEffects = true
         if let limits = try? store.setting(HostContext.limitsKey, as: HostContext.Limits.self),
            EngineConfig.limitRange.contains(limits.global), EngineConfig.limitRange.contains(limits.perProject) {
             engineConfig.globalConcurrency = limits.global
@@ -455,9 +489,13 @@ public final class VeilHost: Sendable {
         if !projectDefaults.isEmpty {
             try await processor.submit(.updateProjectDefaults(projects: projectDefaults))
         }
+        let activeManifest = configuration.manifest == ProviderManifest.builtIn
+            ? ManifestStore(directory: configuration.dataDirectory).loadEntries()
+            : configuration.manifest
+        let baseDrivers = configuration.drivers
         let placeholders = configuration.listsUnsupportedAgents
-            ? ManifestOnlyDriver.placeholders(for: configuration.manifest, besides: configuration.drivers) : []
-        let drivers = DriverRegistry(configuration.drivers + placeholders)
+            ? ManifestOnlyDriver.placeholders(for: activeManifest, besides: baseDrivers) : []
+        let drivers = DriverRegistry(baseDrivers + placeholders)
 
         // Seed the initial default instance per driver if none exists yet, and
         // ensure every driver with instances has exactly one default.
@@ -511,14 +549,20 @@ public final class VeilHost: Sendable {
         }
 
         let ledger = ProcessLedger(store: store, bootID: bootID)
-        let taskBoard = try TaskBoard(path: (configuration.dataDirectory as NSString).appendingPathComponent("tasks.sqlite"))
-        let shareInbox = try ShareInbox(path: (configuration.dataDirectory as NSString).appendingPathComponent("shares.sqlite"))
+        let taskBoard = try TaskBoard(database: store.database)
+        let shareInbox = try ShareInbox(database: store.database)
         let executionWindows = ExecutionWindowCoordinator(diskPath: configuration.dataDirectory)
         let wakeThread: @Sendable (ThreadID, String) async -> Void = { threadID, text in
             _ = try? await processor.submit(.sendMessage(threadID: threadID, message: MessageInput(text: text), delivery: .queue, route: nil), origin: .system)
         }
         let waitManager = WaitManager(processor: processor, taskBoard: taskBoard, observer: ledger,
-                                      armingWindow: configuration.waitArmingWindow, wakeThread: wakeThread)
+                                      armingWindow: configuration.waitArmingWindow,
+                                      persistencePath: data.path(DataDirectory.waitJobs)) {
+            threadID, text, commandID in
+            try await processor.submit(.sendMessage(threadID: threadID, message: MessageInput(text: text), delivery: .queue, route: nil),
+                                       origin: .system, id: commandID)
+        }
+        await waitManager.recoverInterruptedJobs()
         await shareInbox.setOnAnswered { share in
             guard let threadID = ThreadID(validating: share.threadID) else { return }
             let answerSummary = [
@@ -528,7 +572,7 @@ public final class VeilHost: Sendable {
             ].compactMap { $0 }.joined(separator: "\n")
             await wakeThread(threadID, answerSummary)
         }
-        let runtimeSecretsDir = (configuration.dataDirectory as NSString).appendingPathComponent("runtime-secrets")
+        let runtimeSecretsDir = data.path(DataDirectory.runtimeSecrets)
         OneShotSecretService.purgeStaleFiles(in: runtimeSecretsDir)
         let secretService = OneShotSecretService(
             processor: processor,
@@ -536,17 +580,43 @@ public final class VeilHost: Sendable {
             runtimeSecretsDirectory: runtimeSecretsDir
         )
         let scheduledTasks = try ScheduledTaskService(
-            path: (configuration.dataDirectory as NSString).appendingPathComponent("schedules.sqlite"),
+            database: store.database,
             processor: processor,
+            store: store,
             clock: configuration.scheduleClock ?? { Date() }
         )
-        let keepAwake = KeepAwakeController(backend: configuration.keepAwakeBackend ?? IOKitPowerAssertionBackend())
+        let team = try TeamService(
+            database: store.database,
+            processor: processor, store: store,
+            clock: configuration.scheduleClock ?? { Date() }
+        )
+        // A rule of a team chat runs as its member (MA-56), and its event rules are
+        // watched for by asking GitHub with `gh` (MA-57).
+        let eventRules = EventRuleWatcher(team: team, processor: processor, environment: { environment.current },
+                                          clock: configuration.scheduleClock ?? { Date() })
+        let memberRole: @Sendable (String) async throws -> RoleAssignment = { memberID in try await team.assignment(memberID: memberID) }
+        await scheduledTasks.bindRules(
+            memberRole: memberRole,
+            paused: { chat, count in
+                _ = try? await processor.submit(.chat(.rulesPaused(chat: chat, count: count)), origin: .system)
+            },
+            eventChats: {
+                let running = (try? await team.eventRules(includePaused: false)) ?? []
+                return Set(running.map(\.chatID))
+            },
+            pauseEventRules: { chat in (try? await team.pauseEventRules(chatID: chat.rawValue, reason: .unattended))?.count ?? 0 })
+        await eventRules.bind(memberRole: memberRole, onProcess: { stamp, started in
+            if started { ledger.started(stamp, kind: "gh", owner: "host") } else { ledger.exited(stamp) }
+        })
+        let keepAwake = KeepAwakeController(backend: configuration.keepAwakeBackend ?? IOKitPowerAssertionBackend(),
+                                            reason: "com.veildawn.veil.activeWork")
         let browser = BrowserService(configuration: Self.browserConfiguration(configuration), processor: processor,
                                      environment: { environment.current },
                                      processStarted: { stamp in ledger.started(stamp, kind: "browser", owner: "host") },
                                      accessStore: SurfaceAccessStore(store: store))
         let mcpPortBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
-        let hostTools = HostToolDispatcher(
+        let mobiles = MobileDevices { MobileTools(environment: environment.current, observer: ledger) }
+        var hostTools = HostToolDispatcher(
             processor: processor, store: store, taskBoard: taskBoard, shareInbox: shareInbox,
             waitManager: waitManager, executionWindows: executionWindows,
             secretService: secretService, scheduledTasks: scheduledTasks,
@@ -558,8 +628,10 @@ public final class VeilHost: Sendable {
                 return try await library.shellVariables(for: record)
             },
             mcpPort: { mcpPortBox.withLock { $0 } },
-            observer: ledger
+            observer: ledger, mobiles: mobiles
         )
+        hostTools.team = team
+        hostTools.answerWait = configuration.memberAnswerWait
         let executable = EmbeddedBrowserKernel.currentExecutablePath().map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
         let bridgePath = configuration.mcpBridgeExecutable ?? (executable?.lastPathComponent == "veild" ? executable?.path : nil)
         let inboundMCP = InboundMCPService(
@@ -576,21 +648,26 @@ public final class VeilHost: Sendable {
         }
         let context = HostContext(processor: processor, store: store, drivers: drivers, environment: environment, hostID: hostID,
                                   appVersion: configuration.appVersion, dataDirectory: configuration.dataDirectory, observer: ledger, library: library,
-                                  manifest: configuration.manifest, loginPollInterval: configuration.loginPollInterval, browser: browser, mcp: mcp,
+                                  manifest: activeManifest, loginPollInterval: configuration.loginPollInterval, browser: browser, mcp: mcp,
                                   inboundMCP: inboundMCP, mcpBridgeExecutable: bridgePath,
                                   taskBoard: taskBoard, shareInbox: shareInbox, executionWindows: executionWindows,
-                                  waitManager: waitManager, secretService: secretService, scheduledTasks: scheduledTasks,
-                                  keepAwake: keepAwake)
+                                  waitManager: waitManager, secretService: secretService, scheduledTasks: scheduledTasks, team: team,
+                                  eventRules: eventRules,
+                                  keepAwake: keepAwake, mobiles: mobiles)
+        await context.webhook.setFireHandler { req in
+            try await context.fireTrigger(req, commandID: CommandID.make().rawValue, origin: .local)
+        }
+        await context.webhook.startIfEnabled()
         let pump = EventPump { batch in
             do { try await processor.submit(.agentEvents(batch)) } catch {
                 Logger(subsystem: "com.veildawn.veil.veild", category: "host").error("agent events rejected: \(String(describing: error), privacy: .public)")
             }
         }
-        let traces = configuration.traceProtocol ? (configuration.dataDirectory as NSString).appendingPathComponent("logs/traces") : nil
+        let traces = configuration.traceProtocol ? data.path(DataDirectory.traces) : nil
         if let traces { try fileManager.createDirectory(atPath: traces, withIntermediateDirectories: true) }
         let sessions = SessionManager(drivers: drivers, pump: pump, library: library,
                                       instance: { id in await processor.read { $0.instances[id] } },
-                                      observer: ledger, traceDirectory: traces, mcp: mcp,
+                                      observer: ledger, traceDirectory: traces, diagnostics: context.diagnostics, mcp: mcp,
                                       commandOutput: context.commandOutput, blobs: context.blobs,
                                       turnLaunchState: { turnID in
                                           await processor.read { state in
@@ -598,14 +675,16 @@ public final class VeilHost: Sendable {
                                                   return SessionManager.TurnLaunchState(isActive: false)
                                               }
                                               let active = turn.status == .starting || turn.status == .running || turn.status == .waitingRequest
-                                              let threadMode = state.threads[turn.threadID]?.runtimeMode
-                                              let effectiveMode = threadMode.map { mode in
-                                                  state.instances[turn.selection.instance]?.capabilities.effectiveMode(mode) ?? mode
+                                              guard let thread = state.threads[turn.threadID],
+                                                    let instance = state.instances[turn.selection.instance],
+                                                    let effectiveMode = try? instance.executionMode(thread.runtimeMode, role: turn.role) else {
+                                                  return SessionManager.TurnLaunchState(isActive: active, modeUnavailable: true)
                                               }
                                               return SessionManager.TurnLaunchState(
                                                   isActive: active,
                                                   isInterruptRequested: turn.interruptRequested,
-                                                  runtimeMode: effectiveMode
+                                                  runtimeMode: effectiveMode,
+                                                  toolScope: .init(thread: thread, turn: turn)
                                               )
                                           }
                                       })
@@ -630,15 +709,25 @@ public final class VeilHost: Sendable {
             minInterval: configuration.liveChangeStatsMinInterval,
             pollInterval: configuration.liveChangeStatsPollInterval
         )
-        worker.start(executor: HostEffectExecutor(sessions: sessions, workspace: { context.workspace() }, handoffs: HandoffReader(store: store),
-                                                  threadRefs: ThreadRefReader(store: store), promptSummary: promptSummary,
-                                                  environment: { environment.current },
-                                                  isTrustedSetupScript: { root, digest in
-                                                      let canonical = PathTools.canonical(root) ?? root
-                                                      let trusted = try? store.setting("worktree.trusted_setup_scripts", as: [String: String].self)
-                                                      return trusted?[canonical] == digest
+        // Members are named as they are now, whatever they were called when they spoke (MA-50).
+        let memberNames: @Sendable (Set<String>) async -> [String: String] = { ids in await team.names(of: ids) }
+        worker.start(executor: HostEffectExecutor(sessions: sessions, workspace: { context.workspace() },
+                                                  handoffs: HandoffReader(store: store, memberNames: memberNames),
+                                                  threadRefs: ThreadRefReader(store: store, memberNames: memberNames), promptSummary: promptSummary,
+                                                  // A team member's identity and handbook are read when its turn starts (MA-50).
+                                                  briefing: MemberBriefing(
+                                                      brief: { effect in try await context.team.brief(for: effect) },
+                                                      heard: { session in await processor.read { $0.sessions[session]?.briefDigest } },
+                                                      record: { session, digest in
+                                                          _ = try? await processor.submit(.chat(.briefHeard(session: session, digest: digest)), origin: .system)
+                                                      }),
+                                                  summarize: { id, turn in await context.summarize(id, turn: turn) },
+                                                  verifyPipeline: { id, attempt in
+                                                      await context.verifyPipeline(id, attempt: attempt)
                                                   },
-                                                  observer: ledger,
+                                                  setupWorktree: { root, path, threadID in
+                                                      try await context.runTrustedSetup(root: root, path: path, threadID: threadID)
+                                                  },
                                                   onTurnBaseline: { threadID, path in
                                                       await liveStats.seedBaseline(threadID: threadID, workspacePath: path)
                                                   },
@@ -655,15 +744,8 @@ public final class VeilHost: Sendable {
 
         let host = VeilHost(context: context, sessions: sessions, pump: pump, worker: worker, listener: listener, lease: lease)
         await scheduledTasks.start()
-        let busSub = processor.bus.subscribe()
-        let keepAwakeTask = Task.detached {
-            for await _ in busSub.stream {
-                let anyActive = await processor.read { $0.threads.values.contains { $0.status.isRunning } }
-                await keepAwake.setActive(anyActive)
-            }
-            processor.bus.unsubscribe(busSub.id)
-        }
-        host.backgroundTasks.withLock { $0.append(keepAwakeTask) }
+        await team.start()
+        await eventRules.start()
         let liveStatsTask = Task.detached { await liveStats.run() }
         host.backgroundTasks.withLock { $0.append(liveStatsTask) }
         serving = true
@@ -678,11 +760,44 @@ public final class VeilHost: Sendable {
                             continue
                         }
                     }
-                    host.serve(connection, origin: .local, scope: .full)
+                    host.serve(connection)
                 }
             }
             host.backgroundTasks.withLock { $0.append(acceptTask) }
         }
+        if let stored = try? store.setting(HostPower.key, as: Int.self), let policy = VPSleepPolicy(rawValue: stored),
+           [.active, .pluggedIn, .never].contains(policy) {
+            await context.power.configure(policy)
+        }
+        let budgets = Task.detached {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let (active, due, resetsDue) = await context.processor.read { state in
+                    let now = Date()
+                    return (
+                        state.turns.values.contains { $0.status.isActive } || state.threads.values.contains { $0.pipeline?.commandAttempt != nil },
+                        state.delegationDue(at: now),
+                        state.resetResumesDue(at: now)
+                    )
+                }
+                let window = await context.executionWindows.hasActiveJobs
+                await context.power.update(active || window)
+                if due {
+                    _ = try? await context.processor.submit(.checkDelegationBudgets, origin: .system)
+                }
+                if resetsDue {
+                    _ = try? await context.processor.submit(.triggerDueResetResumes, origin: .system)
+                }
+            }
+        }
+        host.backgroundTasks.withLock { $0.append(budgets) }
+        let mobileReaper = Task.detached {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                await context.mobiles.reap()
+            }
+        }
+        host.backgroundTasks.withLock { $0.append(mobileReaper) }
         let reapInterval = configuration.sessionReapInterval
         let activeTimeout = Double(configuration.sessionIdleTimeout.components.seconds)
             + Double(configuration.sessionIdleTimeout.components.attoseconds) / 1e18
@@ -698,6 +813,7 @@ public final class VeilHost: Sendable {
                                       parkedCutoff: now.addingTimeInterval(-parkedTimeout)),
                     origin: .system
                 )
+                _ = try? await context.processor.submit(.evaluateIdleCompactions(idleThreshold: 300), origin: .system)
             }
         }
         host.backgroundTasks.withLock { $0.append(reapTask) }
@@ -708,10 +824,11 @@ public final class VeilHost: Sendable {
         return host
     }
 
-    /// Serves one VP connection until it closes.
-    public func serve(_ transport: any FrameTransport, origin: Origin, scope: VPScope) {
+    /// Serves one VP connection until it closes. Only local processes of the
+    /// same user reach the socket (§12.2).
+    public func serve(_ transport: any FrameTransport) {
         let id = UUID()
-        let connection = Connection(transport: transport, origin: origin, scope: scope, host: context)
+        let connection = Connection(transport: transport, host: context)
         let accepted = connectionState.withLock { state -> Bool in
             guard !state.shuttingDown else { return false }
             state.connections[id] = connection
@@ -754,10 +871,14 @@ public final class VeilHost: Sendable {
         await context.harvester.stop()
         await context.setup.cancelAll()
         await context.scheduledTasks.stop()
+        await context.team.stop()
+        await context.eventRules.stop()
+        await context.webhook.stop()
         await context.waitManager.stop()
+        await context.power.stop()
+        await context.mobiles.reap(stop: true)
         await context.executionWindows.stop()
         await context.shareInbox.stop()
-        await context.keepAwake.stop()
         await worker.stop()
         await sessions.closeAll()
         await context.terminals.shutdownAll()
@@ -773,9 +894,9 @@ public final class VeilHost: Sendable {
         let data = configuration.dataDirectory as NSString
         let app = configuration.browserApp ?? hostExecutablePath.flatMap { EmbeddedBrowserKernel.appPath(hostExecutablePath: $0) }
         guard let app else { return nil }
-        return BrowserKernelConfiguration(appPath: URL(fileURLWithPath: app).standardizedFileURL.path, rootDirectory: data.appendingPathComponent("browser-profiles"),
-                                          downloadsDirectory: data.appendingPathComponent("downloads"),
-                                          logPath: data.appendingPathComponent("logs/veil-browser.log"))
+        return BrowserKernelConfiguration(appPath: URL(fileURLWithPath: app).standardizedFileURL.path, rootDirectory: data.appendingPathComponent(DataDirectory.browserProfiles),
+                                          downloadsDirectory: data.appendingPathComponent(DataDirectory.downloads),
+                                          logPath: data.appendingPathComponent(DataDirectory.browserLog))
     }
 }
 

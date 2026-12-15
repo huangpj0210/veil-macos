@@ -11,7 +11,7 @@ extension DecisionContext {
     }
 
     mutating func put(_ record: BrowserPageRecord) {
-        state.browserPages[record.id] = record
+        state.browserPages[record.id] = record.incognito && record.status == .closed ? record.retiredIncognitoPage : record
         touch(.browserPage(record.id))
     }
 
@@ -25,17 +25,22 @@ extension DecisionContext {
     }
 
     static func hardStop(_ space: BrowserSpaceRecord) -> DomainError? {
-        guard case let .human(_, hold) = space.controller, hold != .implicit else { return nil }
+        guard case let .human(hold) = space.controller, hold != .implicit else { return nil }
         return DomainError("browser.control_taken", ["hold": hold.rawValue, "since": String(Int(space.since.timeIntervalSince1970))])
     }
 
     mutating func handle(_ command: BrowserCommand) throws {
         switch command {
-        case let .acquire(threadID):
+        case let .acquire(threadID, pageID):
             let thread = try thread(threadID)
             var space = space(threadID)
             try ensureActiveForTurn(&space, thread: thread)
             if let stop = Self.hardStop(space) { throw stop }
+            if let pageID {
+                let target = try page(pageID)
+                guard target.threadID == threadID else { throw DomainError("browser.page_closed") }
+                space.activeLabel = target.label
+            }
             switch space.controller {
             case .none:
                 space.controller = .agent(threadID)
@@ -77,7 +82,8 @@ extension DecisionContext {
         case let .pageOpened(seed):
             guard state.browserPages[seed.id] == nil else { return }
             var record = BrowserPageRecord(id: seed.id, threadID: seed.threadID, origin: seed.origin, openedBy: seed.openedBy, url: seed.url,
-                                           title: seed.title, ephemeral: seed.ephemeral, createdAt: now, updatedAt: now)
+                                           title: seed.title, ephemeral: seed.ephemeral, incognito: seed.incognito, profile: seed.profile,
+                                           createdAt: now, updatedAt: now)
             if let threadID = seed.threadID {
                 let thread = try thread(threadID)
                 var space = space(threadID)
@@ -86,6 +92,13 @@ extension DecisionContext {
                 space.nextLabel += 1
                 // A page that appears while a person holds the space is theirs (§4.5.8).
                 if space.controller.isExplicitHuman { record.origin = .user }
+                if record.origin == .agent {
+                    if record.openedBy == nil { space.activeLabel = record.label }
+                    if let mark = seed.lifecycleMark {
+                        record.lifecycleMark = mark
+                        record.markTurnID = thread.activeTurnID
+                    }
+                }
                 put(space)
             }
             put(record)
@@ -104,6 +117,26 @@ extension DecisionContext {
             record.status = .closed
             record.updatedAt = now
             put(record)
+
+        case let .closePages(threadID, ids, keeping):
+            var space = space(threadID)
+            guard space.lifecycle == .active else { throw DomainError("browser.space_ended") }
+            guard space.controller == .agent(threadID), !space.waitingHandback else { throw DomainError("browser.control_taken") }
+            // Recheck the retained page, too. A viewer may have closed it in the meantime.
+            if let keeping {
+                let retained = try page(keeping)
+                guard retained.threadID == threadID else { throw DomainError("browser.page_closed") }
+                space.activeLabel = retained.label
+            }
+            for id in ids {
+                let record = try page(id)
+                guard record.threadID == threadID, record.agentMayClose, id != keeping,
+                      keeping == nil || record.lifecycleMark == nil else {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "close"])
+                }
+            }
+            if space != state.browserSpaces[threadID] { put(space) }
+            for id in ids { try handle(.pageClosed(page: id)) }
 
         case let .markPage(id, mark, ephemeral):
             let initial = try page(id)
@@ -132,7 +165,7 @@ extension DecisionContext {
                                         options: [DecisionOption(id: "done", kind: .accept), DecisionOption(id: "skip", kind: .decline)],
                                         questions: [], createdAt: now)
             put(request)
-            space.controller = .human(device: nil, hold: .handoff)
+            space.controller = .human(hold: .handoff)
             space.epoch += 1
             space.since = now
             space.handoffRequestID = request.id
@@ -155,8 +188,15 @@ extension DecisionContext {
                 }
             }
             for var page in state.browserPages.values.filter({ $0.threadID == threadID && $0.status == .open }).sorted(by: { $0.id < $1.id })
-                where page.origin == .agent && !keep.contains(page.id) {
-                page.status = .closed
+                where page.agentMayClose {
+                if keep.contains(page.id) {
+                    // A later open must not silently navigate away from an explicit delivery.
+                    guard page.lifecycleMark == nil else { continue }
+                    page.lifecycleMark = .deliverable
+                    page.markTurnID = thread.activeTurnID
+                } else {
+                    page.status = .closed
+                }
                 page.updatedAt = now
                 put(page)
             }
@@ -165,34 +205,36 @@ extension DecisionContext {
             space.note = note
             put(space)
 
-        case let .takeover(threadID, device):
-            _ = try thread(threadID)
+        case let .takeover(threadID):
+            let thread = try thread(threadID)
+            guard thread.lifecycle != .done && thread.lifecycle != .archived else {
+                throw DomainError("browser.space_ended", ["by": space(threadID).endedBy ?? "host"])
+            }
             var space = space(threadID)
-            if case .human(device, .takeover) = space.controller, device != nil, space.lifecycle == .active { return }
             if space.lifecycle == .ended { reactivate(&space) }
             let wasHuman = space.controller.isExplicitHuman
-            space.controller = .human(device: device, hold: .takeover)
+            space.controller = .human(hold: .takeover)
             if !wasHuman { space.epoch += 1 }
             space.since = now
             put(space)
 
-        case let .handBack(threadID, device, activePage):
-            try handBack(threadID, device: device, activePage: activePage, accepted: true)
+        case let .handBack(threadID, activePage):
+            try handBack(threadID, activePage: activePage, accepted: true)
 
-        case let .end(threadID, device):
+        case let .end(threadID):
             let thread = try thread(threadID)
             var space = space(threadID)
             guard space.lifecycle == .active else { return }
-            if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: .decline, device: device) }
+            if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: .decline) }
             end(&space, by: "user", turn: thread.activeTurnID)
             put(space)
 
-        case let .viewerGone(threadID, device):
+        case let .viewerGone(threadID):
             var space = space(threadID)
-            // T10: only a takeover by that device is released; a handoff waits for "hand back".
-            guard case .human(device, .takeover) = space.controller else { return }
+            // T10: only a takeover is released; a handoff waits for "hand back".
+            guard case .human(.takeover) = space.controller else { return }
             if let requestID = space.handoffRequestID, state.requests[requestID]?.status == .open {
-                space.controller = .human(device: nil, hold: .handoff)
+                space.controller = .human(hold: .handoff)
             } else {
                 space.controller = .none
                 space.epoch += 1
@@ -202,7 +244,7 @@ extension DecisionContext {
             space.since = now
             put(space)
 
-        case let .humanInput(pageID, device):
+        case let .humanInput(pageID):
             var page = try page(pageID)
             guard let threadID = page.threadID else { return }
             var space = space(threadID)
@@ -210,13 +252,9 @@ extension DecisionContext {
             case .agent:
                 return
             case .none:
-                space.controller = .human(device: device, hold: .implicit)
+                space.controller = .human(hold: .implicit)
                 space.epoch += 1
                 space.since = now
-                put(space)
-            case let .human(current, hold) where current == nil && hold == .handoff:
-                // In a handoff whoever acts first is recorded (§4.5.3).
-                space.controller = .human(device: device, hold: .handoff)
                 put(space)
             case .human:
                 break
@@ -228,7 +266,7 @@ extension DecisionContext {
 
         case let .humanIdle(threadID):
             var space = space(threadID)
-            guard case .human(_, .implicit) = space.controller else { return }
+            guard case .human(.implicit) = space.controller else { return }
             space.controller = .none
             space.epoch += 1
             space.since = now
@@ -250,6 +288,9 @@ extension DecisionContext {
 
         case let .requestSite(threadID, site):
             var thread = try thread(threadID)
+            guard thread.lifecycle != .done && thread.lifecycle != .archived else {
+                throw DomainError("browser.space_ended", ["by": "host"])
+            }
             var space = space(threadID)
             guard !space.allowedSites.contains(site), space.siteRequests[site].flatMap({ state.requests[$0]?.status == .open ? $0 : nil }) == nil else { return }
             let request = RequestRecord(id: mint.next(), threadID: threadID, presentThreadID: presentingThread(for: threadID), turnID: thread.activeTurnID,
@@ -269,6 +310,9 @@ extension DecisionContext {
 
         case let .requestAccess(threadID, kind, scope):
             var thread = try thread(threadID)
+            guard thread.lifecycle != .done && thread.lifecycle != .archived else {
+                throw DomainError("browser.space_ended", ["by": "host"])
+            }
             let nativeID = "surface-access:\(kind.rawValue):\(scope)"
             guard !state.requests.values.contains(where: { $0.nativeID == nativeID && $0.status == .open }) else { return }
             let request = RequestRecord(id: mint.next(), threadID: threadID, presentThreadID: presentingThread(for: threadID), turnID: thread.activeTurnID,
@@ -288,6 +332,9 @@ extension DecisionContext {
             let page = try page(pageID)
             guard let threadID = page.threadID else { return }
             var thread = try thread(threadID)
+            guard thread.lifecycle != .done && thread.lifecycle != .archived else {
+                throw DomainError("browser.space_ended", ["by": "host"])
+            }
             let request = RequestRecord(id: mint.next(), threadID: threadID, presentThreadID: presentingThread(for: threadID), turnID: thread.activeTurnID,
                                         itemID: nil, sessionID: nil, nativeID: "browser-permission:\(pageID.rawValue):\(prompt)", kind: .browserPermission,
                                         risk: .medium, status: .open, command: nil, cwd: nil, reason: origin, paths: permissions,
@@ -300,6 +347,9 @@ extension DecisionContext {
     }
 
     mutating func ensureActiveForTurn(_ space: inout BrowserSpaceRecord, thread: ThreadRecord) throws {
+        if thread.lifecycle == .done || thread.lifecycle == .archived {
+            throw DomainError("browser.space_ended", ["by": space.endedBy ?? "host"])
+        }
         guard space.lifecycle == .ended else { return }
         if let ended = space.endedTurnID, ended == thread.activeTurnID {
             throw DomainError("browser.space_ended", ["by": space.endedBy ?? "agent"])
@@ -339,19 +389,20 @@ extension DecisionContext {
         space.refusals = 0
     }
 
-    mutating func settleHandoff(_ requestID: RequestID, kind: DecisionKind, device: DeviceID?) {
+    mutating func settleHandoff(_ requestID: RequestID, kind: DecisionKind) {
         guard var request = state.requests[requestID], request.status == .open else { return }
         request.status = .resolved
-        request.resolution = Resolution(decision: RequestDecision(kind: kind, optionID: kind == .accept ? "done" : "skip"), deviceID: device, resolvedAt: now)
+        request.resolution = Resolution(decision: RequestDecision(kind: kind, optionID: kind == .accept ? "done" : "skip"), resolvedAt: now)
         put(request)
         resumeIfUnblocked(request.turnID)
     }
 
     /// T9: control returns to no one; a waiting thread resumes (§4.5.6).
-    mutating func handBack(_ threadID: ThreadID, device: DeviceID?, activePage: SurfaceID?, accepted: Bool) throws {
+    mutating func handBack(_ threadID: ThreadID, activePage: SurfaceID?, accepted: Bool) throws {
         let thread = try thread(threadID)
         var space = space(threadID)
-        if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: accepted ? .accept : .decline, device: device) }
+        if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: accepted ? .accept : .decline) }
+        guard thread.lifecycle != .done && thread.lifecycle != .archived else { return }
         let wasEnded = space.lifecycle == .ended
         guard space.controller.isExplicitHuman || space.handoffRequestID != nil || wasEnded else { return }
         if wasEnded { reactivate(&space) }
@@ -375,6 +426,10 @@ extension DecisionContext {
             put(item)
             enqueue(.steerTurn(sessionID: sessionID, turnID: activeID, input: TurnInput(itemID: item.id, text: BrowserTemplates.returned(label: space.activeLabel))),
                     lane: threadID)
+            if var updated = state.threads[threadID], updated.lifecycle == .later {
+                wake(&updated)
+                put(updated)
+            }
         } else if resume, thread.queuedTurnIDs.isEmpty {
             resumeTurn(threadID, label: space.activeLabel)
         }
@@ -382,15 +437,19 @@ extension DecisionContext {
 
     /// A turn started by the host when control comes back, via the normal send path (source `surface_return`).
     mutating func resumeTurn(_ threadID: ThreadID, label: String?) {
-        guard var thread = state.threads[threadID] else { return }
+        guard var thread = state.threads[threadID], thread.lifecycle != .done && thread.lifecycle != .archived else { return }
         let turnID: TurnID = mint.next()
         var item = newItem(thread: threadID, turn: turnID, kind: .notice, status: .completed)
         item.notice = NoticeRecord(code: "surface.returned", args: ["page": label ?? "", "source": "surface_return"])
         put(item)
         thread = state.threads[threadID]!
+        wake(&thread)
         let input = TurnInput(itemID: item.id, text: BrowserTemplates.returned(label: label))
-        let turn = TurnRecord(id: turnID, threadID: threadID, ordinal: thread.nextTurnOrdinal, status: .queued, selection: thread.selection,
-                              isRouted: false, inputItemIDs: [item.id], queuedAt: now, pendingInput: [input])
+        // In a team chat the page goes back to the member who spoke last (MA-50).
+        let speaker = lastSpeaker(in: thread)
+        let turn = TurnRecord(id: turnID, threadID: threadID, ordinal: thread.nextTurnOrdinal, status: .queued,
+                              selection: speaker?.selection ?? thread.selection, isRouted: speaker != nil, role: speaker,
+                              inputItemIDs: [item.id], queuedAt: now, pendingInput: [input])
         thread.nextTurnOrdinal += 1
         thread.queuedTurnIDs.append(turnID)
         put(thread)
@@ -408,12 +467,14 @@ extension DecisionContext {
     /// T12: the agent holds control only within its turn; the epoch stays.
     mutating func releaseBrowser(after turn: TurnRecord) {
         guard var space = state.browserSpaces[turn.threadID] else { return }
+        let mayCleanUp = space.lifecycle == .active && space.handoffRequestID == nil && !space.waitingHandback
+            && !space.controller.isExplicitHuman
         if space.controller == .agent(turn.threadID) {
             space.controller = .none
             space.waitingHandback = false
             space.since = now
             put(space)
-        } else if case .human(_, .handoff) = space.controller,
+        } else if case .human(.handoff) = space.controller,
                   let handoffID = space.handoffRequestID,
                   state.requests[handoffID]?.turnID == turn.id {
             space.controller = .none
@@ -423,15 +484,22 @@ extension DecisionContext {
             space.since = now
             put(space)
         }
-        guard space.lifecycle == .active, space.handoffRequestID == nil, !space.waitingHandback else { return }
+        guard mayCleanUp, space.controller == .none else { return }
         let agentPages = state.browserPages.values
-            .filter { $0.threadID == turn.threadID && $0.status == .open && $0.origin == .agent }
+            .filter { $0.threadID == turn.threadID && $0.status == .open && $0.agentMayClose }
             .sorted { $0.id < $1.id }
         let anyMarkedInTurn = agentPages.contains { $0.markTurnID == turn.id }
+        // BRW-16 fallback when finish was omitted. Only prune this turn's ordinary
+        // tabs on success. Keep the last deliberate target, never a stray popup.
+        // If the agent returned to an older tab, this turn's comparison tabs
+        // are all redundant. Older tabs themselves are never swept up here.
+        let candidates = agentPages.filter { !$0.ephemeral && $0.url != "about:blank" }
+        let retained = candidates.first { $0.label == space.activeLabel }
+            ?? candidates.filter { $0.createdInTurnID == turn.id && $0.openedBy == nil }.max { $0.createdAt < $1.createdAt }
         for var page in agentPages {
-            let shouldAutoClose = (page.ephemeral && page.lifecycleMark == nil)
-                || (anyMarkedInTurn && page.createdInTurnID == turn.id && page.lifecycleMark == nil)
-            if shouldAutoClose {
+            let redundant = page.createdInTurnID == turn.id
+                && (anyMarkedInTurn || (turn.status == .completed && page.id != retained?.id))
+            if page.lifecycleMark == nil && (page.ephemeral || redundant) {
                 page.status = .closed
                 page.updatedAt = now
                 put(page)
@@ -452,7 +520,7 @@ extension DecisionContext {
             put(page)
         }
         guard var space = state.browserSpaces[threadID] else { return }
-        if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: .decline, device: nil) }
+        if let requestID = space.handoffRequestID { settleHandoff(requestID, kind: .decline) }
         if space.lifecycle == .active {
             end(&space, by: "host", turn: nil)
             space.waitingHandback = false
@@ -472,7 +540,7 @@ extension DecisionContext {
             if decision.kind == .accept {
                 space.handoffRequestID = nil
                 put(space)
-                try? handBack(request.threadID, device: envelope.origin.deviceID, activePage: nil, accepted: true)
+                try? handBack(request.threadID, activePage: nil, accepted: true)
             } else {
                 space.handoffRequestID = nil
                 space.controller = .none

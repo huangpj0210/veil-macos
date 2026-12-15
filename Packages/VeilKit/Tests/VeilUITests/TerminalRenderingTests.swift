@@ -1,4 +1,3 @@
-#if os(macOS)
 import AppKit
 import Metal
 import SwiftProtobuf
@@ -169,4 +168,3 @@ private final class LockedBox<Value>: @unchecked Sendable {
         return body(&value)
     }
 }
-#endif

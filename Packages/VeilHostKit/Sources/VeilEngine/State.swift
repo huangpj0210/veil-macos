@@ -1,4 +1,5 @@
 import Foundation
+import HashTreeCollections
 
 public struct EngineConfig: Sendable, Equatable {
     /// Allowed values for both concurrency limits.
@@ -10,6 +11,7 @@ public struct EngineConfig: Sendable, Equatable {
     public var perProjectConcurrency: Int
     public var replyLanguage: ReplyLanguagePreference
     public var globalGuardrails: GuardrailPolicy?
+    public var summaryEffects = false
 
     public init(worktreesRoot: String, scratchRoot: String, globalConcurrency: Int = 8, perProjectConcurrency: Int = 4,
                 replyLanguage: ReplyLanguagePreference = .system,
@@ -27,18 +29,25 @@ public struct EngineConfig: Sendable, Equatable {
 /// sessions are fully resident; turns, items and requests keep a hot set (open
 /// work plus each thread's latest turn). Cold records are loaded on demand
 /// before `decide` runs.
+///
+/// `decide` returns a new state while the processor still holds the old one, so
+/// the large maps are persistent hash trees: changing one record copies a few
+/// tree nodes instead of the whole map (a `Dictionary` copied every resident
+/// thread on every command, linear in history).
 public struct EngineState: Sendable, Equatable {
     public var config: EngineConfig
     public var bootID: String
     public var projects: [ProjectID: ProjectRecord] = [:]
-    public var threads: [ThreadID: ThreadRecord] = [:]
-    public var turns: [TurnID: TurnRecord] = [:]
-    public var items: [ItemID: ItemRecord] = [:]
-    public var requests: [RequestID: RequestRecord] = [:]
+    public var threads: TreeDictionary<ThreadID, ThreadRecord> = [:]
+    public var turns: TreeDictionary<TurnID, TurnRecord> = [:]
+    public var items: TreeDictionary<ItemID, ItemRecord> = [:]
+    public var requests: TreeDictionary<RequestID, RequestRecord> = [:]
     public var sessions: [SessionID: SessionRecord] = [:]
     /// Confirmed by the adapter in this host process. A parked session can
     /// still be live, and a persisted native id alone never proves liveness.
     var liveSessions: Set<SessionID> = []
+    /// Only the process doing the removal holds this reservation.
+    var cleaningWorktrees = Set<ThreadID>()
     /// Last activity timestamp of live sessions in this host process, for idle reaping (§7.9).
     var sessionLastActivity: [SessionID: Date] = [:]
     public var instances: [InstanceID: InstanceRecord] = [:]
@@ -46,7 +55,7 @@ public struct EngineState: Sendable, Equatable {
     public var browserSpaces: [ThreadID: BrowserSpaceRecord] = [:]
     public var browserPages: [SurfaceID: BrowserPageRecord] = [:]
     /// Index of hot items by (turn, native id); maintained by `insert(item:)`.
-    private(set) var nativeItems: [String: ItemID] = [:]
+    private(set) var nativeItems: TreeDictionary<String, ItemID> = [:]
 
     public init(config: EngineConfig, bootID: String) {
         self.config = config

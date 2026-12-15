@@ -3,6 +3,22 @@ import VeilProtocol
 @testable import VeilUI
 
 @Suite struct TurnRollbackPolicyTests {
+    @Test func workspacePreflightFailureCanRetryWithoutRollingBackAnOlderStartedRecord() {
+        for code in [VPErrorCode.workspaceFolderDenied, VPErrorCode.workspaceFolderTimeout,
+                     VPErrorCode.workspaceFolderUnavailable, VPErrorCode.projectPathNotFound] {
+            let failed = VPTurn.with {
+                $0.status = .failed
+                $0.startedAtMs = 1000
+                $0.error = .with { $0.code = code }
+            }
+            #expect(TurnRollbackPolicy.isWorkspacePreflightFailure(failed))
+        }
+        let other = VPTurn.with { $0.status = .failed; $0.error = .with { $0.code = VPErrorCode.turnStartFailed } }
+        let completed = VPTurn.with { $0.status = .completed; $0.error = .with { $0.code = VPErrorCode.workspaceFolderDenied } }
+        #expect(!TurnRollbackPolicy.isWorkspacePreflightFailure(other))
+        #expect(!TurnRollbackPolicy.isWorkspacePreflightFailure(completed))
+    }
+
     private func provider(_ id: String, driver: String, rollback: Bool) -> VPProviderInstance {
         .with {
             $0.id = id

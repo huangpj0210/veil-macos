@@ -20,6 +20,7 @@ extension EngineStore {
         public var items: [ItemWithText]
         public var earlierTools: [ItemRecord]
         public var requests: [RequestRecord]
+        public var recentDecisions: [RequestRecord]
         public var hasMoreBefore: Bool
     }
 
@@ -50,36 +51,16 @@ extension EngineStore {
         try pool.read { db in
             guard let data = try Data.fetchOne(db, sql: "SELECT data FROM thread WHERE id = ?", arguments: [threadID.rawValue]) else { return nil }
             let thread = try Self.decode(ThreadRecord.self, data)
-            let segments = try Self.timelineLineage(of: threadID, in: db)
-            let predicate = Self.lineagePredicate(segments)
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT data, status, CASE WHEN status = 'inProgress' THEN text ELSE substr(text, 1, ?) END AS text, length(CAST(text AS BLOB)) AS bytes FROM item
-                WHERE \(predicate.sql) ORDER BY ordinal DESC, (thread_id = ?) DESC LIMIT ?
-                """, arguments: StatementArguments([maxTextBytes] + predicate.arguments + [threadID.rawValue, window + 1]))
-            let hasMore = rows.count > window
-            let items = try rows.prefix(window).reversed().map { row in
-                var rawText: String = row["text"]
-                var record = try Self.decode(ItemRecord.self, row["data"])
-                var totalBytes: Int = row["bytes"]
-                if (row["status"] as String) == ItemStatus.inProgress.rawValue {
-                    rawText = try Self.fullItemText(id: record.id.rawValue, baseText: rawText, in: db)
-                    totalBytes = rawText.utf8.count
-                }
-                Self.normalizeInherited(&record, rawText: rawText, targetThread: threadID)
-                let text = record.status == .inProgress ? rawText : Self.truncateUTF8(rawText, maxBytes: maxTextBytes)
-                return ItemWithText(item: record, text: text,
-                                    truncated: totalBytes > text.utf8.count)
-            }
+            let segments = try Self.timelineLineage(from: thread, in: db)
+            let rows = try Row.fetchAll(db, Self.timelineWindow(segments, limit: window + 1, maxTextBytes: maxTextBytes))
+            let (items, hasMore) = try Self.decodeItems(rows, limit: window, maxTextBytes: maxTextBytes,
+                                                       respectInProgress: true, targetThread: threadID, in: db)
             // A long child can start hundreds of items before the visible window.
             // Include older tool metadata in the same read transaction, without
             // pulling their text or changing the cursor used by thread.page.
             var earlierTools: [ItemRecord] = []
             if hasMore, let first = items.first {
-                earlierTools = try Data.fetchAll(db, sql: """
-                    SELECT data FROM item WHERE \(predicate.sql) AND ordinal < ?
-                      AND \(Self.childCandidate)
-                    ORDER BY (thread_id = ? AND status = 'inProgress') DESC, ordinal DESC LIMIT 256
-                    """, arguments: StatementArguments(predicate.arguments + [Int64(clamping: first.item.ordinal), threadID.rawValue]))
+                earlierTools = try Data.fetchAll(db, Self.earlierSubagents(segments, before: first.item.ordinal))
                     .map { data in
                         var record = try Self.decode(ItemRecord.self, data)
                         Self.normalizeInherited(&record, rawText: "", targetThread: threadID)
@@ -89,27 +70,21 @@ extension EngineStore {
             let turnIDs = Array(Set(items.compactMap(\.item.turnID?.rawValue) + earlierTools.compactMap(\.turnID?.rawValue)
                 + [thread.activeTurnID, thread.lastTurnID].compactMap { $0?.rawValue }
                 + thread.queuedTurnIDs.map(\.rawValue)))
-            let turns: [TurnRecord] = turnIDs.isEmpty ? [] : try Data.fetchAll(
-                db,
-                sql: "SELECT data FROM turn WHERE id IN (\(Self.placeholders(turnIDs.count)))",
-                arguments: StatementArguments(turnIDs)
-            ).map { data in
-                var turn = try Self.decode(TurnRecord.self, data)
-                if turn.threadID != threadID, !turn.status.isTerminal {
-                    turn.status = .interrupted
-                    turn.completedAt = turn.completedAt ?? turn.startedAt ?? turn.queuedAt
-                }
-                return turn
-            }.sorted { lhs, rhs in
-                if (lhs.threadID == threadID) != (rhs.threadID == threadID) {
-                    return lhs.threadID != threadID
-                }
-                return (lhs.ordinal, lhs.id) < (rhs.ordinal, rhs.id)
-            }
+            let turns = try Self.timelineTurns(turnIDs, for: threadID, in: db)
             let requests = try Data.fetchAll(db, sql: "SELECT data FROM request WHERE status = 'open' AND (present_thread_id = ? OR thread_id = ?) ORDER BY id",
                                              arguments: [threadID.rawValue, threadID.rawValue]).map { try Self.decode(RequestRecord.self, $0) }
+            // Match live routing to both the owner and the presenting ancestor.
+            // A late acknowledgement replaces a row without moving the decision.
+            let recent = try Data.fetchAll(db, sql: """
+                SELECT data, \(Self.receiptTime) AS decided, id FROM request
+                    WHERE \(Self.receiptPredicate) AND present_thread_id = ?
+                UNION ALL
+                SELECT data, \(Self.receiptTime) AS decided, id FROM request
+                    WHERE \(Self.receiptPredicate) AND thread_id = ? AND present_thread_id <> thread_id
+                ORDER BY decided DESC, id DESC LIMIT 20
+                """, arguments: [threadID.rawValue, threadID.rawValue]).map { try Self.decode(RequestRecord.self, $0) }
             return ThreadSnapshot(seq: try Self.maxSeq(db), thread: thread, turns: turns, items: items, earlierTools: earlierTools,
-                                  requests: requests, hasMoreBefore: hasMore)
+                                  requests: requests, recentDecisions: recent, hasMoreBefore: hasMore)
         }
     }
 
@@ -118,37 +93,12 @@ extension EngineStore {
     public func handoffItems(in threadID: ThreadID, for turnID: TurnID, spec: HandoffSpec, limit: Int, maxTextBytes: Int) throws
         -> (items: [ItemWithText], hasMore: Bool) {
         try pool.read { db in
-            if let source = spec.sourceThreadID {
-                let segments = try Self.timelineLineage(of: source, in: db)
-                let predicate = Self.lineagePredicate(segments)
-                let rows = try Row.fetchAll(db, sql: """
-                    SELECT data, status, CASE WHEN status = 'inProgress' THEN text ELSE substr(text, 1, ?) END AS text, length(CAST(text AS BLOB)) AS bytes
-                    FROM item
-                    WHERE \(predicate.sql) AND ordinal > ? AND ordinal < ?
-                    ORDER BY ordinal DESC LIMIT ?
-                    """, arguments: StatementArguments([maxTextBytes] + predicate.arguments + [
-                        Int64(clamping: spec.afterOrdinal), Int64(clamping: spec.beforeOrdinal), limit + 1,
-                    ]))
-                return try Self.decodeItems(rows, limit: limit, maxTextBytes: maxTextBytes, targetThread: threadID, in: db)
-            }
-            let segments = try Self.timelineLineage(of: threadID, in: db)
-            let ancestors = Array(segments.dropFirst())
-            if !spec.resumed, (spec.afterTurnOrdinal ?? 0) == 0, !ancestors.isEmpty {
-                let ancestorPredicate = Self.lineagePredicate(ancestors, prefix: "i.")
-                let rows = try Row.fetchAll(db, sql: """
-                    SELECT i.data, i.status, CASE WHEN i.status = 'inProgress' THEN i.text ELSE substr(i.text, 1, ?) END AS text, length(CAST(i.text AS BLOB)) AS bytes
-                    FROM item i
-                    LEFT JOIN turn t ON i.turn_id = t.id AND i.thread_id = ?
-                    WHERE ((i.thread_id = ? AND t.ordinal > 0 AND t.ordinal < (SELECT ordinal FROM turn WHERE id = ?)
-                            AND json_extract(CAST(t.data AS TEXT), '$.startedAt') IS NOT NULL)
-                           OR \(ancestorPredicate.sql))
-                      AND i.ordinal > ? AND i.ordinal < ?
-                    ORDER BY i.ordinal DESC LIMIT ?
-                    """, arguments: StatementArguments([
-                        maxTextBytes, threadID.rawValue, threadID.rawValue, turnID.rawValue,
-                    ] + ancestorPredicate.arguments + [
-                        Int64(clamping: spec.afterOrdinal), Int64(clamping: spec.beforeOrdinal), limit + 1,
-                    ]))
+            let segments = try Self.timelineLineage(of: spec.sourceThreadID ?? threadID, in: db)
+            let hasPrefix = segments.count > 1 || segments.first?.importedThroughOrdinal != nil
+            if spec.sourceThreadID != nil || (!spec.resumed && (spec.afterTurnOrdinal ?? 0) == 0 && hasPrefix) {
+                let rows = try Row.fetchAll(db, Self.timelineWindow(
+                    segments, after: Int64(clamping: spec.afterOrdinal), before: Int64(clamping: spec.beforeOrdinal),
+                    limit: limit + 1, maxTextBytes: maxTextBytes, localTurnsBefore: spec.sourceThreadID == nil ? turnID : nil))
                 return try Self.decodeItems(rows, limit: limit, maxTextBytes: maxTextBytes, targetThread: threadID, in: db)
             }
             let rows = try Row.fetchAll(db, sql: """
@@ -163,21 +113,47 @@ extension EngineStore {
         }
     }
 
+    private static func timelineTurns(_ turnIDs: [String], for threadID: ThreadID, in db: Database) throws -> [TurnRecord] {
+        return turnIDs.isEmpty ? [] : try Data.fetchAll(
+            db,
+            sql: "SELECT data FROM turn WHERE id IN (\(Self.placeholders(turnIDs.count)))",
+            arguments: StatementArguments(turnIDs)
+        ).map { data in
+            var turn = try Self.decode(TurnRecord.self, data)
+            if turn.threadID != threadID, !turn.status.isTerminal {
+                turn.status = .interrupted
+                turn.completedAt = turn.completedAt ?? turn.startedAt ?? turn.queuedAt
+            }
+            return turn
+        }.sorted { lhs, rhs in
+            if (lhs.threadID == threadID) != (rhs.threadID == threadID) {
+                return lhs.threadID != threadID
+            }
+            return (lhs.ordinal, lhs.id) < (rhs.ordinal, rhs.id)
+        }
+    }
+
     /// Items before `ordinal` (exclusive), newest last.
     public func items(in threadID: ThreadID, before ordinal: UInt64?, limit: Int, maxTextBytes: Int) throws -> (items: [ItemWithText], hasMore: Bool) {
+        try pool.read { try Self.timelinePage(in: $0, threadID: threadID, before: ordinal, limit: limit, maxTextBytes: maxTextBytes) }
+    }
+
+    /// Read both halves of a page at one cursor, including inherited turns.
+    public func threadPage(in threadID: ThreadID, before ordinal: UInt64?, limit: Int, maxTextBytes: Int) throws
+        -> (items: [ItemWithText], hasMore: Bool, turns: [TurnRecord]) {
         try pool.read { db in
-            let segments = try Self.timelineLineage(of: threadID, in: db)
-            let predicate = Self.lineagePredicate(segments)
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT data, status, CASE WHEN status = 'inProgress' THEN text ELSE substr(text, 1, ?) END AS text, length(CAST(text AS BLOB)) AS bytes FROM item
-                WHERE \(predicate.sql) AND ordinal < ? ORDER BY ordinal DESC, (thread_id = ?) DESC LIMIT ?
-                """, arguments: StatementArguments([
-                    maxTextBytes,
-                ] + predicate.arguments + [
-                    Int64(clamping: ordinal ?? UInt64(Int64.max)), threadID.rawValue, limit + 1,
-                ]))
-            return try Self.decodeItems(rows, limit: limit, maxTextBytes: maxTextBytes, respectInProgress: true, targetThread: threadID, in: db)
+            let page = try Self.timelinePage(in: db, threadID: threadID, before: ordinal, limit: limit, maxTextBytes: maxTextBytes)
+            let ids = Array(Set(page.items.compactMap(\.item.turnID?.rawValue)))
+            return (page.items, page.hasMore, try Self.timelineTurns(ids, for: threadID, in: db))
         }
+    }
+
+    private static func timelinePage(in db: Database, threadID: ThreadID, before ordinal: UInt64?, limit: Int, maxTextBytes: Int) throws
+        -> (items: [ItemWithText], hasMore: Bool) {
+        let segments = try Self.timelineLineage(of: threadID, in: db)
+        let rows = try Row.fetchAll(db, Self.timelineWindow(segments, before: Int64(clamping: ordinal ?? .max),
+                                                           limit: limit + 1, maxTextBytes: maxTextBytes))
+        return try Self.decodeItems(rows, limit: limit, maxTextBytes: maxTextBytes, respectInProgress: true, targetThread: threadID, in: db)
     }
 
     /// Reads timeline items for `veil_thread_read` (§8.6) with optional ordinal bounds and substring search.
@@ -191,26 +167,16 @@ extension EngineStore {
         let activeQuery = (trimmedQuery?.isEmpty == false) ? trimmedQuery : nil
         return try pool.read { db in
             let segments = try Self.timelineLineage(of: threadID, in: db)
-            let predicate = Self.lineagePredicate(segments)
             guard let needle = activeQuery else {
-                let rows = try Row.fetchAll(db, sql: """
-                    SELECT data, status, CASE WHEN status = 'inProgress' THEN text ELSE substr(text, 1, ?) END AS text, length(CAST(text AS BLOB)) AS bytes FROM item
-                    WHERE \(predicate.sql) AND ordinal > ? AND ordinal < ? ORDER BY ordinal DESC, (thread_id = ?) DESC LIMIT ?
-                    """, arguments: StatementArguments([
-                        maxTextBytes,
-                    ] + predicate.arguments + [
-                        after, before, threadID.rawValue, clampedLimit + 1,
-                    ]))
+                let rows = try Row.fetchAll(db, Self.timelineWindow(segments, after: after, before: before,
+                                                                    limit: clampedLimit + 1, maxTextBytes: maxTextBytes))
                 return try Self.decodeItems(rows, limit: clampedLimit, maxTextBytes: maxTextBytes, respectInProgress: true, targetThread: threadID, in: db)
             }
             var matched: [Row] = []
             var cursorBefore = before
             let chunkSize = 200
             while matched.count <= clampedLimit {
-                let rows = try Row.fetchAll(db, sql: """
-                    SELECT ordinal, data, status, text, length(CAST(text AS BLOB)) AS bytes FROM item
-                    WHERE \(predicate.sql) AND ordinal > ? AND ordinal < ? ORDER BY ordinal DESC, (thread_id = ?) DESC LIMIT ?
-                    """, arguments: StatementArguments(predicate.arguments + [after, cursorBefore, threadID.rawValue, chunkSize]))
+                let rows = try Row.fetchAll(db, Self.timelineWindow(segments, after: after, before: cursorBefore, limit: chunkSize))
                 if rows.isEmpty { break }
                 for row in rows {
                     let record = try Self.decode(ItemRecord.self, row["data"])
@@ -269,17 +235,13 @@ extension EngineStore {
         return (items, rows.count > limit)
     }
 
-    private static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+    public static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
         guard text.utf8.count > maxBytes else { return text }
-        var end = text.startIndex
-        var bytes = 0
-        for character in text {
-            let count = String(character).utf8.count
-            if bytes + count > maxBytes { break }
-            bytes += count
-            end = text.index(after: end)
-        }
+        let bytes = text.utf8
+        var end = bytes.index(bytes.startIndex, offsetBy: maxBytes)
+        // Preserve extended graphemes without allocating a string per character.
+        while String.Index(end, within: text) == nil { bytes.formIndex(before: &end) }
         return String(text[..<end])
     }
 
@@ -327,16 +289,46 @@ extension EngineStore {
         }
     }
 
-    public func threads(group: ThreadGroup?, projectID: ProjectID?, limit: Int, offset: Int) throws -> [ThreadRecord] {
+    /// Where a page of `threads(group:projectID:limit:after:)` ended: the last
+    /// row's sort key. Paging by key never repeats or skips a thread when the
+    /// list changes between pages, which an offset does.
+    public struct ThreadCursor: Sendable, Equatable {
+        public var updatedAt: Double
+        public var id: String
+
+        public init(updatedAt: Double, id: String) {
+            self.updatedAt = updatedAt
+            self.id = id
+        }
+
+        public init(after record: ThreadRecord) {
+            self.init(updatedAt: record.updatedAt.timeIntervalSince1970, id: record.id.rawValue)
+        }
+
+        /// An opaque page token: the exact bits of the timestamp, so equal keys compare equal.
+        public var token: String { String(updatedAt.bitPattern, radix: 16) + ":" + id }
+
+        public init?(token: String) {
+            let parts = token.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, let bits = UInt64(parts[0], radix: 16), !parts[1].isEmpty else { return nil }
+            self.init(updatedAt: Double(bitPattern: bits), id: String(parts[1]))
+        }
+    }
+
+    /// Threads newest first, after `cursor` when one is given.
+    public func threads(group: ThreadGroup?, projectID: ProjectID?, limit: Int, after cursor: ThreadCursor? = nil) throws -> [ThreadRecord] {
         try pool.read { db in
             var clauses: [String] = []
             var arguments: [any DatabaseValueConvertible] = []
             if let group { clauses.append("grp = ?"); arguments.append(group.rawValue) }
             if let projectID { clauses.append("project_id = ?"); arguments.append(projectID.rawValue) }
+            if let cursor {
+                clauses.append("(updated_at < ? OR (updated_at = ? AND id < ?))")
+                arguments += [cursor.updatedAt, cursor.updatedAt, cursor.id]
+            }
             let filter = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
             arguments.append(limit)
-            arguments.append(offset)
-            return try Data.fetchAll(db, sql: "SELECT data FROM thread \(filter) ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            return try Data.fetchAll(db, sql: "SELECT data FROM thread \(filter) ORDER BY updated_at DESC, id DESC LIMIT ?",
                                      arguments: StatementArguments(arguments)).map { try Self.decode(ThreadRecord.self, $0) }
         }
     }
@@ -352,6 +344,52 @@ extension EngineStore {
         try pool.read { db in
             try Data.fetchAll(db, sql: "SELECT data FROM turn WHERE thread_id = ? ORDER BY ordinal", arguments: [threadID.rawValue])
                 .map { try Self.decode(TurnRecord.self, $0) }
+        }
+    }
+
+    /// The turns with these IDs, in any thread, oldest first. A brief reads
+    /// the turns its entries belong to, not the whole conversation (§8.3).
+    public func turns(ids: some Collection<TurnID>) throws -> [TurnRecord] {
+        let unique = Array(Set(ids.map(\.rawValue)))
+        guard !unique.isEmpty else { return [] }
+        return try pool.read { db in
+            var turns: [TurnRecord] = []
+            for start in stride(from: 0, to: unique.count, by: 500) {
+                let batch = Array(unique[start..<min(start + 500, unique.count)])
+                turns += try Data.fetchAll(db, sql: "SELECT data FROM turn WHERE id IN (\(Self.placeholders(batch.count)))",
+                                           arguments: StatementArguments(batch)).map { try Self.decode(TurnRecord.self, $0) }
+            }
+            return turns.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+        }
+    }
+
+    /// The thread's latest turn, if it has one.
+    public func lastTurn(in threadID: ThreadID) throws -> TurnRecord? {
+        try pool.read { db in
+            try Data.fetchOne(db, sql: "SELECT data FROM turn WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1", arguments: [threadID.rawValue])
+                .map { try Self.decode(TurnRecord.self, $0) }
+        }
+    }
+
+    /// Last user-authored turn timestamp and subsequent rule turn count in
+    /// `threadID`, read from SQLite so cold eviction never loses track.
+    public func chatAttention(in threadID: ThreadID) throws -> (lastUserTurn: Date?, ruleRuns: Int) {
+        try pool.read { db in
+            var ruleRuns = 0
+            let cursor = try Data.fetchCursor(db, sql: "SELECT data FROM turn WHERE thread_id = ? ORDER BY ordinal DESC", arguments: [threadID.rawValue])
+            while let data = try cursor.next() {
+                let turn = try Self.decode(TurnRecord.self, data)
+                guard let cause = turn.cause else { return (turn.queuedAt, ruleRuns) }
+                switch cause.kind {
+                case .user, .lead, .mention:
+                    return (turn.queuedAt, ruleRuns)
+                case .rule:
+                    ruleRuns += 1
+                case .delegationReturn, .memberQuestion:
+                    break
+                }
+            }
+            return (nil, ruleRuns)
         }
     }
 
@@ -377,9 +415,9 @@ extension EngineStore {
 
     /// Events after `seq`, optionally only those relevant to one thread, read
     /// together with the current head. Returns nil when more than `limit`
-    /// events are pending, or when `seq` predates the retained window; the
-    /// subscriber then takes a fresh snapshot instead (§11.2).
-    public func events(after seq: UInt64, thread threadID: ThreadID? = nil, limit: Int) throws -> EventPage? {
+    /// events or `maxPayloadBytes` are pending, or when `seq` predates the
+    /// retained window; the subscriber then takes a fresh snapshot instead (§11.2).
+    public func events(after seq: UInt64, thread threadID: ThreadID? = nil, limit: Int, maxPayloadBytes: Int? = nil) throws -> EventPage? {
         guard seq <= UInt64(Int64.max) else { return nil }
         return try pool.read { db in
             let maxSeq = try Self.maxSeq(db)
@@ -390,17 +428,26 @@ extension EngineStore {
             }
             let oldest = UInt64(try Int64.fetchOne(db, sql: "SELECT seq FROM event ORDER BY seq LIMIT 1") ?? 0)
             if oldest > 0, seq < oldest - 1 { return nil }
-            let rows: [Row]
+            let cursor: RowCursor
             if let threadID {
-                rows = try Row.fetchAll(db, sql: """
+                cursor = try Row.fetchCursor(db, sql: """
                     SELECT e.seq, e.payload FROM event_thread t JOIN event e ON e.seq = t.seq
                     WHERE t.thread_id = ? AND t.seq > ? ORDER BY t.seq LIMIT ?
                     """, arguments: [threadID.rawValue, Int64(seq), limit + 1])
             } else {
-                rows = try Row.fetchAll(db, sql: "SELECT seq, payload FROM event WHERE seq > ? ORDER BY seq LIMIT ?", arguments: [Int64(seq), limit + 1])
+                cursor = try Row.fetchCursor(db, sql: "SELECT seq, payload FROM event WHERE seq > ? ORDER BY seq LIMIT ?", arguments: [Int64(seq), limit + 1])
             }
-            guard rows.count <= limit else { return nil }
-            let events = try rows.map { StoredEvent(seq: UInt64($0["seq"] as Int64), payload: try Self.decode(EventPayload.self, $0["payload"])) }
+            var events: [StoredEvent] = []
+            var payloadBytes = 0
+            while let row = try cursor.next() {
+                if events.count >= limit { return nil }
+                let data: Data = row["payload"]
+                if let maxPayloadBytes {
+                    payloadBytes += data.count
+                    if payloadBytes > maxPayloadBytes { return nil }
+                }
+                events.append(StoredEvent(seq: UInt64(row["seq"] as Int64), payload: try Self.decode(EventPayload.self, data)))
+            }
             return EventPage(events: events, head: max(seq, maxSeq))
         }
     }

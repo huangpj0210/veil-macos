@@ -44,7 +44,7 @@ struct BrowserAnnotationOverlay: View {
     @AppStorage(BrowserPreferences.annotationScreenshotKey) private var screenshotModeRaw = BrowserAnnotationScreenshotMode.always.rawValue
     @Binding var active: Bool
     @State private var inspected: VPSurfaceInspectPointResponse?
-    @State private var loading = false
+    @State private var inspectionID: UUID?
     @State private var note = ""
 
     private var screenshotMode: BrowserAnnotationScreenshotMode {
@@ -82,7 +82,7 @@ struct BrowserAnnotationOverlay: View {
                         annotationCard(inspected)
                     } else {
                         HStack(spacing: 8) {
-                            if loading { ProgressView().controlSize(.small) }
+                            if inspectionID != nil { ProgressView().controlSize(.small) }
                             Text("browser.annotate.hint")
                                 .font(.system(size: 12))
                                 .foregroundStyle(VeilTheme.primaryText)
@@ -100,6 +100,10 @@ struct BrowserAnnotationOverlay: View {
                 .padding(.top, 10)
             }
         }
+        .onChange(of: [page.surfaceID, page.url]) {
+            inspectionID = nil
+            inspected = nil
+        }
     }
 
     @ViewBuilder private func annotationCard(_ info: VPSurfaceInspectPointResponse) -> some View {
@@ -116,6 +120,27 @@ struct BrowserAnnotationOverlay: View {
                     active = false
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
+            }
+            if !info.sourceLocation.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    Text(verbatim: info.sourceLocation)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(Text("browser.annotate.source"))
+                    Spacer(minLength: 0)
+                    Button {
+                        let path = String(info.sourceLocation.prefix { $0 != ":" })
+                        window.openTool(.files, for: threadID, filePath: path)
+                    } label: {
+                        Image(systemName: "arrow.up.forward.square")
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text("browser.annotate.openSource"))
+                    .accessibilityLabel(Text("browser.annotate.openSource"))
+                }
             }
             if !info.selector.isEmpty {
                 Text(verbatim: info.selector)
@@ -151,16 +176,19 @@ struct BrowserAnnotationOverlay: View {
 
     private func inspect(at point: CGPoint) {
         guard let normalized = session.normalized(point), let client = host.surfaceClient else { return }
-        loading = true
+        let id = UUID()
+        inspectionID = id
+        inspected = nil
         Task {
-            defer { loading = false }
+            defer { if inspectionID == id { inspectionID = nil } }
             let req = VPSurfaceInspectPointRequest.with {
                 $0.surfaceID = page.surfaceID
                 $0.x = Float(normalized.x)
                 $0.y = Float(normalized.y)
                 $0.includeCrop = (screenshotMode != .never)
             }
-            if let response = try? await client.call(.surfaceInspectPoint, req, as: VPSurfaceInspectPointResponse.self) {
+            if let response = try? await client.call(.surfaceInspectPoint, req, as: VPSurfaceInspectPointResponse.self),
+               inspectionID == id, active {
                 inspected = response
             }
         }
@@ -175,7 +203,8 @@ struct BrowserAnnotationOverlay: View {
             url: page.url,
             selector: info.selector,
             summary: summary,
-            note: note
+            note: note,
+            sourceLocation: info.sourceLocation
         ))
         if screenshotMode == .always && !info.cropPng.isEmpty {
             uploadCrop(info.cropPng, to: draft)

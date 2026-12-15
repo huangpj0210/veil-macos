@@ -29,13 +29,13 @@ import VeilTransport
             $0.data = Data(repeating: 0xAA, count: FrameCodec.defaultMaxFrameBytes + 1024)
         }
         await #expect {
-            let _: VPEmpty = try await client.call(.blobPut, big, as: VPEmpty.self)
+            let _: VPAttachment = try await client.call(.blobPut, big, as: VPAttachment.self)
         } throws: { error in
             if case VPClient.Failure.frameTooLarge = error { return true }
             return false
         }
 
-        let _: VPEmpty = try await client.call(.hostInfo, VPEmpty(), as: VPEmpty.self)
+        let _: VPHostInfo = try await client.call(.hostInfo, VPEmpty(), as: VPHostInfo.self)
         #expect(seenOps.withLock { $0 } == [VPOperation.hostInfo.rawValue])
     }
 

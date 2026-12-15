@@ -17,7 +17,7 @@ public enum VeilSetupPrompt {
     - Never ask for or echo raw credentials in chat: invoke `veil_secret_exec` (or ask the user to store one via `veil secret set <name>`) so the host prompts with high-risk approval and redacts secret values from output.
 
     ### Worktree Safety, Provenance & Guardrails
-    - Use `veil git why --project <id> --file <path> --line <n>` (or `git why`) to inspect `refs/notes/veil` turn provenance.
+    - Use `veil git why --file <path> --line <n>` from inside a workspace (or pass `--path`/`--thread`) to inspect `refs/notes/veil` turn provenance.
     - Check worktree drift and clean up safely with `veil workspace worktrees` / `veil workspace cleanup`.
     - Repository command guardrails live in `.veil/guardrails.json` (plus global config); blocked destructive commands explain why and suggest safer alternatives.
     """

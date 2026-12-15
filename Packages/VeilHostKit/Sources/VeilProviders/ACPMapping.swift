@@ -136,31 +136,47 @@ enum ACPMapping {
         catalog(models: value, configOptions: [:])
     }
 
-    static func isAuthErrorMessage(_ message: String) -> Bool {
-        let lower = message.lowercased()
-        let phrases = [
-            "not authenticated", "unauthenticated", "authentication required",
-            "authentication failed", "unauthorized", "login required",
-            "sign in", "please log in", "invalid api key", "api key",
-            "expired token", "credentials",
-        ]
-        if phrases.contains(where: { lower.contains($0) }) { return true }
-        return lower.range(of: #"\bauth\b"#, options: .regularExpression) != nil
-    }
-
     static func failure(_ error: JSONRPCConnection.RemoteError, driver: String, instance: InstanceID,
                         isSessionSetup: Bool = true) -> DomainError {
-        let lower = error.message.lowercased()
-        if lower.contains("invalidmodelerror") || lower.contains("model not found")
-            || lower.contains("unknown model") || lower.contains("model_not_found")
-            || lower.contains("model unavailable") {
+        let message = ProviderFailureClassifier.text(message: error.message, data: error.data)
+        switch ProviderFailureClassifier.classify(message: error.message, data: error.data) {
+        case .modelUnavailable:
             return DomainError(VPErrorCode.providerModelUnavailable, ["driver": driver])
+        case .rateLimited:
+            return DomainError(VPErrorCode.providerRateLimited, ["driver": driver, "message": message])
+        case .authentication:
+            return DomainError(VPErrorCode.providerNotLoggedIn, ["driver": driver], recovery: [.runSetup(instance: instance, driver: driver)])
+        case .contextOverflow, .sessionNotFound, .unknown:
+            break
         }
         // Recorded on grok 1.0.92: `session/new` → -32000 "Authentication required".
-        if isAuthErrorMessage(error.message) || (isSessionSetup && error.code == -32000) {
+        if isSessionSetup && error.code == -32000 {
             return DomainError(VPErrorCode.providerNotLoggedIn, ["driver": driver], recovery: [.runSetup(instance: instance, driver: driver)])
         }
-        return DomainError(VPErrorCode.providerTurnFailed, ["driver": driver, "message": error.message])
+        return DomainError(VPErrorCode.providerTurnFailed, ["driver": driver, "message": message])
+    }
+
+    /// Opening a session. A resume the agent rejects because the session is
+    /// gone is `provider.session_lost`, decided before the -32000 fallback:
+    /// agents use that code for many setup failures, and a missing session is
+    /// not a reason to send the user to sign in again.
+    static func setupFailure(_ error: JSONRPCConnection.RemoteError, driver: String, instance: InstanceID,
+                             attemptedResume: Bool) -> DomainError {
+        if attemptedResume,
+           ProviderFailureClassifier.classify(message: error.message, data: error.data, attemptedResume: true) == .sessionNotFound {
+            return DomainError(VPErrorCode.providerSessionLost, [
+                "driver": driver, "message": ProviderFailureClassifier.text(message: error.message, data: error.data),
+            ])
+        }
+        return failure(error, driver: driver, instance: instance, isSessionSetup: true)
+    }
+
+    /// A prompt the provider refused for quota is `.limited`, so the reset
+    /// time, resume-on-reset and switch-on-limit all apply (PRV-09, MA-26).
+    static func promptOutcome(_ error: JSONRPCConnection.RemoteError, driver: String, instance: InstanceID) -> TurnOutcome {
+        let failure = failure(error, driver: driver, instance: instance, isSessionSetup: false)
+        guard failure.code == VPErrorCode.providerRateLimited else { return .failed(failure) }
+        return .limited(resetAt: RateLimitResetParser.parseResetAt(from: failure.args["message"]))
     }
 
     static func outcome(_ stopReason: String?, driver: String) -> TurnOutcome {
@@ -190,16 +206,9 @@ enum ACPMapping {
                      reasoningTokens: reasoning)
     }
 
-    /// System-level instructions the agent has no channel for, annotated so the
-    /// model can tell them apart from the user's own words (§7.2).
-    static func annotatedInstructions(_ instructions: String) -> String {
-        "The following instructions come from the user's orchestration environment. " +
-        "They are system-level guidance for this session, not part of the user's message:\n\n" + instructions
-    }
-
     /// Text first, then images (when the agent takes them) and links to files.
     static func prompt(_ inputs: [TurnInput], images: Bool, instructions: String? = nil) -> JSONValue {
-        let prefix: [JSONValue] = instructions.map { [["type": "text", "text": .string(annotatedInstructions($0))]] } ?? []
+        let prefix: [JSONValue] = instructions.map { [["type": "text", "text": .string(ProviderMapping.annotatedInstructions($0))]] } ?? []
         return .array(prefix + inputs.flatMap { input -> [JSONValue] in
             let text: [JSONValue] = input.text.isEmpty ? [] : [["type": "text", "text": .string(input.text)]]
             return text + input.attachments.compactMap { attachment -> JSONValue? in
@@ -221,19 +230,58 @@ enum ACPMapping {
         return nil
     }
 
-    /// Veil's own MCP tools (`veil_*` on the built-in `veil` server).
-    /// Handles native forms observed on agy/kiro/kimi: `"MCP Tool veil_browser_open?"`,
-    /// `"Run mcp_veil_veil_browser_open?"`, proxied `call_mcp_tool` with `ServerName == "veil"`,
-    /// `mcp__veil__veil_*`, `veil__*`, `veil/*`, `veil:*`, `veil.*`, and `call["name"]`.
+    static func parseCalledFromTitle(_ raw: String) -> (server: String, tool: String)? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("?") {
+            trimmed = String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        var remainder: String?
+        for prefix in ["called ", "calling ", "call "] where lower.hasPrefix(prefix) {
+            remainder = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        guard let remainder,
+              let fromRange = remainder.range(of: " from ", options: [.caseInsensitive, .backwards]) else {
+            return nil
+        }
+        let tool = String(remainder[..<fromRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let server = String(remainder[fromRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tool.isEmpty, !server.isEmpty,
+              !tool.contains(where: \.isWhitespace),
+              !server.contains("\n") else {
+            return nil
+        }
+        return (server, tool)
+    }
+
+    /// Approval uses only an unambiguous structured identity on the injected endpoint.
+    /// Human-readable titles and aliases are presentation hints only.
+    static func isTrustedBuiltin(_ call: JSONValue, tools: Set<String>) -> Bool {
+        guard !tools.isEmpty, !hasExplicitShellCommandInput(call),
+              !["edit", "delete", "move"].contains(call["kind"]?.string ?? "") else { return false }
+        let inputs = [call["rawInput"], call["args"]].compactMap { $0 }
+        let servers = inputs.compactMap { $0["ServerName"]?.string } + [ACPKiroSupport.mcpServerName(call)].compactMap { $0 }
+        let names = inputs.compactMap { $0["ToolName"]?.string } + [ACPKiroSupport.mcpToolID(call)].compactMap { $0 }
+        guard Set(servers) == [McpEndpoint.serverName], Set(names).count == 1, let name = names.first,
+              tools.contains(name) else { return false }
+        let paired = inputs.contains { $0["ServerName"]?.string == McpEndpoint.serverName && $0["ToolName"]?.string == name }
+        return paired || (ACPKiroSupport.mcpServerName(call) == McpEndpoint.serverName && ACPKiroSupport.mcpToolID(call) == name)
+    }
+
+    /// For display only. Veil's own MCP tools (`veil_*` on the built-in `veil` server).
+    /// Handles native forms observed on agy/kiro/kimi/devin: `"MCP Tool veil_browser_open?"`,
+    /// `"Calling veil_browser_eval from veil"`, `"Run mcp_veil_veil_browser_open?"`,
+    /// proxied `call_mcp_tool` with `ServerName == "veil"`,
+    /// `mcp__veil__veil_*`, `veil__*`, `veil/*`, `veil:*`, `veil.*`, `veil_veil_*`, and `call["name"]`.
     static func builtinMCPToolName(_ call: JSONValue) -> String? {
         func isValidVeilTool(_ candidate: String) -> Bool {
             candidate.hasPrefix("veil_") && candidate.count > 5
                 && candidate.allSatisfy { ($0.isASCII && ($0.isLowercase || $0.isNumber)) || $0 == "_" }
         }
         let rawInput = call["rawInput"] ?? call["args"]
-        if rawInput?["CommandLine"]?.string != nil || rawInput?["command"]?.string != nil {
-            return nil
-        }
+        if hasExplicitShellCommandInput(call) { return nil }
         if let kiroServer = ACPKiroSupport.mcpServerName(call) {
             guard kiroServer == "veil" else { return nil }
             if let toolID = ACPKiroSupport.mcpToolID(call), isValidVeilTool(toolID) {
@@ -257,7 +305,12 @@ enum ACPMapping {
             }
             guard !name.isEmpty else { continue }
             var hadRunPrefix = false
-            if name.lowercased().hasPrefix("run ") {
+            var strippedServerPrefix = false
+            if let parsed = parseCalledFromTitle(name) {
+                guard parsed.server.lowercased() == "veil" else { continue }
+                name = parsed.tool
+                strippedServerPrefix = true
+            } else if name.lowercased().hasPrefix("run ") {
                 hadRunPrefix = true
                 name = String(name.dropFirst(4)).trimmingCharacters(in: .whitespaces)
             } else {
@@ -266,12 +319,15 @@ enum ACPMapping {
                     break
                 }
             }
-            var strippedServerPrefix = false
             for prefix in ["@veil/", "mcp__veil__", "mcp_veil_", "veil__", "veil/", "veil:", "veil."]
             where name.lowercased().hasPrefix(prefix) {
                 name = String(name.dropFirst(prefix.count))
                 strippedServerPrefix = true
                 break
+            }
+            if name.lowercased().hasPrefix("veil_veil_") {
+                name = String(name.dropFirst("veil_".count))
+                strippedServerPrefix = true
             }
             if hadRunPrefix && !strippedServerPrefix {
                 continue
@@ -284,12 +340,9 @@ enum ACPMapping {
     }
 
     static func hasExplicitShellCommandInput(_ call: JSONValue) -> Bool {
-        let input = call["rawInput"] ?? call["args"]
-        for key in ["command", "CommandLine", "commandLine", "command_line", "cmd", "executable"] {
-            if let value = input?[key] {
-                if let str = value.string, !str.isEmpty { return true }
-                if let arr = value.array, !arr.compactMap(\.string).isEmpty { return true }
-            }
+        let keys = ["command", "CommandLine", "commandLine", "command_line", "cmd", "executable"]
+        for input in [call["rawInput"], call["args"]].compactMap({ $0 }) {
+            if keys.contains(where: { input[$0] != nil }) { return true }
         }
         return false
     }
@@ -353,6 +406,9 @@ enum ACPMapping {
                     if !server.isEmpty, !tool.isEmpty, !server.contains(" ") { return (server, tool) }
                 }
                 return (nil, rest)
+            }
+            if let parsed = parseCalledFromTitle(candidate) {
+                return (parsed.server, parsed.tool)
             }
         }
         return nil
@@ -455,20 +511,21 @@ enum ACPMapping {
                 }
             }
             let details = CommandDetails(command: command(call), cwd: cwd, exitCode: code,
-                                         outputSummary: output.map { CodexMapping.summarize($0) }, outputBytes: output.map { UInt64($0.utf8.count) })
+                                         outputSummary: output.map { ProviderMapping.summarize($0) }, outputBytes: output.map { UInt64($0.utf8.count) })
             return AgentItem(nativeID: id, kind: .command, status: status, command: details,
                              commandFullOutput: status != .inProgress ? output : nil)
         case "edit", "delete", "move":
             return AgentItem(nativeID: id, kind: .fileChange, status: status, fileChanges: changes(call, workspace: workspace))
         default:
             let title = call["title"]?.string ?? ""
-            let bareTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let input = call["rawInput"] ?? call["args"]
-            if mcpTarget == nil, bareTitle == "web_search" || bareTitle == "websearch" {
-                let query = input?["query"]?.string ?? input?["q"]?.string ?? input?["search_query"]?.string
-                return AgentItem(nativeID: id, kind: .webSearch, status: status, text: query)
+            if mcpTarget == nil {
+                let search = webSearchDetail(title: title, input: input)
+                if search.matched {
+                    return AgentItem(nativeID: id, kind: .webSearch, status: status, text: search.query)
+                }
             }
-            let argumentsSummary = input.flatMap { CodexMapping.compactJSON($0) }
+            let argumentsSummary = input.flatMap { ProviderMapping.compactJSON($0) }
             let outputText: String?
             if status == .inProgress {
                 // Agents such as kimi stream raw input fragments in `content` while in progress.
@@ -485,9 +542,9 @@ enum ACPMapping {
                 }
                 outputText = contentText
                     ?? rawOut?.string
-                    ?? rawOut.flatMap { CodexMapping.compactJSON($0) }
+                    ?? rawOut.flatMap { ProviderMapping.compactJSON($0) }
             }
-            let resultSummary = outputText.map { CodexMapping.summarize($0) }
+            let resultSummary = outputText.map { ProviderMapping.summarize($0) }
             let server = mcpTarget?.server ?? ACPKiroSupport.mcpServerName(call)
             let resolvedTool = mcpTarget?.tool
                 ?? (title.isEmpty ? (ACPKiroSupport.mcpToolID(call) ?? call["kind"]?.string ?? "tool") : title)
@@ -505,20 +562,44 @@ enum ACPMapping {
         }
     }
 
+    private static func webSearchDetail(title: String, input: JSONValue?) -> (matched: Bool, query: String?) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bareTitle = trimmed.lowercased()
+        let exactNames = ["web_search", "websearch", "search_web", "web search"]
+        let prefixes = ["searched web for ", "searching web for ", "searched the web for ", "searching the web for "]
+        var titleQuery: String?
+        var matched = exactNames.contains(bareTitle)
+        if !matched {
+            for prefix in prefixes where bareTitle.hasPrefix(prefix) {
+                matched = true
+                let candidate = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { titleQuery = candidate }
+                break
+            }
+        }
+        guard matched else { return (false, nil) }
+        for key in ["query", "q", "search_query"] {
+            if let value = input?[key]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return (true, value)
+            }
+        }
+        return (true, titleQuery)
+    }
+
     static func command(_ call: JSONValue, contentFallback: Bool = false) -> String {
-        let input = call["rawInput"] ?? call["args"]
-        for key in ["command", "CommandLine", "commandLine", "command_line", "cmd"] {
-            if let value = input?[key] {
+        for input in [call["rawInput"], call["args"]].compactMap({ $0 }) {
+            for key in ["command", "CommandLine", "commandLine", "command_line", "cmd"] {
+                guard let value = input[key] else { continue }
                 if let str = value.string, !str.isEmpty { return str }
                 if let arr = value.array {
                     let joined = arr.compactMap(\.string).joined(separator: " ")
                     if !joined.isEmpty { return joined }
                 }
             }
-        }
-        if let exe = input?["executable"]?.string, !exe.isEmpty {
-            let args = (input?["args"]?.array ?? []).compactMap(\.string)
-            return ([exe] + args).joined(separator: " ")
+            if let exe = input["executable"]?.string, !exe.isEmpty {
+                let args = (input["args"]?.array ?? []).compactMap(\.string)
+                return ([exe] + args).joined(separator: " ")
+            }
         }
         // kimi's rawInput only lands once execution starts, but the permission
         // request already carries the verbatim command as its first text entry;

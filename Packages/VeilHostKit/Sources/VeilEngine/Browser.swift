@@ -17,11 +17,10 @@ public enum BrowserHold: String, Codable, Sendable {
 public enum BrowserController: Codable, Sendable, Equatable {
     case none
     case agent(ThreadID)
-    /// `device` is nil while a handoff waits for someone to act on it.
-    case human(device: DeviceID?, hold: BrowserHold)
+    case human(hold: BrowserHold)
 
     public var isExplicitHuman: Bool {
-        if case let .human(_, hold) = self { hold != .implicit } else { false }
+        if case let .human(hold) = self { hold != .implicit } else { false }
     }
 }
 
@@ -63,8 +62,23 @@ public struct BrowserPageRecord: Codable, Sendable, Equatable {
     public var status: PageStatus
     /// A person operated it outside agent control; after the task ends it belongs to them.
     public var humanTouched: Bool
+    /// Human input protects the tab immediately, even before the next reactivation.
+    public var agentMayClose: Bool { origin == .agent && !humanTouched }
     /// Ephemeral pages auto-close at turn end unless marked deliverable or handoff.
     public var ephemeral: Bool
+    /// Runs in an isolated in-memory incognito profile with no persistent cookies or history (BRW-15).
+    public var incognito: Bool
+    /// Named persistent profile (BRW-06); nil means `"default"`.
+    public var profile: String? = nil
+
+    var retiredIncognitoPage: Self {
+        var copy = self
+        copy.url = ""
+        copy.title = ""
+        copy.status = .closed
+        return copy
+    }
+
     public var lifecycleMark: PageLifecycleMark?
     public var markTurnID: TurnID?
     public var createdInTurnID: TurnID?
@@ -72,8 +86,8 @@ public struct BrowserPageRecord: Codable, Sendable, Equatable {
     public var updatedAt: Date
 
     public init(id: SurfaceID, threadID: ThreadID?, label: String? = nil, origin: PageOrigin, openedBy: SurfaceID? = nil, url: String, title: String = "",
-                status: PageStatus = .open, humanTouched: Bool = false, ephemeral: Bool = false, lifecycleMark: PageLifecycleMark? = nil,
-                markTurnID: TurnID? = nil, createdInTurnID: TurnID? = nil, createdAt: Date, updatedAt: Date) {
+                status: PageStatus = .open, humanTouched: Bool = false, ephemeral: Bool = false, incognito: Bool = false, profile: String? = nil,
+                lifecycleMark: PageLifecycleMark? = nil, markTurnID: TurnID? = nil, createdInTurnID: TurnID? = nil, createdAt: Date, updatedAt: Date) {
         self.id = id
         self.threadID = threadID
         self.label = label
@@ -84,6 +98,8 @@ public struct BrowserPageRecord: Codable, Sendable, Equatable {
         self.status = status
         self.humanTouched = humanTouched
         self.ephemeral = ephemeral
+        self.incognito = incognito
+        self.profile = profile
         self.lifecycleMark = lifecycleMark
         self.markTurnID = markTurnID
         self.createdInTurnID = createdInTurnID
@@ -91,30 +107,6 @@ public struct BrowserPageRecord: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
     }
 
-    private enum CodingKeys: String, CodingKey {
-        case id, threadID, label, origin, openedBy, url, title, status
-        case humanTouched, ephemeral, lifecycleMark, markTurnID, createdInTurnID
-        case createdAt, updatedAt
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(SurfaceID.self, forKey: .id)
-        threadID = try container.decodeIfPresent(ThreadID.self, forKey: .threadID)
-        label = try container.decodeIfPresent(String.self, forKey: .label)
-        origin = try container.decode(PageOrigin.self, forKey: .origin)
-        openedBy = try container.decodeIfPresent(SurfaceID.self, forKey: .openedBy)
-        url = try container.decode(String.self, forKey: .url)
-        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
-        status = try container.decode(PageStatus.self, forKey: .status)
-        humanTouched = try container.decodeIfPresent(Bool.self, forKey: .humanTouched) ?? false
-        ephemeral = try container.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
-        lifecycleMark = try container.decodeIfPresent(PageLifecycleMark.self, forKey: .lifecycleMark)
-        markTurnID = try container.decodeIfPresent(TurnID.self, forKey: .markTurnID)
-        createdInTurnID = try container.decodeIfPresent(TurnID.self, forKey: .createdInTurnID)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
-        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-    }
 }
 
 public enum SpaceLifecycle: String, Codable, Sendable { case active, ended }
@@ -140,7 +132,7 @@ public struct BrowserSpaceRecord: Codable, Sendable, Equatable {
     public var refusals: Int
     public var refusalTurnID: TurnID?
     public var handoffRequestID: RequestID?
-    /// The page that was active when control came back.
+    /// Last deliberate target or handback page. Background title changes and popups do not select a tab.
     public var activeLabel: String?
     /// Sites approved for this thread (BRW-07).
     public var allowedSites: [String]
@@ -169,8 +161,12 @@ public struct BrowserPageSeed: Sendable, Equatable {
     public var url: String
     public var title: String
     public var ephemeral: Bool
+    public var incognito: Bool
+    public var profile: String?
+    public var lifecycleMark: PageLifecycleMark?
 
-    public init(id: SurfaceID, threadID: ThreadID?, origin: PageOrigin, openedBy: SurfaceID? = nil, url: String, title: String = "", ephemeral: Bool = false) {
+    public init(id: SurfaceID, threadID: ThreadID?, origin: PageOrigin, openedBy: SurfaceID? = nil, url: String, title: String = "",
+                ephemeral: Bool = false, incognito: Bool = false, profile: String? = nil, lifecycleMark: PageLifecycleMark? = nil) {
         self.id = id
         self.threadID = threadID
         self.origin = origin
@@ -178,6 +174,9 @@ public struct BrowserPageSeed: Sendable, Equatable {
         self.url = url
         self.title = title
         self.ephemeral = ephemeral
+        self.incognito = incognito
+        self.profile = profile
+        self.lifecycleMark = lifecycleMark
     }
 }
 
@@ -185,12 +184,14 @@ public struct BrowserPageSeed: Sendable, Equatable {
 /// thrown by `decide`; the control layer turns them into tool results.
 public enum BrowserCommand: Sendable {
     /// T1: an operation tool needs control.
-    case acquire(thread: ThreadID)
+    case acquire(thread: ThreadID, page: SurfaceID? = nil)
     /// A browser call was refused by a hard stop; counted per turn.
     case refused(thread: ThreadID, code: String)
     case pageOpened(BrowserPageSeed)
     case pageUpdated(page: SurfaceID, url: String?, title: String?)
     case pageClosed(page: SurfaceID)
+    /// Unlike a viewer or kernel close, recheck the agent's control and ownership at commit.
+    case closePages(thread: ThreadID, pages: [SurfaceID], keeping: SurfaceID? = nil)
     /// Marks a page's turn-end lifecycle (`deliverable`, `handoff`, or clears mark) and optional ephemeral flag.
     case markPage(page: SurfaceID, mark: PageLifecycleMark?, ephemeral: Bool?)
     /// T6 (agent) and T7 (host): a person must do a step.
@@ -198,12 +199,12 @@ public enum BrowserCommand: Sendable {
     /// T13 by the agent: close its pages except `keep`, end the task.
     case finish(thread: ThreadID, keep: [SurfaceID], outcome: String?, note: String?)
     /// From viewers.
-    case takeover(thread: ThreadID, device: DeviceID?)
-    case handBack(thread: ThreadID, device: DeviceID?, activePage: SurfaceID?)
-    case end(thread: ThreadID, device: DeviceID?)
-    case viewerGone(thread: ThreadID, device: DeviceID?)
+    case takeover(thread: ThreadID)
+    case handBack(thread: ThreadID, activePage: SurfaceID?)
+    case end(thread: ThreadID)
+    case viewerGone(thread: ThreadID)
     /// T2/T3: a person's input while no one held the space, and the quiet after it.
-    case humanInput(page: SurfaceID, device: DeviceID?)
+    case humanInput(page: SurfaceID)
     case humanIdle(thread: ThreadID)
     /// A person hands their own page to a thread's task space (BRW-10).
     case adopt(page: SurfaceID, thread: ThreadID)

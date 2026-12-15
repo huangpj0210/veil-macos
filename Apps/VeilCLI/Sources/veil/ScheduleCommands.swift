@@ -23,9 +23,10 @@ struct ScheduleCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
+                let projectID = try await resolveProjectTarget(client, project)
                 let response: VPScheduleListResponse = try await client.call(.scheduleList, VPScheduleListRequest.with {
                     $0.threadID = thread ?? ""
-                    $0.projectID = project ?? ""
+                    $0.projectID = projectID
                     $0.includeCompleted = !activeOnly
                 })
                 try emit(response, options) {
@@ -73,7 +74,7 @@ struct ScheduleCommand: AsyncParsableCommand {
         @OptionGroup var options: GlobalOptions
         @Option(name: .long, help: ArgumentHelp(L("cli.schedule.name"))) var name: String
         @Option(name: .long, help: ArgumentHelp(L("cli.schedule.instructions"))) var instructions: String
-        @Option(name: .long, help: ArgumentHelp(L("cli.schedule.frequency"))) var frequency = "daily"
+        @Option(name: .long, help: ArgumentHelp(L("cli.schedule.frequency"))) var frequency: String?
         @Option(name: .long, help: ArgumentHelp(L("cli.schedule.time"))) var time = "09:00"
         @Option(name: .long, help: ArgumentHelp(L("cli.schedule.rrule"))) var rrule: String?
         @Option(name: .long, help: ArgumentHelp(L("cli.schedule.at"))) var at: String?
@@ -90,10 +91,19 @@ struct ScheduleCommand: AsyncParsableCommand {
                 rule.hour = hour
                 rule.minute = minute
                 rule.timezone = TimeZone.current.identifier
+                // `--at` is a specific timestamp, so it is inherently one-shot: infer
+                // the once frequency rather than silently ignoring it in a recurring
+                // rule. Combining it with an explicit recurring frequency is contradictory.
+                let wantsOnce = at != nil
+                let frequencyName = frequency?.lowercased() ?? (wantsOnce ? "once" : "daily")
+                if wantsOnce, frequency != nil, frequencyName != "once" {
+                    throw CLIFailure(description: L("cli.schedule.at_conflicts_frequency \(frequency ?? "")"))
+                }
                 if let rrule, !rrule.isEmpty {
+                    if wantsOnce { throw CLIFailure(description: L("cli.schedule.invalid_at")) }
                     rule.rrule = rrule
                 } else {
-                    switch frequency.lowercased() {
+                    switch frequencyName {
                     case "once":
                         rule.frequency = .once
                         guard let at, let date = ISO8601DateFormatter().date(from: at) else {
@@ -104,7 +114,7 @@ struct ScheduleCommand: AsyncParsableCommand {
                     case "weekly": rule.frequency = .weekly
                     case "monthly": rule.frequency = .monthly
                     case "annually", "yearly": rule.frequency = .annually
-                    default: throw CLIFailure(description: L("cli.schedule.invalid_frequency \(frequency)"))
+                    default: throw CLIFailure(description: L("cli.schedule.invalid_frequency \(frequency ?? frequencyName)"))
                     }
                 }
 
@@ -115,12 +125,13 @@ struct ScheduleCommand: AsyncParsableCommand {
                     selection.instanceID = instance.id
                 }
 
+                let projectID = try await resolveProjectTarget(client, project)
                 let response: VPScheduledTaskResponse = try await client.call(.scheduleCreate, VPScheduleCreateRequest.with {
                     $0.name = name
                     $0.instructions = instructions
                     $0.rule = rule
                     $0.threadID = thread ?? ""
-                    $0.projectID = project ?? ""
+                    $0.projectID = projectID
                     if !selection.instanceID.isEmpty { $0.selection = selection }
                     $0.paused = paused
                 })

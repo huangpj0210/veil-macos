@@ -64,15 +64,8 @@ struct Blobs: Sendable {
 
     /// Turns what a client sent into attachments the agent can read: a known
     /// blob, or (for local clients only) an existing regular file referenced by path.
-    func resolve(_ attachments: [VPAttachment], allowHostPaths: Bool = true, restrictedDataDirectory: String? = nil) throws -> [AttachmentRef] {
+    func resolve(_ attachments: [VPAttachment], allowHostPaths: Bool = true, dataDirectory: DataDirectory? = nil) throws -> [AttachmentRef] {
         guard attachments.count <= Self.maxPerMessage else { throw DomainError(VPErrorCode.invalidArgument, ["field": "attachments"]) }
-        let sensitivePrefixes: [String] = {
-            guard let dataDir = restrictedDataDirectory else { return [] }
-            let resolvedData = URL(fileURLWithPath: dataDir).resolvingSymlinksInPath().path
-            return ["agents", "runtime-secrets", "logs", "blobs", "host.sqlite", "tasks.sqlite", "shares.sqlite", "host.lock"].map {
-                (resolvedData as NSString).appendingPathComponent($0)
-            }
-        }()
         return try attachments.map { attachment in
             if !attachment.blobID.isEmpty {
                 let name = Self.safeName(attachment.fileName)
@@ -100,7 +93,7 @@ struct Blobs: Sendable {
                 throw DomainError(VPErrorCode.attachmentNotFound, ["name": attachment.fileName.isEmpty ? attachment.path : attachment.fileName])
             }
             let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
-            if sensitivePrefixes.contains(where: { resolved == $0 || resolved.hasPrefix($0 + "/") || resolved.hasPrefix($0 + "-") }) {
+            if let dataDirectory, !dataDirectory.permitsAttachment(resolvedPath: resolved) {
                 throw DomainError(VPErrorCode.notAuthorized, ["op": "attachment.path"])
             }
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolved),

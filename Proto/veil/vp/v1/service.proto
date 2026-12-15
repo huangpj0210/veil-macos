@@ -1,0 +1,355 @@
+// Veil Protocol (VP) v1 — the operation table. Architecture §11.3.
+//
+// Every VP operation is declared here exactly once: its Swift name (the rpc
+// name), its wire name, its shape and its message types. protoc checks that
+// every referenced message exists; Scripts/gen-ops.py turns this service into
+// VeilProtocol/Generated/Operations.swift (`VPOperation`, the typed `VPOp`
+// descriptors and the schema fingerprint the handshake compares).
+//
+// Each rpc follows exactly one annotation line:
+//   // @op <wire name> [mutating | ordered] [subscription | bytes input=<Message>]
+// mutating  — carries a command_id, runs in arrival order, and a retry with
+//             the same id returns the recorded response;
+// ordered   — runs in arrival order without an idempotency key;
+// subscription / bytes — opened with StreamOpen; `returns (stream X)` names
+//             the items the host sends, `input=` what a byte stream's client sends.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/audit.proto";
+import "veil/vp/v1/device.proto";
+import "veil/vp/v1/diagnostics.proto";
+import "veil/vp/v1/library.proto";
+import "veil/vp/v1/model.proto";
+import "veil/vp/v1/ops.proto";
+import "veil/vp/v1/orchestration.proto";
+import "veil/vp/v1/schedule.proto";
+import "veil/vp/v1/surface.proto";
+import "veil/vp/v1/team.proto";
+import "veil/vp/v1/terminal.proto";
+import "veil/vp/v1/workspace.proto";
+
+option swift_prefix = "VP";
+
+service Host {
+  // @op diagnostics.capture mutating
+  rpc TraceCapture(veil.vp.v1.TraceCapture) returns (Empty);
+  // @op diagnostics.report
+  rpc TraceReport(TraceQuery) returns (veil.vp.v1.TraceReport);
+  // @op audit.list
+  rpc AuditList(AuditQuery) returns (AuditPage);
+  // @op mobile.list
+  rpc MobileList(Empty) returns (MobileInventory);
+  // @op mobile.preview
+  rpc MobilePreview(MobileWatch) returns (MobileFrame);
+  // @op mobile.action mutating
+  rpc MobileAction(veil.vp.v1.MobileAction) returns (Empty);
+  // @op orchestrator.get
+  rpc OrchestratorGet(OrchestratorScope) returns (OrchestratorState);
+  // @op orchestrator.put mutating
+  rpc OrchestratorPut(OrchestratorPutRequest) returns (Empty);
+  // @op pipeline.start mutating
+  rpc PipelineStart(PipelineStartRequest) returns (ThreadCreateResponse);
+  // @op pipeline.read
+  rpc PipelineRead(PipelineReadRequest) returns (PipelineState);
+  // @op role.test mutating
+  rpc RoleTest(RoleTestRequest) returns (ThreadCreateResponse);
+  // @op delegation.list
+  rpc DelegationList(DelegationListRequest) returns (veil.vp.v1.DelegationList);
+  // @op delegation.apply mutating
+  rpc DelegationApply(DelegationApplyRequest) returns (DelegationApplyResponse);
+  // @op host.info
+  rpc HostInfo(Empty) returns (veil.vp.v1.HostInfo);
+  // @op project.automation
+  rpc ProjectAutomation(ProjectAutomationRequest) returns (veil.vp.v1.ProjectAutomation);
+  // @op project.setupTrust mutating
+  rpc ProjectSetupTrust(veil.vp.v1.ProjectSetupTrust) returns (Empty);
+  // @op project.run mutating
+  rpc ProjectRun(ProjectRunRequest) returns (TerminalOpenResponse);
+  // @op workspace.services
+  rpc LocalServices(LocalServiceListRequest) returns (LocalServiceList);
+  // @op project.add mutating
+  rpc ProjectAdd(ProjectAddRequest) returns (ProjectAddResponse);
+  // @op project.list
+  rpc ProjectList(Empty) returns (ProjectListResponse);
+  // @op project.update mutating
+  rpc ProjectUpdate(ProjectUpdateRequest) returns (ProjectUpdateResponse);
+  // @op project.delete mutating
+  rpc ProjectDelete(ProjectDeleteRequest) returns (Empty);
+  // @op shell.subscribe subscription
+  rpc ShellSubscribe(ShellSubscribeRequest) returns (stream ShellUpdate);
+  // @op thread.search
+  rpc ThreadSearch(ThreadSearchRequest) returns (ThreadSearchResponse);
+  // @op thread.sideChat mutating
+  rpc ThreadSideChat(SideChatRequest) returns (ThreadCreateResponse);
+  // @op thread.resume mutating
+  rpc ThreadResume(ThreadResumeRequest) returns (Empty);
+  // @op thread.list
+  rpc ThreadList(ThreadListRequest) returns (ThreadListResponse);
+  // @op thread.create mutating
+  rpc ThreadCreate(ThreadCreateRequest) returns (ThreadCreateResponse);
+  // @op thread.subscribe subscription
+  rpc ThreadSubscribe(ThreadSubscribeRequest) returns (stream ThreadUpdate);
+  // @op thread.page
+  rpc ThreadPage(ThreadPageRequest) returns (ThreadPageResponse);
+  // @op thread.draft.get
+  rpc ThreadDraftGet(ThreadDraftGetRequest) returns (ThreadDraftResponse);
+  // @op thread.draft.put mutating
+  rpc ThreadDraftPut(ThreadDraftPutRequest) returns (ThreadDraftResponse);
+  // @op thread.setLifecycle mutating
+  rpc ThreadSetLifecycle(ThreadSetLifecycleRequest) returns (Empty);
+  // @op thread.setSelection mutating
+  rpc ThreadSetSelection(ThreadSetSelectionRequest) returns (Empty);
+  // @op thread.dismissRestartInterruption mutating
+  rpc ThreadDismissRestartInterruption(ThreadDismissRestartInterruptionRequest) returns (Empty);
+  // @op thread.promote mutating
+  rpc ThreadPromote(ThreadPromoteRequest) returns (ProjectAddResponse);
+  // @op thread.fork mutating
+  rpc ThreadFork(ThreadForkRequest) returns (ThreadCreateResponse);
+  // @op thread.rollback mutating
+  rpc ThreadRollback(ThreadRollbackRequest) returns (ThreadRollbackResponse);
+  // @op thread.resumeOnReset mutating
+  rpc ThreadResumeOnReset(ThreadResumeOnResetRequest) returns (Empty);
+  // @op turn.send mutating
+  rpc TurnSend(TurnSendRequest) returns (TurnSendResponse);
+  // @op turn.interrupt mutating
+  rpc TurnInterrupt(TurnInterruptRequest) returns (Empty);
+  // @op turn.cancelQueued mutating
+  rpc TurnCancelQueued(TurnCancelQueuedRequest) returns (Empty);
+  // @op request.respond mutating
+  rpc RequestRespond(RequestRespondRequest) returns (Empty);
+  // @op item.body
+  rpc ItemBody(ItemBodyRequest) returns (ItemBodyResponse);
+  // @op item.output.subscribe subscription
+  rpc ItemOutputSubscribe(ItemOutputSubscribeRequest) returns (stream ItemOutputUpdate);
+  // @op file.find
+  rpc FileFind(FileFindRequest) returns (FileFindResponse);
+  // @op file.list
+  rpc FileList(FileListRequest) returns (FileListResponse);
+  // @op file.read
+  rpc FileRead(FileReadRequest) returns (FileReadResponse);
+  // @op file.write mutating
+  rpc FileWrite(FileWriteRequest) returns (FileWriteResponse);
+  // @op blob.put ordered
+  rpc BlobPut(BlobPutRequest) returns (Attachment);
+  // @op diff.read
+  rpc DiffRead(DiffReadRequest) returns (DiffReadResponse);
+  // @op git.why
+  rpc GitWhy(GitWhyRequest) returns (GitWhyResponse);
+  // @op git.status
+  rpc GitStatus(GitStatusRequest) returns (GitStatusResponse);
+  // @op git.branches
+  rpc GitBranches(GitBranchesRequest) returns (GitBranchesResponse);
+  // @op git.commit mutating
+  rpc GitCommit(GitCommitRequest) returns (GitCommitResponse);
+  // @op git.push mutating
+  rpc GitPush(GitPushRequest) returns (GitPushResponse);
+  // @op git.pr.create mutating
+  rpc GitPRCreate(GitPRCreateRequest) returns (GitPRCreateResponse);
+  // @op workspace.worktrees
+  rpc WorkspaceWorktrees(WorkspaceWorktreesRequest) returns (WorkspaceWorktreesResponse);
+  // @op workspace.integrate mutating
+  rpc WorkspaceIntegrate(WorkspaceIntegrateRequest) returns (WorkspaceIntegrateResponse);
+  // @op workspace.cleanup mutating
+  rpc WorkspaceCleanup(WorkspaceCleanupRequest) returns (WorkspaceCleanupResponse);
+  // @op wait.list
+  rpc WaitList(WaitListRequest) returns (WaitListResponse);
+  // @op wait.cancel mutating
+  rpc WaitCancel(WaitCancelRequest) returns (WaitCancelResponse);
+  // @op window.status
+  rpc WindowStatus(Empty) returns (WindowStatusResponse);
+  // @op share.list
+  rpc ShareList(ShareListRequest) returns (ShareListResponse);
+  // @op share.answer mutating
+  rpc ShareAnswer(ShareAnswerRequest) returns (ShareAnswerResponse);
+  // @op task.list
+  rpc TaskList(TaskListRequest) returns (TaskListResponse);
+  // @op task.create mutating
+  rpc TaskCreate(TaskCreateRequest) returns (TaskItemResponse);
+  // @op task.update mutating
+  rpc TaskUpdate(TaskUpdateRequest) returns (TaskItemResponse);
+  // @op task.slots mutating
+  rpc TaskSlots(TaskSlotsRequest) returns (TaskSlotsResponse);
+  // @op secret.list
+  rpc SecretList(Empty) returns (SecretListResponse);
+  // @op secret.put mutating
+  rpc SecretPut(SecretPutRequest) returns (Empty);
+  // @op secret.delete mutating
+  rpc SecretDelete(SecretDeleteRequest) returns (Empty);
+  // @op provider.list
+  rpc ProviderList(Empty) returns (ProviderListResponse);
+  // @op provider.create mutating
+  rpc ProviderCreate(ProviderCreateRequest) returns (ProviderCreateResponse);
+  // @op provider.update mutating
+  rpc ProviderUpdate(ProviderUpdateRequest) returns (ProviderUpdateResponse);
+  // @op provider.delete mutating
+  rpc ProviderDelete(ProviderDeleteRequest) returns (Empty);
+  // @op provider.apiKey.put mutating
+  rpc ProviderAPIKeyPut(ProviderAPIKeyPutRequest) returns (ProviderUpdateResponse);
+  // @op provider.apiKey.delete mutating
+  rpc ProviderAPIKeyDelete(ProviderAPIKeyDeleteRequest) returns (ProviderUpdateResponse);
+  // @op provider.cloud_config.put mutating
+  rpc ProviderCloudConfigPut(ProviderCloudConfigPutRequest) returns (ProviderUpdateResponse);
+  // @op provider.cloud_config.delete mutating
+  rpc ProviderCloudConfigDelete(ProviderCloudConfigDeleteRequest) returns (ProviderUpdateResponse);
+  // @op provider.manifest.refresh
+  rpc ProviderManifestRefresh(ProviderManifestRefreshRequest) returns (ProviderManifestRefreshResponse);
+  // @op history.import.scan
+  rpc HistoryImportScan(Empty) returns (HistoryImportScanResponse);
+  // @op history.import.run mutating
+  rpc HistoryImportRun(HistoryImportRunRequest) returns (HistoryImportRunResponse);
+  // @op pipeline.custom.list
+  rpc PipelineCustomList(CustomPipelineListRequest) returns (CustomPipelineListResponse);
+  // @op trigger.fire mutating
+  rpc TriggerFire(TriggerEventRequest) returns (TriggerEventResponse);
+  // @op trigger.webhook.status
+  rpc TriggerWebhookStatus(Empty) returns (TriggerWebhookStatusResponse);
+  // @op trigger.webhook.configure mutating
+  rpc TriggerWebhookConfigure(TriggerWebhookConfigureRequest) returns (TriggerWebhookStatusResponse);
+  // @op provider.usage
+  rpc ProviderUsage(ProviderUsageRequest) returns (ProviderUsageResponse);
+  // @op provider.refresh
+  rpc ProviderRefresh(ProviderRefreshRequest) returns (ProviderListResponse);
+  // @op provider.setup.plan
+  rpc ProviderSetupPlan(ProviderSetupPlanRequest) returns (ProviderSetupPlanResponse);
+  // @op provider.setup.start mutating
+  rpc ProviderSetupStart(ProviderSetupStartRequest) returns (Empty);
+  // @op provider.setup.cancel mutating
+  rpc ProviderSetupCancel(ProviderSetupCancelRequest) returns (Empty);
+  // @op provider.setup.input ordered
+  rpc ProviderSetupInput(ProviderSetupInputRequest) returns (Empty);
+  // @op provider.setup.subscribe subscription
+  rpc ProviderSetupSubscribe(ProviderSetupSubscribeRequest) returns (stream ProviderSetupUpdate);
+  // @op doctor.run
+  rpc DoctorRun(Empty) returns (DoctorRunResponse);
+  // @op provider.environment.list
+  rpc EnvironmentList(LibraryRequest) returns (AgentLibrary);
+  // @op provider.environment.put mutating
+  rpc EnvironmentPut(LibraryRequest) returns (AgentLibrary);
+  // @op skill.put mutating
+  rpc SkillPut(LibraryRequest) returns (AgentLibrary);
+  // @op skill.delete mutating
+  rpc SkillDelete(LibraryRequest) returns (AgentLibrary);
+  // @op skill.preview
+  rpc SkillPreview(LibraryRequest) returns (veil.vp.v1.SkillPreview);
+  // @op skill.workspace.list
+  rpc SkillWorkspaceList(WorkspaceSkillListRequest) returns (WorkspaceSkillListResponse);
+  // @op mcp.put mutating
+  rpc McpPut(LibraryRequest) returns (AgentLibrary);
+  // @op mcp.delete mutating
+  rpc McpDelete(LibraryRequest) returns (AgentLibrary);
+  // @op mcp.test
+  rpc McpTest(LibraryRequest) returns (McpTestResult);
+  // @op mcp.builtin.put mutating
+  rpc McpBuiltinPut(LibraryRequest) returns (AgentLibrary);
+  // @op mcp.inbound.get
+  rpc McpInboundGet(InboundMcpRequest) returns (InboundMcpStatus);
+  // @op mcp.inbound.put mutating
+  rpc McpInboundPut(InboundMcpRequest) returns (InboundMcpStatus);
+  // @op mcp.inbound.rotate mutating
+  rpc McpInboundRotate(InboundMcpRequest) returns (InboundMcpStatus);
+  // @op settings.get
+  rpc SettingsGet(Empty) returns (HostSettings);
+  // @op settings.put mutating
+  rpc SettingsPut(SettingsPutRequest) returns (HostSettings);
+  // Live surfaces: the browser (§11.3, browser design §7.2.13).
+  // @op surface.list
+  rpc SurfaceList(SurfaceListRequest) returns (SurfaceListResponse);
+  // @op surface.prewarm
+  rpc SurfacePrewarm(Empty) returns (Empty);
+  // @op surface.open ordered
+  rpc SurfaceOpen(SurfaceOpenRequest) returns (SurfaceOpenResponse);
+  // @op surface.close ordered
+  rpc SurfaceClose(SurfaceCloseRequest) returns (Empty);
+  // @op surface.navigate ordered
+  rpc SurfaceNavigate(SurfaceNavigateRequest) returns (Empty);
+  // @op surface.control ordered
+  rpc SurfaceControl(SurfaceControlRequest) returns (Empty);
+  // @op surface.adopt ordered
+  rpc SurfaceAdopt(SurfaceAdoptRequest) returns (Empty);
+  // @op surface.dialog ordered
+  rpc SurfaceDialog(SurfaceDialogRequest) returns (Empty);
+  // @op surface.configure ordered
+  rpc SurfaceConfigure(SurfaceConfigureRequest) returns (Empty);
+  // @op surface.find ordered
+  rpc SurfaceFind(SurfaceFindRequest) returns (Empty);
+  // @op surface.profile.delete mutating
+  rpc SurfaceProfileDelete(SurfaceProfileDeleteRequest) returns (Empty);
+  // @op surface.snapshot
+  rpc SurfaceSnapshot(SurfaceSnapshotRequest) returns (SurfaceSnapshotResponse);
+  // @op surface.cursor_ack
+  rpc SurfaceCursorAck(SurfaceCursorAckRequest) returns (Empty);
+  // @op surface.inspect_point
+  rpc SurfaceInspectPoint(SurfaceInspectPointRequest) returns (SurfaceInspectPointResponse);
+  // @op surface.data.list
+  rpc SurfaceDataList(SurfaceDataListRequest) returns (SurfaceDataListResponse);
+  // @op surface.data.clear mutating
+  rpc SurfaceDataClear(SurfaceDataClearRequest) returns (SurfaceDataClearResponse);
+  // @op surface.diagnostics
+  rpc SurfaceDiagnostics(SurfaceDiagnosticsRequest) returns (SurfaceDiagnosticsResponse);
+  // @op surface.devtools
+  rpc SurfaceDevToolsWindow(SurfaceDevToolsWindowRequest) returns (Empty);
+  // Media stream: MediaFrame and MediaMeta on the stream's sid, plus StreamItems.
+  // @op surface.watch subscription
+  rpc SurfaceWatch(SurfaceWatchRequest) returns (stream Empty);
+  // Ordered input stream: the client sends StreamItems (SRF-09).
+  // @op surface.input bytes input=SurfaceInputBatch
+  rpc SurfaceInput(SurfaceInputOpen) returns (stream Empty);
+  // Integrated host-owned terminals (WS-06, §9.5, §11.3).
+  // @op terminal.list
+  rpc TerminalList(TerminalListRequest) returns (TerminalListResponse);
+  // @op terminal.open ordered
+  rpc TerminalOpen(TerminalOpenRequest) returns (TerminalOpenResponse);
+  // @op terminal.close ordered
+  rpc TerminalClose(TerminalCloseRequest) returns (Empty);
+  // @op terminal.resize ordered
+  rpc TerminalResize(TerminalResizeRequest) returns (Empty);
+  // Bidirectional credit-controlled byte stream: host sends TerminalOutput, client sends TerminalInput.
+  // @op terminal.attach bytes input=TerminalInput
+  rpc TerminalAttach(TerminalAttachRequest) returns (stream TerminalOutput);
+  // Host-owned scheduled & recurring tasks.
+  // @op schedule.list
+  rpc ScheduleList(ScheduleListRequest) returns (ScheduleListResponse);
+  // @op schedule.create mutating
+  rpc ScheduleCreate(ScheduleCreateRequest) returns (ScheduledTaskResponse);
+  // @op schedule.update mutating
+  rpc ScheduleUpdate(ScheduleUpdateRequest) returns (ScheduledTaskResponse);
+  // @op schedule.delete mutating
+  rpc ScheduleDelete(ScheduleDeleteRequest) returns (Empty);
+  // @op schedule.run mutating
+  rpc ScheduleRun(ScheduleRunRequest) returns (ScheduleRunResponse);
+  // @op schedule.subscribe subscription
+  rpc ScheduleSubscribe(ScheduleSubscribeRequest) returns (stream veil.vp.v1.ScheduleUpdate);
+  // Team: long-lived members and the chats they speak in (MA-50).
+  // @op team.subscribe subscription
+  rpc TeamSubscribe(TeamSubscribeRequest) returns (stream TeamUpdate);
+  // @op team.createPresets mutating
+  rpc TeamCreatePresets(TeamPresetMembers) returns (TeamPresetMembers);
+  // @op member.put mutating
+  rpc MemberPut(MemberPutRequest) returns (MemberResponse);
+  // @op member.delete mutating
+  rpc MemberDelete(MemberDeleteRequest) returns (Empty);
+  // @op chat.create mutating
+  rpc ChatCreate(ChatCreateRequest) returns (ChatResponse);
+  // @op chat.update mutating
+  rpc ChatUpdate(ChatUpdateRequest) returns (ChatResponse);
+  // @op chat.reset mutating
+  rpc ChatReset(ChatResetRequest) returns (Empty);
+  // @op chat.delete mutating
+  rpc ChatDelete(ChatDeleteRequest) returns (Empty);
+  // @op memory.get
+  rpc MemoryGet(MemoryGetRequest) returns (MemoryResponse);
+  // @op memory.put mutating
+  rpc MemoryPut(MemoryPutRequest) returns (MemoryResponse);
+  // @op memory.revert mutating
+  rpc MemoryRevert(MemoryRevertRequest) returns (MemoryResponse);
+  // @op proposal.answer mutating
+  rpc ProposalAnswer(ProposalAnswerRequest) returns (ProposalAnswerResponse);
+  // @op rule.put mutating
+  rpc RulePut(RulePutRequest) returns (RuleResponse);
+  // @op rule.delete mutating
+  rpc RuleDelete(RuleDeleteRequest) returns (Empty);
+  // @op rule.run mutating
+  rpc RuleRun(RuleRunRequest) returns (RuleResponse);
+}

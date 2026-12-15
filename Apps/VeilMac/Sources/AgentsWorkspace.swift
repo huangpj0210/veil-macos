@@ -9,7 +9,8 @@ enum AgentInspectorTab: String, CaseIterable, Identifiable {
     case config
     case models
     case isolation
-    case resources
+    case skills
+    case mcp
 
     var id: String { rawValue }
 
@@ -18,7 +19,8 @@ enum AgentInspectorTab: String, CaseIterable, Identifiable {
         case .config: "agents.tab.config"
         case .models: "agents.tab.models"
         case .isolation: "agents.tab.isolation"
-        case .resources: "agents.tab.resources"
+        case .skills: "library.skills"
+        case .mcp: "library.mcp"
         }
     }
 }
@@ -183,15 +185,15 @@ struct AgentsEngineList: View {
                 : String(localized: "agents.state.unsupported.installed")
         }
         if primary.state == .notInstalled { return VeilLabels.provider(.notInstalled) }
-        if primary.state == .updateAvailable, !primary.availableVersion.isEmpty {
-            return String(localized: "agents.version_arrow \(primary.version) \(primary.availableVersion)")
+        if !primary.availableVersion.isEmpty {
+            return String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.availableVersion)")
         }
         if group.unloggedInCount > 0 {
             if group.accounts.count == 1 { return VeilLabels.providerState(primary) }
             return String(localized: "agents.engine.unlogged \(group.unloggedInCount)")
         }
-        if !primary.version.isEmpty {
-            return String(localized: "agents.version \(primary.version)")
+        if !primary.updateFromVersion.isEmpty {
+            return String(localized: "agents.version \(primary.updateFromVersion)")
         }
         return VeilLabels.provider(primary.state)
     }
@@ -235,6 +237,7 @@ struct AgentEngineWorkspace: View {
     @Binding var selectedAccountID: String?
     @Binding var activeTab: AgentInspectorTab
     let onAddAccount: (String) -> Void
+    let onUpdate: (VPProviderInstance) -> Void
     let onRefreshInstance: (String) -> Void
     let onOpenSetupPlan: (VPProviderInstance) -> Void
 
@@ -261,7 +264,11 @@ struct AgentEngineWorkspace: View {
                     setup: host.setupStore(for: group.primary.id),
                     onRefresh: { onRefreshInstance(group.primary.id) },
                     onDiagnostics: { showDiagnostics = true },
-                    onPrimarySetup: { onOpenSetupPlan(group.primary) },
+                    onPrimarySetup: {
+                        if group.primary.state == .notLoggedIn && !group.primary.availableVersion.isEmpty {
+                            onUpdate(group.primary)
+                        } else { onOpenSetupPlan(group.primary) }
+                    },
                     onShowOutput: { showSetupOutputFor = SetupOutputTarget(provider: group.primary) }
                 )
 

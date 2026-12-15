@@ -257,26 +257,7 @@ final class ZCodeEvents: Sendable {
                 break
             }
         case "turn.completed":
-            let accepted = state.withLock { state -> (Bool, [(id: String, kind: ItemKind)]) in
-                if let turn {
-                    if state.ignoredTurnIDs.remove(turn) != nil { return (false, []) }
-                    if let active = state.activeTurnID, turn != active { return (false, []) }
-                }
-                state.activeTurnID = nil
-                let open = state.openItems
-                state.text.removeAll()
-                state.openItems.removeAll()
-                state.tools.removeAll()
-                state.startedItems.removeAll()
-                state.completedTools.removeAll()
-                state.children.pruneCompleted()
-                return (true, open)
-            }
-            guard accepted.0 else { return }
-            let dangling = accepted.1
-            for item in dangling {
-                emit(.itemCompleted(AgentItem(nativeID: item.id, kind: item.kind, status: .completed)), turn: turn)
-            }
+            guard finishTurn(turn, itemStatus: .completed, deliver: deliver) else { return }
             if let usage = ZCodeMapping.usage(payload?["usage"]) { emit(.usageUpdated(usage), turn: turn) }
             let outcome: TurnOutcome
             let resultType = payload?["resultType"]?.string
@@ -287,33 +268,18 @@ final class ZCodeEvents: Sendable {
                 outcome = .interrupted
             default:
                 let error = ZCodeMapping.failure(payload?["error"], instance: instance, model: model, fallbackReason: resultType)
-                outcome = error.code == VPErrorCode.providerRateLimited ? .limited(resetAt: nil) : .failed(error)
+                let resetAt = error.code == VPErrorCode.providerRateLimited
+                    ? RateLimitResetParser.parseResetAt(from: payload?["error"]?["message"]?.string)
+                    : nil
+                outcome = error.code == VPErrorCode.providerRateLimited ? .limited(resetAt: resetAt) : .failed(error)
             }
             emit(.turnCompleted(outcome), turn: turn)
         case "turn.failed":
-            let accepted = state.withLock { state -> (Bool, [(id: String, kind: ItemKind)]) in
-                if let turn {
-                    if state.ignoredTurnIDs.remove(turn) != nil { return (false, []) }
-                    if let active = state.activeTurnID, turn != active { return (false, []) }
-                }
-                state.activeTurnID = nil
-                let open = state.openItems
-                state.text.removeAll()
-                state.openItems.removeAll()
-                state.tools.removeAll()
-                state.startedItems.removeAll()
-                state.completedTools.removeAll()
-                state.children.pruneCompleted()
-                return (true, open)
-            }
-            guard accepted.0 else { return }
-            let dangling = accepted.1
-            for item in dangling {
-                emit(.itemCompleted(AgentItem(nativeID: item.id, kind: item.kind, status: .failed)), turn: turn)
-            }
+            guard finishTurn(turn, itemStatus: .failed, deliver: deliver) else { return }
             let error = ZCodeMapping.failure(payload?["error"], instance: instance, model: model)
             if error.code == VPErrorCode.providerRateLimited {
-                emit(.turnCompleted(.limited(resetAt: nil)), turn: turn)
+                let resetAt = RateLimitResetParser.parseResetAt(from: payload?["error"]?["message"]?.string)
+                emit(.turnCompleted(.limited(resetAt: resetAt)), turn: turn)
             } else {
                 emit(.turnCompleted(.failed(error)), turn: turn)
             }
@@ -322,5 +288,28 @@ final class ZCodeEvents: Sendable {
             // steer lifecycle and everything else has no consumer in Veil yet.
             break
         }
+    }
+
+    private func finishTurn(_ turn: String?, itemStatus: ItemStatus, deliver: (SessionEvent) -> Void) -> Bool {
+        let accepted = state.withLock { state -> (Bool, [(id: String, kind: ItemKind)]) in
+            if let turn {
+                if state.ignoredTurnIDs.remove(turn) != nil { return (false, []) }
+                if let active = state.activeTurnID, turn != active { return (false, []) }
+            }
+            state.activeTurnID = nil
+            let open = state.openItems
+            state.text.removeAll()
+            state.openItems.removeAll()
+            state.tools.removeAll()
+            state.startedItems.removeAll()
+            state.completedTools.removeAll()
+            state.children.pruneCompleted()
+            return (true, open)
+        }
+        guard accepted.0 else { return false }
+        for item in accepted.1 {
+            deliver(SessionEvent(.itemCompleted(AgentItem(nativeID: item.id, kind: item.kind, status: itemStatus)), nativeTurnID: turn))
+        }
+        return true
     }
 }

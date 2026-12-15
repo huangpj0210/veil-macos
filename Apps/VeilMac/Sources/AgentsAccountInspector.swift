@@ -19,18 +19,25 @@ struct AgentAccountInspector: View {
     @State var modelQuery = ""
     @State var modelProviderFilter = ""
     @State var refreshingCatalog = false
-    @State private var liveUsage: VPProviderUsageResponse?
-    @State private var loadingUsage = false
-    @State private var usageError: String?
-    @State private var usageTask: Task<Void, Never>?
-    @State private var usageTargetID = ""
     @State private var showAPIKeySheet = false
+    @State private var showCloudAuthSheet = false
 
     var environment: VPAgentEnvironment? {
         host.agentLibrary.catalog.environments.first { $0.instanceID == provider.id }
     }
 
     var isSynthetic: Bool { provider.isSynthetic }
+    private var usageRecord: UsageRecord? { host.usage.record(for: provider) }
+    private var liveUsage: VPProviderUsageResponse? { usageRecord?.response }
+    private var loadingUsage: Bool { usageRecord?.loading == true }
+    private var usageError: String? { usageRecord?.failure?.localizedMessage }
+    private var pendingUsageLabel: LocalizedStringKey {
+        switch host.connection {
+        case .connecting: "host.connecting"
+        case .connected: "usage.loading"
+        case .unreachable: "settings.host_offline.title"
+        }
+    }
     private var setup: SetupStore { host.setupStore(for: provider.id) }
     private var setupOutcome: VPSetupFlow? {
         setup.flow.flatMap { [.failed, .cancelled].contains($0.phase) ? $0 : nil }
@@ -50,19 +57,12 @@ struct AgentAccountInspector: View {
         .sheet(isPresented: $showAPIKeySheet) {
             APIKeySheet(provider: provider).environment(host)
         }
+        .sheet(isPresented: $showCloudAuthSheet) {
+            CloudAuthSheet(provider: provider).environment(host)
+        }
         .task(id: provider.id) {
             modelQuery = ""
             modelProviderFilter = ""
-            if provider.isReady && provider.capabilities.accountUsage && host.connection == .connected {
-                startUsageFetch(for: provider.id)
-            } else {
-                usageTask?.cancel()
-                usageTask = nil
-                usageTargetID = provider.id
-                liveUsage = nil
-                usageError = nil
-                loadingUsage = false
-            }
         }
     }
 
@@ -94,7 +94,7 @@ struct AgentAccountInspector: View {
                     Button(action: {
                         onRefresh()
                         if provider.isReady && provider.capabilities.accountUsage {
-                            startUsageFetch(for: provider.id)
+                            host.usage.refresh(provider: provider)
                         }
                     }) {
                         HStack(spacing: 4) {
@@ -153,8 +153,10 @@ struct AgentAccountInspector: View {
             modelsTab
         case .isolation:
             isolationTab
-        case .resources:
-            resourcesTab
+        case .skills:
+            resourcesTab(.skills)
+        case .mcp:
+            resourcesTab(.mcp)
         }
     }
 
@@ -189,6 +191,7 @@ struct AgentAccountInspector: View {
                     if provider.capabilities.accountUsage || provider.hasAccount || liveUsage != nil {
                         usageCard
                     }
+                    AgentsSwitchPolicyCard(provider: provider)
                 }
             }
         } else {
@@ -208,6 +211,9 @@ struct AgentAccountInspector: View {
                         if !provider.capabilities.apiKeyEnvVar.isEmpty {
                             apiKeyAuthCard
                         }
+                        if !provider.capabilities.cloudProviders.isEmpty {
+                            cloudAuthCard
+                        }
                     }
                 }
                 if provider.state != .notLoggedIn && provider.state != .loggingIn {
@@ -216,6 +222,7 @@ struct AgentAccountInspector: View {
                     if provider.capabilities.accountUsage || provider.hasAccount || liveUsage != nil {
                         usageCard
                     }
+                    AgentsSwitchPolicyCard(provider: provider)
                 }
             }
         }
@@ -242,8 +249,8 @@ struct AgentAccountInspector: View {
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) {
-                if (provider.state == .loggingIn || flow.action == .login), let link = setup.link {
-                    Button("agents.continue_in_browser") { NSWorkspace.shared.open(link) }
+                if (provider.state == .loggingIn || flow.action == .login), setup.link != nil {
+                    Button("agents.continue_in_browser") { setup.openLogin() }
                         .buttonStyle(SecondaryCapsuleStyle())
                 }
                 if setup.hasOutput {
@@ -296,6 +303,10 @@ struct AgentAccountInspector: View {
                     Button("agents.apikey.use") { showAPIKeySheet = true }
                         .buttonStyle(SecondaryCapsuleStyle())
                 }
+                if !provider.capabilities.cloudProviders.isEmpty {
+                    Button("agents.cloud.use") { showCloudAuthSheet = true }
+                        .buttonStyle(SecondaryCapsuleStyle())
+                }
                 if !provider.capabilities.accountLoginTargets.isEmpty {
                     Menu("setup.action.log_in") {
                         AccountLoginButtons(provider: provider)
@@ -320,12 +331,14 @@ struct AgentAccountInspector: View {
                     Text("agents.apikey.section")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(VeilTheme.primaryText)
-                    Text(verbatim: provider.capabilities.apiKeyEnvVar)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(VeilTheme.surface, in: Capsule())
+                    if provider.authMode == .apiKey {
+                        Text(verbatim: provider.capabilities.apiKeyEnvVar)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(VeilTheme.surface, in: Capsule())
+                    }
                 }
                 Text(provider.authMode == .apiKey ? "agents.apikey.mode.apikey" : "agents.apikey.mode.vendor")
                     .font(.system(size: 12))
@@ -334,6 +347,38 @@ struct AgentAccountInspector: View {
             Spacer(minLength: 12)
             Button(provider.authMode == .apiKey ? "agents.apikey.manage" : "agents.apikey.use") {
                 showAPIKeySheet = true
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+            .disabled(host.connection != .connected)
+        }
+        .padding(14)
+        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+    }
+
+    private var cloudAuthCard: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("agents.cloud.section")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(VeilTheme.primaryText)
+                    if provider.authMode == .cloudProvider, !provider.cloudProvider.isEmpty {
+                        Text(verbatim: provider.cloudProvider)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(VeilTheme.surface, in: Capsule())
+                    }
+                }
+                Text(provider.authMode == .cloudProvider ? "agents.cloud.mode.active" : "agents.cloud.mode.inactive")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.secondaryText)
+            }
+            Spacer(minLength: 12)
+            Button(provider.authMode == .cloudProvider ? "agents.cloud.manage" : "agents.cloud.use") {
+                showCloudAuthSheet = true
             }
             .buttonStyle(SecondaryCapsuleStyle())
             .disabled(host.connection != .connected)
@@ -444,6 +489,9 @@ struct AgentAccountInspector: View {
                 .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
 
+                if provider.capabilities.nativeCompactWindow {
+                    NativeCompactionSetting(provider: provider).id(provider.id)
+                }
                 if !efforts.isEmpty || !tiers.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         if !efforts.isEmpty {
@@ -634,6 +682,12 @@ struct AgentAccountInspector: View {
                     .disabled(!supported)
                 }
             }
+            if supportedModes.contains(.supervised) {
+                Text("composer.mode.supervised.notice")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -663,7 +717,7 @@ struct AgentAccountInspector: View {
                 }
                 if provider.capabilities.accountUsage && provider.isReady {
                     Button {
-                        startUsageFetch(for: provider.id)
+                        host.usage.refresh(provider: provider)
                     } label: {
                         HStack(spacing: 4) {
                             if loadingUsage { ProgressView().controlSize(.mini) }
@@ -680,11 +734,19 @@ struct AgentAccountInspector: View {
             }
             if let usageError {
                 Text(verbatim: usageError).font(.system(size: 12)).foregroundStyle(VeilTheme.warning)
+            } else if provider.canQueryUsage && liveUsage == nil {
+                Text(pendingUsageLabel).font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
             } else if account.usage.isEmpty && !account.hasCredits {
                 Text("usage.unavailable").font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
             } else {
                 ForEach(Array(account.usage.enumerated()), id: \.offset) { _, window in
                     CompactQuotaBar(window: window)
+                }
+                if UsageMetrics.showsFreeModelQuotaHint(account: account) {
+                    Text("agents.account.free_model_quota_hint")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -719,41 +781,6 @@ struct AgentAccountInspector: View {
         Task {
             defer { refreshingCatalog = false }
             await host.refreshModelCatalog(instance: provider.id)
-        }
-    }
-
-    func startUsageFetch(for targetID: String) {
-        usageTask?.cancel()
-        if usageTargetID != targetID {
-            liveUsage = nil
-        }
-        usageTargetID = targetID
-        usageError = nil
-        loadingUsage = true
-        usageTask = Task {
-            await fetchUsage(for: targetID)
-        }
-    }
-
-    func fetchUsage(for targetID: String) async {
-        defer {
-            if usageTargetID == targetID && !Task.isCancelled {
-                loadingUsage = false
-            }
-        }
-        do {
-            let response: VPProviderUsageResponse = try await host.request(
-                .providerUsage,
-                VPProviderUsageRequest.with { $0.instanceID = targetID }
-            )
-            guard !Task.isCancelled, usageTargetID == targetID else { return }
-            liveUsage = response
-        } catch let error as VPRemoteError {
-            guard !Task.isCancelled, usageTargetID == targetID else { return }
-            usageError = ErrorText.describe(error.error)
-        } catch {
-            guard !Task.isCancelled, usageTargetID == targetID else { return }
-            usageError = String(localized: "usage.failed")
         }
     }
 

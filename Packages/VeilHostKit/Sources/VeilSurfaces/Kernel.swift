@@ -44,13 +44,13 @@ public struct KernelVideoFrame: Sendable {
 
 /// Callbacks from the kernel's reader. They run on the reader task and must not block.
 public struct KernelHandlers: Sendable {
-    public var event: @Sendable (JSON) -> Void
-    public var devtools: @Sendable (Int, Data) -> Void
-    public var video: @Sendable (KernelVideoFrame) -> Void
-    public var exited: @Sendable (Int32) -> Void
+    public var event: @Sendable (JSON, ProcessStamp) -> Void
+    public var devtools: @Sendable (Int, Data, ProcessStamp) -> Void
+    public var video: @Sendable (KernelVideoFrame, ProcessStamp) -> Void
+    public var exited: @Sendable (Int32, ProcessStamp) -> Void
 
-    public init(event: @escaping @Sendable (JSON) -> Void, devtools: @escaping @Sendable (Int, Data) -> Void,
-                video: @escaping @Sendable (KernelVideoFrame) -> Void, exited: @escaping @Sendable (Int32) -> Void) {
+    public init(event: @escaping @Sendable (JSON, ProcessStamp) -> Void, devtools: @escaping @Sendable (Int, Data, ProcessStamp) -> Void,
+                video: @escaping @Sendable (KernelVideoFrame, ProcessStamp) -> Void, exited: @escaping @Sendable (Int32, ProcessStamp) -> Void) {
         self.event = event
         self.devtools = devtools
         self.video = video
@@ -154,16 +154,16 @@ public final class BrowserKernel: Sendable {
                         case .kernelEvent:
                             guard let event = try? JSON.parse(payload) else { continue }
                             if event["ev"]?.string == "ready" { settle(.success(event)) }
-                            handlers.event(event)
+                            handlers.event(event, process.stamp)
                         case .kernelDevTools:
                             guard payload.count > 4 else { continue }
-                            handlers.devtools(payload.readU32(at: 0), payload.subdata(in: (payload.startIndex + 4)..<payload.endIndex))
+                            handlers.devtools(payload.readU32(at: 0), payload.subdata(in: (payload.startIndex + 4)..<payload.endIndex), process.stamp)
                         case .kernelVideo:
                             guard payload.count >= 21 else { continue }
                             let start = payload.startIndex
                             handlers.video(KernelVideoFrame(page: payload.readU32(at: 0), ptsMicros: payload.readI64(at: 4), flags: payload[start + 12],
                                                             width: payload.readU32(at: 13), height: payload.readU32(at: 17),
-                                                            payload: payload.subdata(in: (start + 21)..<payload.endIndex)))
+                                                            payload: payload.subdata(in: (start + 21)..<payload.endIndex)), process.stamp)
                         default:
                             continue
                         }
@@ -175,7 +175,7 @@ public final class BrowserKernel: Sendable {
             }
             let status = await process.wait()
             settle(.failure(.exitedBeforeReady(status)))
-            handlers.exited(status)
+            handlers.exited(status, process.stamp)
         }
 
         let timeout = Task.detached {

@@ -10,7 +10,7 @@ public enum Handoff {
     public static let defaultBudgetTokens = 16_000
     static let messageLimit = 6_000
     static let requestLimit = 4_000
-    static let commandLimit = 12
+    static let resultLimit = 12
     static let fileLimit = 30
 
     public struct Entry: Sendable, Equatable {
@@ -29,19 +29,27 @@ public enum Handoff {
         public var originalRequest: String?
         /// Unseen items, oldest first.
         public var entries: [Entry]
-        /// Which agent ran each turn, to attribute replies.
+        /// Which agent ran each turn, to attribute replies. In a team
+        /// conversation it is the current name of the member who spoke (MA-50).
         public var turnDrivers: [TurnID: String]
+        /// A team conversation: the user's messages name the member they
+        /// were for, and there is no request to carry over.
+        public var team: Bool
+        /// Why each team turn started (MA-56): a rule's message is not the user's.
+        public var turnCauses: [TurnID: TurnCause.Kind]
         public var branch: String?
         public var changeStats: ChangeStats
         /// Unseen items older than `entries` that were not read at all.
         public var unread: Int
 
         public init(spec: HandoffSpec, originalRequest: String? = nil, entries: [Entry], turnDrivers: [TurnID: String] = [:], branch: String? = nil,
-                    changeStats: ChangeStats = ChangeStats(), unread: Int = 0) {
+                    changeStats: ChangeStats = ChangeStats(), unread: Int = 0, team: Bool = false, turnCauses: [TurnID: TurnCause.Kind] = [:]) {
             self.spec = spec
             self.originalRequest = originalRequest
             self.entries = entries
             self.turnDrivers = turnDrivers
+            self.team = team
+            self.turnCauses = turnCauses
             self.branch = branch
             self.changeStats = changeStats
             self.unread = unread
@@ -65,9 +73,16 @@ public enum Handoff {
             return true
         }
 
-        let intro = spec.resumed
-            ? "You worked on this thread earlier. The following entries cover what you missed."
-            : "Here is the previous history of this thread and its workspace."
+        let intro: String
+        if material.team {
+            intro = spec.resumed
+                ? "You took part in this conversation earlier. The following entries cover what you missed while you were away."
+                : "The following entries are the conversation so far, between the user and the members of this team."
+        } else {
+            intro = spec.resumed
+                ? "You worked on this thread earlier. The following entries cover what you missed."
+                : "Here is the previous history of this thread and its workspace."
+        }
         _ = take(intro + " It is background, not a request: act on the user's message that follows this block.")
 
         // 1. The original request.
@@ -89,7 +104,9 @@ public enum Handoff {
         // 3. Workspace state, without diff bodies.
         var files: [String] = []
         var seen: Set<String> = []
-        for entry in material.entries.reversed() {
+        // A tool can report its intended paths before approval. Only a completed
+        // change can supersede an earlier successful change to the same path.
+        for entry in material.entries.reversed() where entry.item.status == .completed {
             for change in entry.item.fileChanges ?? [] where seen.insert(change.path).inserted {
                 files.append("- \(change.kind.rawValue) \(neutralizeDelimiters(change.path))")
             }
@@ -106,29 +123,39 @@ public enum Handoff {
         if !workspace.isEmpty, take((["## Workspace"] + workspace).joined(separator: "\n")) {} else { files = [] }
 
         // 4. Recent messages, newest first into the budget, shown oldest first.
-        let messages = material.entries.filter {
-            [.userMessage, .assistantMessage].contains($0.item.kind)
-                && !($0.item.kind == .userMessage && $0.item.status == .interrupted)
-                && !$0.text.isEmpty
-        }
-        let commands = material.entries.filter { $0.item.kind == .command || $0.item.kind == .error }.suffix(commandLimit)
-        let reserve = 600 + commands.count * 160
-        var lines: [String] = []
-        for entry in messages.reversed() {
-            let speaker = entry.item.kind == .userMessage ? "User" : "Agent (\(entry.item.turnID.flatMap { material.turnDrivers[$0] } ?? spec.fromDriver))"
+        // A team conversation also says what happened between members (MA-53).
+        let messages = material.entries.compactMap { entry -> String? in
+            let actor = entry.item.turnID.flatMap { material.turnDrivers[$0] }
+            if material.team {
+                return TeamCatchUp.line(entry, member: actor, cause: entry.item.turnID.flatMap { material.turnCauses[$0] },
+                                        fallback: spec.fromDriver, limit: messageLimit)
+            }
+            guard [.userMessage, .assistantMessage].contains(entry.item.kind), !entry.text.isEmpty,
+                  !(entry.item.kind == .userMessage && entry.item.status == .interrupted) else { return nil }
+            let speaker = entry.item.kind == .userMessage ? "User" : "Agent (\(actor ?? spec.fromDriver))"
             let note = entry.item.status == .interrupted ? " (interrupted)" : ""
-            let line = "\(speaker)\(note): \(neutralizeDelimiters(clip(entry.text, messageLimit)))"
+            return "\(speaker)\(note): \(neutralizeDelimiters(clip(entry.text, messageLimit)))"
+        }
+        let recentResults = material.entries.filter {
+            $0.item.kind == .error || ($0.item.kind == .command && $0.item.command != nil)
+        }.suffix(resultLimit)
+        let reserve = 600 + recentResults.count * 160
+        var lines: [String] = []
+        for line in messages.reversed() {
             guard line.count + 2 <= budget - reserve else { break }
             budget -= line.count + 2
             lines.insert(line, at: 0)
         }
         if !lines.isEmpty { sections.append((["## Conversation (oldest first)"] + lines).joined(separator: "\n\n")) }
 
-        // 5. Key results: commands with their exit codes, and errors.
+        // 5. Commands and standalone errors share the same chronological
+        // window, but the handoff manifest counts each kind separately.
         var results: [String] = []
-        for entry in commands {
+        var errorCount = 0
+        for entry in recentResults {
             if entry.item.kind == .error {
-                results.append("- error: \(entry.item.error?.code ?? "unknown")")
+                errorCount += 1
+                results.append("- error: \(neutralizeDelimiters(entry.item.error?.code ?? "unknown"))")
             } else if let command = entry.item.command {
                 let outcome = switch entry.item.status {
                 case .declined: "declined by the user"
@@ -138,8 +165,13 @@ public enum Handoff {
                 results.append("- `\(neutralizeDelimiters(clip(command.command, 200)))` → \(outcome)")
             }
         }
-        var carriedCommands = 0
-        if !results.isEmpty, take((["## Recent commands"] + results).joined(separator: "\n")) { carriedCommands = results.count }
+        let commandCount = results.count - errorCount
+        let heading = switch (commandCount, errorCount) {
+        case (_, 0): "## Recent commands"
+        case (0, _): "## Recent errors"
+        default: "## Recent commands and errors"
+        }
+        let carriedResults = !results.isEmpty && take(([heading] + results).joined(separator: "\n"))
 
         // 6. What was left out.
         let omitted = messages.count - lines.count + material.unread
@@ -150,7 +182,8 @@ public enum Handoff {
             + sections.joined(separator: "\n\n") + "\n</veil_handoff>"
         let manifest = [
             "mode": mode, "request": carriedRequest ? "1" : "0", "plan": carriedPlan ? "1" : "0", "messages": String(lines.count),
-            "commands": String(carriedCommands), "files": String(min(files.count, fileLimit)), "omitted": String(max(omitted, 0)),
+            "commands": String(carriedResults ? commandCount : 0), "errors": String(carriedResults ? errorCount : 0),
+            "files": String(min(files.count, fileLimit)), "omitted": String(max(omitted, 0)),
             "tokens": String((text.count + 3) / 4),
         ]
         return Result(text: text, manifest: manifest)

@@ -12,7 +12,7 @@ struct AgentEnvironment: Sendable {
     let base: @Sendable () -> [String: String]
 
     func root(_ id: InstanceID) -> URL {
-        data.appendingPathComponent("agents/\(id.rawValue)", isDirectory: true)
+        data.appendingPathComponent(DataDirectory.agents, isDirectory: true).appendingPathComponent(id.rawValue, isDirectory: true)
     }
 
     func home(_ id: InstanceID) -> URL {
@@ -26,7 +26,7 @@ struct AgentEnvironment: Sendable {
 
     func remove(_ id: InstanceID) {
         let fm = FileManager.default
-        let agents = data.appendingPathComponent("agents", isDirectory: true)
+        let agents = data.appendingPathComponent(DataDirectory.agents, isDirectory: true)
         if agents.resolvingSymlinksInPath().standardizedFileURL.path == agents.standardizedFileURL.path {
             let instanceRoot = root(id)
             if fm.fileExists(atPath: instanceRoot.path) { try? fm.removeItem(at: instanceRoot) }

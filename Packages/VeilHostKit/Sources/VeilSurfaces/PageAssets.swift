@@ -189,7 +189,7 @@ extension BrowserService {
     }
 
     private func collectAssets(live: LivePage) async throws -> PageAssetInventory {
-        guard let main = live.driver.mainFrame else { throw StepFailure("page_unresponsive") }
+        guard let main = await committedMainFrame(live) else { throw StepFailure("page_unresponsive") }
         let raw = try await live.driver.helper("collectPageAssets", frame: main.id, [])
         let pageURL = raw["pageUrl"]?.string ?? live.driver.url
         let assets: [PageAssetInventory.Asset] = (raw["assets"]?.array ?? []).enumerated().map { index, item in

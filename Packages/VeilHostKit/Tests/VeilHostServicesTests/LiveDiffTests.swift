@@ -5,6 +5,7 @@ import VeilClientRuntime
 import VeilEngine
 import VeilProtocol
 import VeilProviders
+import VeilWorkspace
 @testable import VeilHostServices
 
 private final class MutatingCommandSession: ProviderSession, @unchecked Sendable {
@@ -130,6 +131,29 @@ private final class MutatingCommandDriver: ProviderDriver, @unchecked Sendable {
 }
 
 @Suite struct LiveDiffTests {
+    @Test func delayedReadOnlyScanPreservesLaterEditsAndAdditionsForTheNextWindow() async throws {
+        let fixture = Fixture()
+        let root = try await fixture.repository()
+        let service = WorkspaceService(git: GitClient(environment: ProcessInfo.processInfo.environment))
+        let key = "existing.swift"
+        try "before".write(toFile: root + "/" + key, atomically: true, encoding: .utf8)
+        let original = try await service.worktreeFingerprints(workspace: root)
+        var scan = original
+        let cutoff = Date(timeIntervalSince1970: 1_800_000_000)
+        var unrelated = try #require(original[key])
+        unrelated.mtimeSec = 1_799_999_999
+        var later = unrelated
+        later.mtimeSec = 1_800_000_000
+        later.mtimeNsec = 50_000_000
+        scan["external.swift"] = unrelated
+        scan[key] = later
+        scan["generated.swift"] = later
+        let baseline = LiveChangeStatsTracker.baseline(scan, previous: original, through: cutoff)
+        #expect(baseline["external.swift"] == unrelated)
+        #expect(baseline[key] == original[key])
+        #expect(baseline["generated.swift"] == nil)
+    }
+
     @Test func runningTurnUpdatesLiveChangeStatsAndLiveThreadDiff() async throws {
         let fixture = Fixture()
         let repo = try await fixture.repository()
@@ -184,8 +208,10 @@ private final class MutatingCommandDriver: ProviderDriver, @unchecked Sendable {
         // the active-turn poll must pick it up automatically.
         try "extra line\n".write(toFile: thread1.workspacePath + "/notes/shell.txt", atomically: true, encoding: .utf8)
         let resumed2 = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: live1.cursor)
+        // An atomic write briefly exposes its empty temporary file before the
+        // rename. Wait for the complete two-file result, not just its count.
         let live2 = try await follow(resumed2.items, into: live1, timeout: .seconds(10), apply: apply, until: { model in
-            model.thread?.changeStats.files == 2
+            model.thread?.changeStats.files == 2 && model.thread?.changeStats.additions == 3
         })
         let thread2 = try #require(live2.thread)
         #expect(thread2.changeStats.additions == 3)
@@ -210,7 +236,7 @@ private final class MutatingCommandDriver: ProviderDriver, @unchecked Sendable {
         })
         let resumed3 = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: live2.cursor)
         let settled = try await follow(resumed3.items, into: live2, timeout: .seconds(10), apply: apply, until: { model in
-            model.thread?.status == .needsReview && model.turns.values.first?.hasChangeStats == true
+            model.thread?.status == .idle && model.turns.values.first?.hasChangeStats == true
         })
 
         // Post-settlement edits on disk must not leak into settled `.thread` diff.
@@ -313,10 +339,10 @@ private final class MutatingCommandDriver: ProviderDriver, @unchecked Sendable {
         let resA = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = threadA.threadID }, resume: pausedA.cursor)
         let resB = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = threadB.threadID }, resume: pausedB.cursor)
         let settledA = try await follow(resA.items, into: pausedA, timeout: .seconds(10), apply: apply, until: {
-            $0.thread?.status == .needsReview && $0.turns.values.first?.hasChangeStats == true
+            $0.thread?.status == .idle && $0.turns.values.first?.hasChangeStats == true
         })
         let settledB = try await follow(resB.items, into: pausedB, timeout: .seconds(10), apply: apply, until: {
-            $0.thread?.status == .needsReview && $0.turns.values.first?.hasChangeStats == true
+            $0.thread?.status == .idle && $0.turns.values.first?.hasChangeStats == true
         })
 
         #expect(settledA.thread?.changeStats.files == 1)
@@ -375,7 +401,7 @@ private final class MutatingCommandDriver: ProviderDriver, @unchecked Sendable {
         })
         let resumed = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: paused.cursor)
         let settled = try await follow(resumed.items, into: paused, timeout: .seconds(10), apply: apply, until: {
-            $0.thread?.status == .needsReview && $0.turns.values.first?.hasChangeStats == true
+            $0.thread?.status == .idle && $0.turns.values.first?.hasChangeStats == true
         })
         #expect(settled.thread?.changeStats.files == 1)
         #expect(settled.thread?.changeStats.additions == 1)

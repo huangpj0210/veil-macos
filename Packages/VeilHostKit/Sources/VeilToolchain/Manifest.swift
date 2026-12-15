@@ -84,7 +84,7 @@ public enum ProviderManifest {
                       minimumVersion: "1.5.0", recommendedVersion: nil,
                       knownBadVersions: [], installCommand: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                       installDomains: ["antigravity.google"], updateCommand: "agy update", updateDomains: ["antigravity.google"],
-                      loginCommand: "agy acp --login", documentID: "agents.antigravity"),
+                      homebrewUpdateCommand: "brew upgrade --cask antigravity-cli", loginCommand: "agy acp --login", documentID: "agents.antigravity"),
         ManifestEntry(driver: "kiro", executable: "kiro-cli", defaultDirectories: ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"],
                       minimumVersion: "3.0.0", recommendedVersion: "3.10.0",
                       knownBadVersions: [], installCommand: "curl -fsSL https://cli.kiro.dev/install | bash", installDomains: ["cli.kiro.dev"],
@@ -93,7 +93,7 @@ public enum ProviderManifest {
         ManifestEntry(driver: "grok", executable: "grok", defaultDirectories: ["~/.grok/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"],
                       minimumVersion: "1.0.0",
                       recommendedVersion: nil, knownBadVersions: [], installCommand: "curl -fsSL https://x.ai/cli/install.sh | bash",
-                      installDomains: ["x.ai"], updateCommand: "grok update", updateDomains: ["x.ai"], loginCommand: "grok --no-auto-update login",
+                      installDomains: ["x.ai"], updateCommand: "grok update", updateDomains: ["x.ai"], homebrewUpdateCommand: "brew upgrade --cask grok-build", loginCommand: "grok --no-auto-update login",
                       documentID: "agents.grok", versionArguments: ["--no-auto-update", "--version"], configureArguments: ["--no-auto-update"]),
         /// ZCode ships its CLI inside the desktop app bundle; there is no bare
         /// `zcode` on PATH (the driver resolves ZCode.app itself). The Homebrew
@@ -115,7 +115,7 @@ public enum ProviderManifest {
         ManifestEntry(driver: "kimi", executable: "kimi", defaultDirectories: ["~/.kimi-code/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"],
                       minimumVersion: "2.9.0", recommendedVersion: "2.9.1", knownBadVersions: [],
                       installCommand: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
-                      installDomains: ["code.kimi.com", "code.kimi.ai"], updateCommand: "kimi upgrade",
+                      installDomains: ["code.kimi.com", "code.kimi.ai"], updateCommand: "kimi upgrade --yes",
                       updateDomains: ["code.kimi.com", "code.kimi.ai"], homebrewUpdateCommand: "brew upgrade kimi-code",
                       npmPackage: "@moonshot-ai/kimi-code", loginCommand: "kimi login", documentID: "agents.kimi",
                       loginVariants: ["mainland-cn": "kimi login --region mainland-cn", "global": "kimi login --region global"],
@@ -124,7 +124,7 @@ public enum ProviderManifest {
                       minimumVersion: "1.7.0", recommendedVersion: "1.7.0", knownBadVersions: [],
                       installCommand: "curl -fsSL https://pi.dev/install.sh | sh",
                       installDomains: ["pi.dev", "github.com", "registry.npmjs.org"], updateCommand: "pi update",
-                      updateDomains: ["pi.dev", "github.com"], npmPackage: "@earendil-works/pi-coding-agent",
+                      updateDomains: ["pi.dev", "github.com"], homebrewUpdateCommand: "brew upgrade pi-coding-agent", npmPackage: "@earendil-works/pi-coding-agent",
                       loginCommand: nil, documentID: "agents.pi",
                       loginVariants: [
                           "openai-codex": "pi auth login openai-codex",
@@ -201,5 +201,45 @@ public enum InstallOwnership: Equatable, Sendable {
         let homePrefix = home.hasSuffix("/") ? home : home + "/"
         if fileManager.isWritableFile(atPath: directory), path.hasPrefix(homePrefix) { return .standalone }
         return .unknown
+    }
+}
+
+/// Fixed public metadata sources. No command, download URL or credential is
+/// supplied by a feed or selected by a client.
+public struct ReleaseSource: Hashable, Sendable {
+    public enum Format: Hashable, Sendable { case json, text, appBundleJSON, formula, cask }
+    public let endpoint: String
+    public let format: Format
+
+    public static let sources: [String: ReleaseSource] = [
+        "claude": ReleaseSource(endpoint: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest", format: .json),
+        "codex": ReleaseSource(endpoint: "https://registry.npmjs.org/@openai/codex/latest", format: .json),
+        "pi": ReleaseSource(endpoint: "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest", format: .json),
+        "opencode": ReleaseSource(endpoint: "https://registry.npmjs.org/opencode-ai/latest", format: .json),
+        "antigravity": ReleaseSource(endpoint: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json", format: .json),
+        "kiro": ReleaseSource(endpoint: "https://prod.download.cli.kiro.dev/stable/latest/manifest.json", format: .json),
+        "devin": ReleaseSource(endpoint: "https://static.devin.ai/cli/current/manifest.json", format: .json),
+        "zcode": ReleaseSource(endpoint: "https://formulae.brew.sh/api/cask/zcode.json", format: .appBundleJSON),
+        "grok": ReleaseSource(endpoint: "https://x.ai/cli/stable", format: .text),
+        "kimi": ReleaseSource(endpoint: "https://cdn.kimi.com/kimi-code/latest", format: .text),
+    ]
+
+    /// Only use built-in package identifiers for public lookups, even when an
+    /// online signed manifest has changed the commands for a setup plan.
+    public static func resolve(_ driver: String, ownership: InstallOwnership?) -> ReleaseSource? {
+        guard let fallback = sources[driver], fallback.format != .appBundleJSON,
+              let entry = ProviderManifest.entry(for: driver) else { return sources[driver] }
+        switch ownership {
+        case .homebrew:
+            guard let command = entry.homebrewUpdateCommand, let token = command.split(separator: " ").last else { return nil }
+            let cask = command.contains("--cask")
+            let kind = cask ? "cask" : "formula"
+            return ReleaseSource(endpoint: "https://formulae.brew.sh/api/\(kind)/\(token).json", format: cask ? .cask : .formula)
+        case .packageManager:
+            guard let package = entry.npmPackage else { return nil }
+            return ReleaseSource(endpoint: "https://registry.npmjs.org/\(package)/latest", format: .json)
+        default:
+            return fallback
+        }
     }
 }

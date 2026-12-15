@@ -21,6 +21,12 @@ struct RightPanel: View {
     private var cards: some View {
         VStack(spacing: 12) {
             workspace
+            if host.isConnected, !thread.workspacePath.isEmpty {
+                WorkspaceAutomationCard(thread: thread).id(thread.id)
+            }
+            if !thread.workspaceOverlaps.isEmpty || thread.overlapScanPartial {
+                WorkspaceOverlapCard(thread: thread)
+            }
             sources
         }
         .padding(.leading, 12)
@@ -133,7 +139,7 @@ struct ReportedFileChange {
     static func collect(_ items: [VPItem]) -> [Self] {
         var files: [Self] = []
         var indices: [String: Int] = [:]
-        for item in items where item.kind == .fileChange && item.status == .completed {
+        for item in items where item.isAppliedFileChange {
             for change in item.fileChanges where !change.path.isEmpty {
                 let index = indices[change.path] ?? files.count
                 if index == files.count {

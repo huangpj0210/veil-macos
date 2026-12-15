@@ -6,6 +6,7 @@ import VeilEngine
 import VeilProtocol
 import VeilProviders
 import VeilSystem
+import VeilTestSupport
 import VeilTransport
 @testable import VeilHostServices
 
@@ -28,11 +29,11 @@ private final class MultiAccountMockDriver: ProviderDriver, @unchecked Sendable 
         var closedInstances: [InstanceID] = []
     }
 
-    init(kind: String = "codex", version: String, executablePath: String) {
+    init(kind: String = "codex", version: String, executablePath: String, script: ReplayScript? = nil) {
         self.kind = kind
         self.version = version
         self.executablePath = executablePath
-        self.replay = ReplayDriver(pace: .milliseconds(1), kind: kind)
+        self.replay = ReplayDriver(script: script, pace: .milliseconds(1), kind: kind)
     }
 
     func probe(_ context: ProbeContext) async -> ProbeResult {
@@ -58,6 +59,7 @@ private final class MultiAccountMockDriver: ProviderDriver, @unchecked Sendable 
     }
 
     func probedHome(for id: InstanceID) -> String? { state.withLock { $0.probedHomes[id] } }
+    func openedIDs() -> [InstanceID] { state.withLock { $0.openedInstances } }
     func closedIDs() -> [InstanceID] { state.withLock { $0.closedInstances } }
 }
 
@@ -284,7 +286,111 @@ private struct MultiAccountFixture {
         let finalClient = try await fixture.client()
         let finalList: VPProviderListResponse = try await finalClient.call(.providerList)
         #expect(finalList.providers.filter { $0.driver == "codex" }.map(\.id) == [work.id])
+        // Deleting the last account replaces its identity and isolated environment.
+        let _: VPEmpty = try await finalClient.call(.providerDelete, VPProviderDeleteRequest.with { $0.instanceID = work.id })
+        let refreshed: VPProviderListResponse = try await finalClient.call(.providerList)
+        let accounts = refreshed.providers.filter { $0.driver == "codex" }
+        #expect(accounts.count == 1)
+        let fresh = try #require(accounts.first)
+        #expect(fresh.id != work.id && fresh.id != personal.id)
+        #expect(fresh.isDefault && fresh.displayName.isEmpty)
+        #expect(fresh.state != .checking)
+        #expect(!FileManager.default.fileExists(atPath: "\(fixture.directory)/data/agents/\(work.id)"))
         finalClient.close()
         await finalHost.shutdown()
+    }
+}
+
+extension MultiAccountTests {
+    @Test func reviewRemovedInstance() async throws {
+        let fixture = try MultiAccountFixture()
+        defer { fixture.cleanup() }
+        let driver = MultiAccountMockDriver(version: fixture.version, executablePath: fixture.cliPath)
+        let now = OSAllocatedUnfairLock(initialState: Date())
+        var config = VeilHost.Configuration(
+            dataDirectory: "\(fixture.directory)/data", socketPath: fixture.socket,
+            worktreesRoot: "\(fixture.directory)/worktrees", scratchRoot: "\(fixture.directory)/scratch",
+            drivers: [driver], resolveLoginShell: false, appVersion: "test", probeOnStart: false
+        )
+        config.scheduleClock = { now.withLock { $0 } }
+        let host = try await VeilHost.start(config)
+        try await host.probeProviders()
+        defer { Task { await host.shutdown() } }
+        let c = try await fixture.client()
+        defer { c.close() }
+        let personal = try #require(try await c.call(.providerList).providers.first { $0.driver == "codex" })
+        let work = try await c.call(.providerCreate, VPProviderCreateRequest.with {
+            $0.driver = "codex"; $0.displayName = "Work"
+        }).provider
+        let job = try await c.call(.scheduleCreate, VPScheduleCreateRequest.with {
+            $0.name = "Daily"; $0.instructions = "Work report"; $0.selection.instanceID = work.id
+            $0.rule = .with { $0.frequency = .daily; $0.hour = 9; $0.timezone = "UTC" }
+        }).task
+        _ = try await c.call(.providerDelete, VPProviderDeleteRequest.with { $0.instanceID = work.id })
+        let schedules = host.context.scheduledTasks
+        now.withLock { $0 = Date(timeIntervalSince1970: Double(job.nextRunAtMs) / 1000 + 1) }
+        await schedules.evaluateDueTasks()
+        let task = try #require(try await schedules.get(id: job.id))
+        if let tid = ThreadID(validating: task.threadID) {
+            let actual = try #require(try host.context.store.thread(tid))
+            #expect(actual.selection.instance.rawValue != personal.id, "work task dispatched under personal")
+            #expect(task.selection.instanceID == actual.selection.instance.rawValue)
+        }
+        #expect(task.status == .paused)
+        #expect(task.pauseReason == .agentUnavailable)
+        #expect(!driver.openedIDs().contains(try #require(InstanceID(validating: personal.id))))
+        await host.shutdown()
+    }
+
+    @Test func reviewRemovedInstanceAfterFirstRunNeverSwitchesToFallback() async throws {
+        let fixture = try MultiAccountFixture()
+        defer { fixture.cleanup() }
+        let driver = MultiAccountMockDriver(
+            version: fixture.version,
+            executablePath: fixture.cliPath,
+            script: ReplayScript(turns: [[.message(id: "m1", text: "Work done")]])
+        )
+        let now = OSAllocatedUnfairLock(initialState: Date())
+        var config = VeilHost.Configuration(
+            dataDirectory: "\(fixture.directory)/data", socketPath: fixture.socket,
+            worktreesRoot: "\(fixture.directory)/worktrees", scratchRoot: "\(fixture.directory)/scratch",
+            drivers: [driver], resolveLoginShell: false, appVersion: "test", probeOnStart: false
+        )
+        config.scheduleClock = { now.withLock { $0 } }
+        let host = try await VeilHost.start(config)
+        try await host.probeProviders()
+        defer { Task { await host.shutdown() } }
+        let client = try await fixture.client()
+        defer { client.close() }
+        let personal = try #require(try await client.call(.providerList).providers.first { $0.driver == "codex" })
+        let personalID = try #require(InstanceID(validating: personal.id))
+        let work = try await client.call(.providerCreate, VPProviderCreateRequest.with {
+            $0.driver = "codex"; $0.displayName = "Work"
+        }).provider
+        let job = try await client.call(.scheduleCreate, VPScheduleCreateRequest.with {
+            $0.name = "Daily"; $0.instructions = "Work report"; $0.selection.instanceID = work.id
+            $0.rule = .with { $0.frequency = .daily; $0.hour = 9; $0.timezone = "UTC" }
+        }).task
+        let schedules = host.context.scheduledTasks
+        now.withLock { $0 = Date(timeIntervalSince1970: Double(job.nextRunAtMs) / 1000 + 1) }
+        await schedules.evaluateDueTasks()
+        try await waitUntil("first_run_settled", timeout: .seconds(5)) {
+            let current = try? await schedules.get(id: job.id)
+            return current?.lastRunOutcome == .succeeded && current?.threadID.isEmpty == false
+        }
+        let ran = try #require(try await schedules.get(id: job.id))
+        let linkedThreadID = try #require(ThreadID(validating: ran.threadID))
+        _ = try await client.call(.providerDelete, VPProviderDeleteRequest.with { $0.instanceID = work.id })
+        try await waitUntil("paused_on_instance_delete", timeout: .seconds(5)) {
+            let current = try? await schedules.get(id: job.id)
+            return current?.status == .paused && current?.pauseReason == .agentUnavailable
+        }
+        // Even if the thread was retargeted to personal by deleteInstance, running the task manually must refuse.
+        #expect(await host.context.processor.read { $0.threads[linkedThreadID]?.selection.instance } == personalID)
+        await #expect(throws: VPRemoteError(code: VPErrorCode.providerNotFound, args: ["instance": work.id])) {
+            let _: VPScheduleRunResponse = try await client.call(.scheduleRun, VPScheduleRunRequest.with { $0.taskID = job.id })
+        }
+        #expect(!driver.openedIDs().contains(personalID))
+        await host.shutdown()
     }
 }

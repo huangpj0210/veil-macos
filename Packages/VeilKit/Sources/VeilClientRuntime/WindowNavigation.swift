@@ -263,3 +263,59 @@ public struct ThreadRightPanes: Equatable, Sendable {
         }
     }
 }
+
+/// Action derived from a thread's `VPBrowserSpace` presentation signal.
+public enum BrowserPresentationDecision: Equatable, Sendable {
+    case none
+    case present(surfaceID: String?, pageIDs: [String])
+    case hideIfShowingBrowser
+}
+
+/// Deduplicates per-thread `present_seq` presentation triggers across snapshot/delta updates
+/// while automatically resetting monotonicity when the host restarts (`hostStartedAtMs` changes).
+public struct BrowserPresentationTracker: Equatable, Sendable {
+    public struct Stamp: Equatable, Sendable {
+        public let hostStartedAtMs: Int64
+        public let seq: UInt64
+
+        public init(hostStartedAtMs: Int64, seq: UInt64) {
+            self.hostStartedAtMs = hostStartedAtMs
+            self.seq = seq
+        }
+    }
+
+    private var handled: [String: Stamp] = [:]
+
+    public init() {}
+
+    public mutating func decide(
+        for threadID: String,
+        space: VPBrowserSpace?,
+        hostStartedAtMs: Int64
+    ) -> BrowserPresentationDecision {
+        guard let space, space.presentSeq > 0 else { return .none }
+        if let previous = handled[threadID],
+           previous.hostStartedAtMs == hostStartedAtMs,
+           space.presentSeq <= previous.seq {
+            return .none
+        }
+        handled[threadID] = Stamp(hostStartedAtMs: hostStartedAtMs, seq: space.presentSeq)
+
+        if space.presentRequested {
+            let pageIDs = space.pages.map(\.surfaceID)
+            guard !pageIDs.isEmpty else { return .none }
+            let target = !space.presentSurfaceID.isEmpty && pageIDs.contains(space.presentSurfaceID)
+                ? space.presentSurfaceID
+                : pageIDs.last
+            return .present(surfaceID: target, pageIDs: pageIDs)
+        }
+        return .hideIfShowingBrowser
+    }
+
+    public mutating func discard(_ threadIDs: Set<String>) {
+        guard !threadIDs.isEmpty else { return }
+        for id in threadIDs {
+            handled.removeValue(forKey: id)
+        }
+    }
+}

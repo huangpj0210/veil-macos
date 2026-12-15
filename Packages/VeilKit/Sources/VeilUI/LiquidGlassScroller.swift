@@ -1,4 +1,3 @@
-#if canImport(AppKit)
 import AppKit
 import ObjectiveC.runtime
 
@@ -366,4 +365,3 @@ public final class LiquidGlassScroller: NSScroller {
         return changed
     }
 }
-#endif

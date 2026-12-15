@@ -124,7 +124,6 @@ enum VPMap {
         case .waitingApproval: .waitingApproval
         case .waitingAnswer: .waitingAnswer
         case .waitingGate: .waitingGate
-        case .needsReview: .needsReview
         case .failed: .failed
         case .limited: .limited
         case .cannotRun: .cannotRun
@@ -199,17 +198,50 @@ enum VPMap {
             }
             $0.pendingRequests = UInt32(record.pendingRequestCount)
             $0.changeStats = stats(record.changeStats)
+            $0.completionSummary = record.completionSummary ?? ""
+            if record.status == .interrupted, record.statusError?.code == VPErrorCode.turnInterruptedByRestart, record.delegation == nil {
+                $0.restartTurnID = record.lastTurnID?.rawValue ?? ""
+            }
+            if let pipeline = record.pipeline {
+                $0.pipelineTemplate = pipeline.template.rawValue
+                $0.pipelineStatus = pipeline.status.rawValue
+                $0.pipelineStage = pipeline.stage.rawValue
+            }
+            $0.overlapScanPartial = record.overlapScanPartial == true
+            $0.workspaceOverlaps = (record.workspaceOverlaps ?? []).map { conflict in
+                .with {
+                    $0.peerID = conflict.peer.rawValue
+                    $0.paths = UInt32(clamping: conflict.paths)
+                    $0.examplePath = conflict.example
+                    $0.peerFirst = conflict.peerFirst
+                }
+            }
             $0.parentThreadID = record.parentThreadID?.rawValue ?? ""
+            if let job = record.delegation {
+                $0.roleID = job.role.id
+                $0.usedFallback = job.role.fallback
+                $0.delegationCheckpoint = record.lastCheckpoint ?? ""
+            }
             if case let .ready(path, branch, _) = record.workspace {
                 $0.workspacePath = path
                 $0.branch = branch ?? ""
             }
             if let error = record.statusError { $0.statusError = self.error(error) }
+            $0.limitResetAtMs = millis(record.limitResetAt)
+            $0.resumeOnReset = record.resumeAfterResetAt != nil
             $0.createdAtMs = millis(record.createdAt)
             $0.updatedAtMs = millis(record.updatedAt)
             $0.weakAttention = record.weakAttention
             $0.turnStartedAtMs = millis(record.turnStartedAt)
             $0.turnCompletedAtMs = millis(record.turnCompletedAt)
+            // Team chats (MA-50): which member speaks for the thread, and where "start fresh" cut the timeline.
+            if let chat = record.chat {
+                $0.chatKind = chat.kind == .group ? .group : .direct
+                $0.resetOrdinal = chat.resetOrdinal ?? 0
+            }
+            // The member who spoke last: in a chat, and in a task or answer a member runs (MA-52).
+            $0.memberID = record.lastMemberID ?? ""
+            $0.isQuestion = record.delegation?.question == true
             if let context = record.context {
                 $0.contextUsage = .with {
                     $0.usedTokens = context.usage.usedTokens
@@ -251,6 +283,22 @@ enum VPMap {
             $0.completedAtMs = millis(record.completedAt)
             if let error = record.error ?? record.blockedBy { $0.error = self.error(error) }
             $0.limitResetAtMs = millis(record.limitResetAt)
+            $0.roleID = record.role?.id ?? ""
+            $0.usedFallback = record.role?.fallback ?? false
+            if let member = record.role?.member { $0.memberID = member.id }
+            if let cause = record.cause {
+                $0.cause = .with {
+                    $0.kind = switch cause.kind {
+                    case .user: .user
+                    case .lead: .lead
+                    case .mention: .mention
+                    case .delegationReturn: .delegationReturn
+                    case .rule: .rule
+                    case .memberQuestion: .memberQuestion
+                    }
+                    $0.source = cause.source ?? ""
+                }
+            }
             if let changes = record.changeStats { $0.changeStats = stats(changes) }
             if let usage = record.usage {
                 $0.usage = .with {
@@ -330,6 +378,7 @@ enum VPMap {
                             $0.toolCount = child.toolCount
                             $0.reportedOutcome = child.reportedOutcome
                             $0.stepCount = child.stepCount
+                            if let tokens = child.reportedTokens { $0.reportedTokens = tokens }
                         }
                     }
                 }
@@ -380,6 +429,40 @@ enum VPMap {
         }
     }
 
+    static func requestKind(_ kind: RequestKind) -> VPRequestKind {
+        switch kind {
+        case .commandApproval: .commandApproval
+        case .fileChangeApproval: .fileChangeApproval
+        case .permissionApproval: .permissionApproval
+        case .mcpElicitation: .mcpElicitation
+        case .question: .question
+        case .gate: .gate
+        case .switchSuggestion: .switchSuggestion
+        case .browserHandoff: .browserHandoff
+        case .browserSite: .browserSite
+        case .browserPermission: .browserPermission
+        case .surfaceAccess: .surfaceAccess
+        }
+    }
+
+    static func receipt(_ record: RequestRecord) -> VPDecisionReceipt? {
+        guard let resolution = record.resolution, let delivery = resolution.delivery else { return nil }
+        return .with {
+            $0.requestID = record.id.rawValue
+            $0.turnID = record.turnID?.rawValue ?? ""
+            $0.kind = requestKind(record.kind)
+            $0.decision = decisionKind(resolution.decision.kind)
+            $0.resolvedAtMs = millis(resolution.resolvedAt)
+            $0.delivery = switch delivery {
+            case .pending: .pending
+            case .sent: .sent
+            case .confirmed: .confirmed
+            case .failed: .failed
+            case .uncertain: .uncertain
+            }
+        }
+    }
+
     static func request(_ record: RequestRecord) -> VPRuntimeRequest {
         .with {
             $0.id = record.id.rawValue
@@ -387,19 +470,7 @@ enum VPMap {
             $0.presentThreadID = record.presentThreadID.rawValue
             $0.turnID = record.turnID?.rawValue ?? ""
             $0.itemID = record.itemID?.rawValue ?? ""
-            $0.kind = switch record.kind {
-            case .commandApproval: .commandApproval
-            case .fileChangeApproval: .fileChangeApproval
-            case .permissionApproval: .permissionApproval
-            case .mcpElicitation: .mcpElicitation
-            case .question: .question
-            case .gate: .gate
-            case .switchSuggestion: .switchSuggestion
-            case .browserHandoff: .browserHandoff
-            case .browserSite: .browserSite
-            case .browserPermission: .browserPermission
-            case .surfaceAccess: .surfaceAccess
-            }
+            $0.kind = requestKind(record.kind)
             $0.risk = switch record.risk {
             case .low: .low
             case .medium: .medium
@@ -457,8 +528,8 @@ enum VPMap {
                             }
                         }
                     }
-                    $0.deviceID = resolution.deviceID?.rawValue ?? ""
                     $0.resolvedAtMs = millis(resolution.resolvedAt)
+                    if let receipt = receipt(record) { $0.receipt = receipt }
                 }
             }
             $0.createdAtMs = millis(record.createdAt)
@@ -587,6 +658,7 @@ enum VPMap {
                 case .unknown: .unknown
                 }
             }
+            $0.installedAppVersion = record.installedAppVersion ?? ""
             $0.availableVersion = record.availableVersion ?? ""
             if let account = record.account { $0.account = self.account(account) }
             $0.authMode = switch record.authMode {
@@ -595,6 +667,7 @@ enum VPMap {
             case .cloudProvider: .cloudProvider
             case .partnerOAuth: .partnerOauth
             }
+            $0.cloudProvider = record.cloudProvider ?? ""
             $0.models = record.models.map { model in
                 .with {
                     $0.id = model.id
@@ -626,6 +699,11 @@ enum VPMap {
             let capabilities = record.capabilities
             $0.capabilities = .with {
                 $0.permissionModes = RuntimeMode.allCases.filter(capabilities.permissionModes.contains).map(mode)
+                $0.supervisedReadOnly = capabilities.supervisedReadOnly == true
+                $0.nativeCompactWindow = capabilities.nativeCompactWindow == true
+                $0.toolFreeGeneration = capabilities.toolFreeGeneration == true
+                $0.longRunningGoal = capabilities.longRunningGoal == true
+                $0.reportsCacheExpiry = capabilities.reportsCacheExpiry == true
                 $0.steer = capabilities.steer
                 $0.resume = capabilities.resume
                 $0.rollback = capabilities.rollback
@@ -654,6 +732,7 @@ enum VPMap {
                 case .modelProvider: .modelProvider
                 }
                 $0.apiKeyEnvVar = capabilities.apiKeyEnvVar ?? ""
+                $0.cloudProviders = capabilities.cloudProviders ?? []
                 $0.skillCommandPrefix = capabilities.skillCommandPrefix ?? ""
                 $0.declineFeedbackInApproval = capabilities.declineFeedbackInApproval
                 $0.modelProviders = capabilities.modelProviders.map { option in
@@ -694,13 +773,19 @@ enum VPMap {
     }
 
     static func preferences(_ vp: VPProviderPreferences) -> InstancePreferences {
-        InstancePreferences(
+        var preferences = InstancePreferences(
             defaultModel: vp.defaultModel.isEmpty ? nil : vp.defaultModel,
             defaultEffort: vp.defaultEffort.isEmpty ? nil : vp.defaultEffort,
             defaultServiceTier: vp.defaultServiceTier.isEmpty ? nil : vp.defaultServiceTier,
             defaultRuntimeMode: mode(vp.defaultRuntimeMode),
             showHiddenModels: vp.showHiddenModels
         )
+        preferences.compactWindow = vp.compactWindow > 0 ? vp.compactWindow : nil
+        preferences.idleCompactionMode = vp.idleCompactionMode.isEmpty ? nil : vp.idleCompactionMode
+        preferences.fallbackInstanceID = InstanceID(validating: vp.fallbackInstanceID)
+        preferences.autoSwitchOnLimit = vp.autoSwitchOnLimit ? true : nil
+        preferences.autoSwitchAfterFailures = vp.autoSwitchAfterFailures > 0 ? Int(vp.autoSwitchAfterFailures) : nil
+        return preferences
     }
 
     static func preferences(_ value: InstancePreferences) -> VPProviderPreferences {
@@ -710,6 +795,11 @@ enum VPMap {
             $0.defaultServiceTier = value.defaultServiceTier ?? ""
             if let defaultMode = value.defaultRuntimeMode { $0.defaultRuntimeMode = mode(defaultMode) }
             $0.showHiddenModels = value.showHiddenModels
+            if let window = value.compactWindow { $0.compactWindow = window }
+            if let idleMode = value.idleCompactionMode { $0.idleCompactionMode = idleMode }
+            if let fallback = value.fallbackInstanceID { $0.fallbackInstanceID = fallback.rawValue }
+            $0.autoSwitchOnLimit = value.autoSwitchOnLimit == true
+            if let failures = value.autoSwitchAfterFailures { $0.autoSwitchAfterFailures = UInt32(failures) }
         }
     }
 

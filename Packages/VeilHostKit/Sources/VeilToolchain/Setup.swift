@@ -94,9 +94,9 @@ public enum SetupPlanner {
         guard let executablePath else { return .manual(command: entry.updateCommand) }
         switch InstallOwnership.detect(executable: executablePath, fileManager: fileManager) {
         case .standalone:
-            if let step = command(.update, entry.updateCommand, acceptsTerminalInput: false) { return .automatic(step: step, domains: entry.updateDomains) }
+            if let step = command(.update, entry.updateCommand, acceptsTerminalInput: true) { return .automatic(step: step, domains: entry.updateDomains) }
         case .homebrew:
-            if let brew = entry.homebrewUpdateCommand, let step = command(.update, brew, acceptsTerminalInput: false) {
+            if let brew = entry.homebrewUpdateCommand, let step = command(.update, brew, acceptsTerminalInput: true) {
                 // Casks and bottles download from the vendor plus Homebrew's own infrastructure.
                 return .automatic(step: step, domains: entry.updateDomains + ["ghcr.io"])
             }
@@ -104,7 +104,7 @@ public enum SetupPlanner {
             if let package = entry.npmPackage, let npm = npmExecutable(near: executablePath, root: root, fileManager: fileManager) {
                 let display = "\(npm) install -g \(package)@latest"
                 let step = SetupStep(action: .update, display: display, executable: npm,
-                                     arguments: ["install", "-g", "\(package)@latest"], viaShell: false, acceptsTerminalInput: false)
+                                     arguments: ["install", "-g", "\(package)@latest"], viaShell: false, acceptsTerminalInput: true)
                 return .automatic(step: step, domains: entry.updateDomains + ["registry.npmjs.org"])
             }
         case .versionManager, .unknown:

@@ -512,10 +512,10 @@ import VeilProtocol
     private let codexTurn = TurnID("trn_01jf3q6z9ve2s8x4tqk5m7c0b1")
 
     private func entry(_ ordinal: UInt64, _ kind: ItemKind, _ text: String = "", status: ItemStatus = .completed, command: CommandDetails? = nil,
-                       files: [FileChangeRecord]? = nil, plan: PlanDetails? = nil) -> Handoff.Entry {
+                       files: [FileChangeRecord]? = nil, plan: PlanDetails? = nil, error: DomainError? = nil) -> Handoff.Entry {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let item = ItemRecord(id: ItemID("itm_\(ordinal)"), threadID: thread, turnID: kind == .userMessage ? nil : codexTurn, ordinal: ordinal,
-                              kind: kind, status: status, command: command, fileChanges: files, plan: plan, textLength: text.utf8.count,
+                              kind: kind, status: status, command: command, fileChanges: files, plan: plan, error: error, textLength: text.utf8.count,
                               createdAt: date, updatedAt: date)
         return Handoff.Entry(item: item, text: text)
     }
@@ -551,10 +551,47 @@ import VeilProtocol
         #expect(text.contains("- modify Sources/Login.swift"))
         #expect(text.contains("User: Fix the login bug\n\nAgent (codex): I'll start with the session cookie."))
         #expect(text.contains("Agent (codex) (interrupted): Tests still fail"))
-        #expect(text.contains("- `pnpm test` → exit 1"))
+        #expect(text.contains("## Recent commands\n- `pnpm test` → exit 1"))
         #expect(!text.contains("secret chain of thought"))
-        #expect(result.manifest == ["mode": "full", "request": "1", "plan": "1", "messages": "3", "commands": "1", "files": "1", "omitted": "0",
+        #expect(result.manifest == ["mode": "full", "request": "1", "plan": "1", "messages": "3", "commands": "1", "errors": "0", "files": "1", "omitted": "0",
                                     "tokens": String((text.count + 3) / 4)])
+    }
+
+    @Test(arguments: [false, true])
+    func standaloneProviderErrorsAreNotCommands(resumed: Bool) {
+        let failed = DomainError(VPErrorCode.providerTurnFailed, ["message": "License warning (#3501)"])
+        let entries = [entry(3, .userMessage, "Continue"), entry(4, .error, status: .failed, error: failed)]
+        let result = Handoff.compose(.init(spec: spec(resumed: resumed), entries: entries))
+        #expect(result.manifest["messages"] == "1")
+        #expect(result.manifest["commands"] == "0")
+        #expect(result.manifest["errors"] == "1")
+        #expect(result.text.contains("## Recent errors\n- error: provider.turn_failed"))
+        #expect(!result.text.contains("## Recent commands"))
+        #expect(!result.text.contains("License warning"))
+    }
+
+    @Test func mixedResultsKeepTimelineOrderAndCountOnlyWhatFits() {
+        let entries = [
+            entry(3, .command, status: .failed, command: .init(command: "swift test", exitCode: 1)),
+            entry(4, .error, status: .failed, error: DomainError(VPErrorCode.providerProcessExited)),
+            entry(5, .command, status: .declined, command: .init(command: "swift build")),
+            entry(6, .error, status: .failed, error: DomainError(VPErrorCode.workspaceGitFailed)),
+        ]
+        let material = Handoff.Material(spec: spec(), entries: entries)
+        let result = Handoff.compose(material)
+        #expect(result.manifest["commands"] == "2")
+        #expect(result.manifest["errors"] == "2")
+        #expect(result.text.contains("""
+            ## Recent commands and errors
+            - `swift test` → exit 1
+            - error: \(VPErrorCode.providerProcessExited)
+            - `swift build` → declined by the user
+            - error: \(VPErrorCode.workspaceGitFailed)
+            """))
+        let short = Handoff.compose(material, budgetTokens: 40)
+        #expect(short.manifest["commands"] == "0")
+        #expect(short.manifest["errors"] == "0")
+        #expect(!short.text.contains("## Recent"))
     }
 
     @Test func aResumedHandoffSaysWhatChangedWithoutTheRequest() {
@@ -564,6 +601,27 @@ import VeilProtocol
         #expect(result.text.contains("You worked on this thread earlier"))
         #expect(!result.text.contains("## Original request"))
         #expect(result.manifest["request"] == "0")
+    }
+
+    @Test(arguments: [false, true])
+    func onlyCompletedChangesCountAsTouchedFiles(resumed: Bool) {
+        let entries = [
+            entry(3, .fileChange, files: [.init(path: "kept.txt", kind: .add)]),
+            entry(4, .fileChange, files: [.init(path: "edited.txt", kind: .modify)]),
+            // OpenCode retains the proposed write path when a rejected tool ends in error.
+            entry(5, .fileChange, status: .failed, files: [.init(path: "rejected-test.txt", kind: .add)]),
+            entry(6, .fileChange, status: .declined, files: [.init(path: "kept.txt", kind: .delete)]),
+            entry(7, .fileChange, status: .interrupted, files: [.init(path: "interrupted.txt", kind: .add)]),
+            entry(8, .fileChange, status: .inProgress, files: [.init(path: "pending.txt", kind: .add)]),
+        ]
+        let result = Handoff.compose(.init(spec: spec(resumed: resumed), entries: entries,
+                                            changeStats: ChangeStats(files: 2, additions: 2, deletions: 0)))
+        #expect(result.manifest["files"] == "2")
+        #expect(result.text.contains("- modify edited.txt\n- add kept.txt"))
+        #expect(!result.text.contains("delete kept.txt"))
+        #expect(!result.text.contains("rejected-test.txt"))
+        #expect(!result.text.contains("interrupted.txt"))
+        #expect(!result.text.contains("pending.txt"))
     }
 
     @Test func aTightBudgetKeepsTheNewestMessagesAndCountsTheRest() {

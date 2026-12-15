@@ -5,14 +5,33 @@ extension EngineStore {
     struct TimelineLineageSegment: Sendable {
         var threadID: ThreadID
         var maxOrdinal: UInt64?
+        var importedThroughOrdinal: UInt64?
+
+        /// Use one upper bound so the index seek starts at the nearer of
+        /// the pagination cursor and the fork point.
+        func bounds(after: Int64? = nil, before: Int64?) -> SQL {
+            var clause: SQL = "thread_id = \(threadID.rawValue)"
+            if let after { clause += " AND ordinal > \(after)" }
+            if let before, before <= Int64(clamping: maxOrdinal ?? .max) {
+                clause += " AND ordinal < \(before)"
+            } else if let maxOrdinal {
+                clause += " AND ordinal <= \(Int64(clamping: maxOrdinal))"
+            }
+            return clause
+        }
     }
 
     static func timelineLineage(of threadID: ThreadID, in db: Database) throws -> [TimelineLineageSegment] {
         guard let rootData = try Data.fetchOne(db, sql: "SELECT data FROM thread WHERE id = ?", arguments: [threadID.rawValue]) else {
             return [TimelineLineageSegment(threadID: threadID, maxOrdinal: nil)]
         }
-        var current = try decode(ThreadRecord.self, rootData)
-        var segments = [TimelineLineageSegment(threadID: threadID, maxOrdinal: nil)]
+        return try timelineLineage(from: decode(ThreadRecord.self, rootData), in: db)
+    }
+
+    static func timelineLineage(from thread: ThreadRecord, in db: Database) throws -> [TimelineLineageSegment] {
+        let threadID = thread.id
+        var current = thread
+        var segments = [TimelineLineageSegment(threadID: threadID, maxOrdinal: nil, importedThroughOrdinal: thread.importedThroughOrdinal)]
         var seen: Set<ThreadID> = [threadID]
         var ceiling = UInt64(Int64.max)
         while let parentID = current.forkedFromThreadID, seen.insert(parentID).inserted, segments.count < 32 {
@@ -29,23 +48,51 @@ extension EngineStore {
         return segments
     }
 
-    static func lineagePredicate(_ segments: [TimelineLineageSegment], prefix: String = "") -> (sql: String, arguments: [any DatabaseValueConvertible]) {
-        if segments.count == 1, segments[0].maxOrdinal == nil {
-            return ("\(prefix)thread_id = ?", [segments[0].threadID.rawValue])
+    /// THR-02. Merge ordered index scans so LIMIT can stop each branch early.
+    /// A single OR over the lineage would sort the entire history before paging.
+    static func timelineWindow(_ segments: [TimelineLineageSegment], after: Int64? = nil, before: Int64? = nil,
+                               limit: Int, maxTextBytes: Int? = nil, oldestFirst: Bool = false,
+                               localTurnsBefore turnID: TurnID? = nil) -> SQLRequest<Row> {
+        let text: SQL = if let maxTextBytes {
+            "CASE WHEN status = 'inProgress' THEN text ELSE substr(text, 1, \(maxTextBytes)) END"
+        } else {
+            "text"
         }
-        var clauses: [String] = []
-        var args: [any DatabaseValueConvertible] = []
-        for segment in segments {
-            if let maxOrdinal = segment.maxOrdinal {
-                clauses.append("(\(prefix)thread_id = ? AND \(prefix)ordinal <= ?)")
-                args.append(segment.threadID.rawValue)
-                args.append(Int64(clamping: maxOrdinal))
-            } else {
-                clauses.append("\(prefix)thread_id = ?")
-                args.append(segment.threadID.rawValue)
+        let branches: [SQL] = segments.enumerated().map { depth, segment in
+            var branch: SQL = """
+                SELECT data, status, \(text) AS text, length(CAST(text AS BLOB)) AS bytes, ordinal, \(depth) AS depth
+                FROM item WHERE \(segment.bounds(after: after, before: before))
+                """
+            // A fresh handoff includes the inherited prefix, but must skip
+            // queued and not-yet-started turns in the destination thread.
+            if depth == 0, let turnID {
+                branch += """
+                     AND (EXISTS (SELECT 1 FROM turn t WHERE t.id = item.turn_id
+                         AND t.ordinal > 0 AND t.ordinal < (SELECT ordinal FROM turn WHERE id = \(turnID.rawValue))
+                         AND json_extract(CAST(t.data AS TEXT), '$.startedAt') IS NOT NULL)
+                    """
+                if let cutoff = segment.importedThroughOrdinal {
+                    branch += " OR (item.turn_id IS NULL AND item.ordinal <= \(Int64(clamping: cutoff)))"
+                }
+                branch += ")"
             }
+            return branch
         }
-        return ("(" + clauses.joined(separator: " OR ") + ")", args)
+        let direction: SQL = oldestFirst ? "ASC" : "DESC"
+        return "\(branches.joined(separator: " UNION ALL ")) ORDER BY ordinal \(direction), depth LIMIT \(limit)"
+    }
+
+    /// Only the current thread can have live children. The partial index
+    /// avoids parsing the JSON of every older item to find the few subagents.
+    static func earlierSubagents(_ segments: [TimelineLineageSegment], before: UInt64) -> SQLRequest<Data> {
+        let branches: [SQL] = segments.enumerated().map { depth, segment in
+            let live: SQL = depth == 0 ? "(status = 'inProgress')" : "0"
+            return """
+                SELECT data, ordinal, \(live) AS live FROM item INDEXED BY item_children
+                WHERE \(segment.bounds(before: Int64(clamping: before))) AND \(sql: childCandidate)
+                """
+        }
+        return "\(branches.joined(separator: " UNION ALL ")) ORDER BY live DESC, ordinal DESC LIMIT 256"
     }
 
     static func normalizeInherited(_ item: inout ItemRecord, rawText: String, targetThread: ThreadID) {
@@ -71,9 +118,7 @@ extension EngineStore {
     public func firstUserMessage(in threadID: ThreadID, within limit: Int = 200) throws -> String? {
         try pool.read { db in
             let segments = try Self.timelineLineage(of: threadID, in: db)
-            let predicate = Self.lineagePredicate(segments)
-            let rows = try Row.fetchCursor(db, sql: "SELECT data, status, text FROM item WHERE \(predicate.sql) ORDER BY ordinal LIMIT ?",
-                                           arguments: StatementArguments(predicate.arguments + [limit]))
+            let rows = try Row.fetchCursor(db, Self.timelineWindow(segments, limit: limit, oldestFirst: true))
             while let row = try rows.next() {
                 let record = try Self.decode(ItemRecord.self, row["data"])
                 if record.kind == .userMessage {

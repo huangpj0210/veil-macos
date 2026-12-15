@@ -158,9 +158,9 @@ private func makeOpenCodeSessionRequest(
 }
 
 @Suite(.serialized) struct OpenCodeSessionTests {
-    @Test func sessionLifecycleStreamingApprovalsQuestionsCompactInterruptAndRollback() async throws {
+    @Test(arguments: [true, false])
+    func sessionLifecycleStreamingApprovalsQuestionsCompactInterruptAndRollback(accepted: Bool) async throws {
         let serverRef = OSAllocatedUnfairLock<MockOpenCodeServer?>(initialState: nil)
-        let replyState = OSAllocatedUnfairLock<(perm: Bool, ques: Bool)>(initialState: (false, false))
         let server = try MockOpenCodeServer { method, path, body in
             switch (method, path) {
             case ("POST", "/mcp"):
@@ -322,33 +322,15 @@ private func makeOpenCodeSessionRequest(
                         ])
                     }
                 } else {
-                    Task.detached {
-                        try? await Task.sleep(for: .milliseconds(20))
-                        s?.sendSSE([
-                            "type": "message.updated",
-                            "properties": ["sessionID": "ses_native_1", "info": ["id": "msg_asst_1", "role": "assistant", "parentID": .string(msgID), "time": ["completed": 2]]],
-                        ])
-                        s?.sendSSE(["type": "session.idle", "properties": ["sessionID": "ses_native_1"]])
-                    }
+                    s?.sendSSE([
+                        "type": "message.updated",
+                        "properties": ["sessionID": "ses_native_1", "info": ["id": "msg_asst_1", "role": "assistant", "parentID": .string(msgID), "time": ["completed": 2]]],
+                    ])
                 }
                 return (204, .null)
             case ("POST", "/permission/per_1/reply"):
-                let bothDone = replyState.withLock { state -> Bool in
-                    state.perm = true
-                    return state.perm && state.ques
-                }
-                if bothDone {
-                    serverRef.withLock { $0 }?.sendSSE(["type": "session.idle", "properties": ["sessionID": "ses_native_1"]])
-                }
-                return (200, .bool(true))
+                return (200, .bool(accepted))
             case ("POST", "/question/que_1/reply"):
-                let bothDone = replyState.withLock { state -> Bool in
-                    state.ques = true
-                    return state.perm && state.ques
-                }
-                if bothDone {
-                    serverRef.withLock { $0 }?.sendSSE(["type": "session.idle", "properties": ["sessionID": "ses_native_1"]])
-                }
                 return (200, .bool(true))
             case ("POST", "/session/ses_native_1/summarize"):
                 return (200, .bool(true))
@@ -411,10 +393,15 @@ private func makeOpenCodeSessionRequest(
 
         for await _ in requestsReady.stream {}
         try await session.steer(TurnInput(itemID: ItemID("itm_2"), text: "Steer follow-up"))
-        try await session.respond(nativeRequestID: "per_1", kind: .commandApproval,
-                                  decision: RequestDecision(kind: .decline, feedback: "No rm -rf"))
-        try await session.respond(nativeRequestID: "que_1", kind: .question,
-                                  decision: RequestDecision(kind: .answer, answers: [.init(questionID: "question-0-mode", values: ["Yes"])]))
+        let permission = try await session.deliverDecision(requestID: .make(), nativeRequestID: "per_1", kind: .commandApproval,
+                                                           decision: RequestDecision(kind: .decline, feedback: "No rm -rf"))
+        #expect(permission == (accepted ? .confirmed : .failed))
+        let question = try await session.deliverDecision(requestID: .make(), nativeRequestID: "que_1", kind: .question,
+            decision: RequestDecision(kind: .answer, answers: [.init(questionID: "question-0-mode", values: ["Yes"])]))
+        #expect(question == .confirmed)
+        // A session becoming idle withdraws outstanding native requests. The
+        // mock must finish this turn only after both replies, never on steer.
+        server.sendSSE(["type": "session.idle", "properties": ["sessionID": "ses_native_1"]])
         for await _ in firstTurnDone.stream {}
 
         // Compact turn
@@ -499,5 +486,157 @@ private func makeOpenCodeSessionRequest(
         #expect(harvestResult.error == nil)
         #expect(!harvestResult.models.isEmpty)
         #expect(harvestResult.models.allSatisfy { $0.providerID != nil && $0.effortOptionsKnown })
+    }
+
+    @Test func sessionStatusRetryEmitsAndSettlesOnBusyAndError() async throws {
+        let serverRef = OSAllocatedUnfairLock<MockOpenCodeServer?>(initialState: nil)
+        let server = try MockOpenCodeServer { method, path, body in
+            switch (method, path) {
+            case ("POST", "/mcp"):
+                return (200, ["veil": ["status": "connected"]])
+            case ("GET", "/provider"):
+                return (200, [
+                    "connected": ["opencode"],
+                    "default": ["opencode": "coder-2"],
+                    "all": [[
+                        "id": "opencode",
+                        "name": "OpenCode",
+                        "models": ["coder-2": ["id": "coder-2", "name": "Coder 2"]],
+                    ]],
+                ])
+            case ("GET", "/command"):
+                return (200, [])
+            case ("POST", "/session"):
+                return (200, ["id": "ses_native_retry", "directory": "/tmp/oc-work"])
+            case ("PATCH", "/session/ses_native_retry"):
+                return (200, ["id": "ses_native_retry"])
+            case ("POST", "/session/ses_native_retry/prompt_async"):
+                let s = serverRef.withLock { $0 }
+                let msgID = body?["messageID"]?.string ?? "msg_1"
+                let text = body?["parts"]?.array?.first?["text"]?.string ?? ""
+                Task.detached {
+                    try? await Task.sleep(for: .milliseconds(20))
+                    s?.sendSSE([
+                        "type": "message.updated",
+                        "properties": ["sessionID": "ses_native_retry", "info": ["id": .string(msgID), "role": "user"]],
+                    ])
+                    if text == "recover" {
+                        s?.sendSSE([
+                            "type": "session.status",
+                            "properties": [
+                                "sessionID": "ses_native_retry",
+                                "status": ["type": "retry", "attempt": 1, "message": "Temporary hiccup. For more information, pass `verbose: true` in the second argument to fetch()"],
+                            ],
+                        ])
+                        s?.sendSSE([
+                            "type": "session.status",
+                            "properties": ["sessionID": "ses_native_retry", "status": ["type": "busy"]],
+                        ])
+                        s?.sendSSE(["type": "session.idle", "properties": ["sessionID": "ses_native_retry"]])
+                    } else {
+                        s?.sendSSE([
+                            "type": "session.status",
+                            "properties": [
+                                "sessionID": "ses_native_retry",
+                                "status": ["type": "retry", "attempt": 1, "message": "Cannot connect to API: ECONNRESET. For more information, pass `verbose: true` in the second argument to fetch()"],
+                            ],
+                        ])
+                        s?.sendSSE([
+                            "type": "session.status",
+                            "properties": [
+                                "sessionID": "ses_native_retry",
+                                "status": ["type": "retry", "attempt": 2, "message": "Cannot connect to API: ECONNRESET"],
+                            ],
+                        ])
+                        s?.sendSSE([
+                            "type": "session.error",
+                            "properties": [
+                                "sessionID": "ses_native_retry",
+                                "error": ["name": "APIError", "data": ["message": "Cannot connect to API: ECONNRESET. For more information, pass `verbose: true` in the second argument to fetch()"]],
+                            ],
+                        ])
+                    }
+                }
+                return (204, .null)
+            default:
+                return (200, [:])
+            }
+        }
+        serverRef.withLock { $0 = server }
+        defer { server.stop() }
+
+        let client = OpenCodeClient(baseURL: server.baseURL, password: nil, directory: "/tmp/oc-work", trace: nil)
+        let session = OpenCodeSession(client: client, server: nil, workspace: "/tmp/oc-work", request: makeOpenCodeSessionRequest())
+        try await session.initialize()
+
+        let collected = OSAllocatedUnfairLock<[SessionEvent]>(initialState: [])
+        let turn1Done = AsyncStream<Void>.makeStream()
+        let turn2Done = AsyncStream<Void>.makeStream()
+        let collectorTask = Task {
+            var completed = 0
+            for await ev in session.events {
+                collected.withLock { $0.append(ev) }
+                if case .turnCompleted = ev.event {
+                    completed += 1
+                    if completed == 1 { turn1Done.continuation.finish() }
+                    if completed == 2 { turn2Done.continuation.finish(); break }
+                }
+            }
+        }
+
+        // Turn 1: retry settles cleanly when session.status becomes busy.
+        try await session.startTurn(TurnStart(
+            turnID: TurnID("trn_retry_1"),
+            input: [TurnInput(itemID: ItemID("itm_retry_1"), text: "recover")],
+            selection: ModelSelection(instance: InstanceID("ins_oc_1"), model: "opencode/coder-2"),
+            runtimeMode: .supervised
+        ))
+        for await _ in turn1Done.stream {}
+
+        // Turn 2: retry updates on attempt 2 and settles as failed on session.error.
+        try await session.startTurn(TurnStart(
+            turnID: TurnID("trn_retry_2"),
+            input: [TurnInput(itemID: ItemID("itm_retry_2"), text: "fail")],
+            selection: ModelSelection(instance: InstanceID("ins_oc_1"), model: "opencode/coder-2"),
+            runtimeMode: .supervised
+        ))
+        for await _ in turn2Done.stream {}
+        _ = await collectorTask.value
+        await session.close()
+
+        let events = collected.withLock { $0 }.map(\.event)
+        let retryStarts = events.compactMap { ev -> AgentItem? in
+            if case let .itemStarted(item) = ev, item.nativeID == "upstream-retry" { return item }
+            return nil
+        }
+        #expect(retryStarts.count == 2)
+        #expect(retryStarts[0].error?.args["attempt"] == "1")
+        #expect(retryStarts[0].error?.args["detail"] == "Temporary hiccup.")
+
+        let retryUpdates = events.compactMap { ev -> AgentItem? in
+            if case let .itemUpdated(item) = ev, item.nativeID == "upstream-retry" { return item }
+            return nil
+        }
+        #expect(retryUpdates.count == 1)
+        #expect(retryUpdates[0].error?.args["attempt"] == "2")
+
+        let retryCompletions = events.compactMap { ev -> AgentItem? in
+            if case let .itemCompleted(item) = ev, item.nativeID == "upstream-retry" { return item }
+            return nil
+        }
+        #expect(retryCompletions.count == 2)
+        #expect(retryCompletions[0].status == .completed)
+        #expect(retryCompletions[1].status == .failed)
+
+        let outcomes = events.compactMap { ev -> TurnOutcome? in
+            if case let .turnCompleted(outcome) = ev { return outcome }
+            return nil
+        }
+        #expect(outcomes.count == 2)
+        #expect(outcomes[0] == .completed)
+        #expect(outcomes[1] == .failed(DomainError(VPErrorCode.providerTurnFailed, [
+            "driver": "opencode",
+            "reason": "Cannot connect to API: ECONNRESET.",
+        ])))
     }
 }

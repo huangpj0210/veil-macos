@@ -52,7 +52,9 @@ public struct ProjectConfig: Codable, Sendable, Equatable {
     public var worktree: WorktreeConfig?
     public var defaults: Defaults?
     public var actions: [Action]?
+    public var verify: String?
     public var browser: BrowserConfig?
+    public var device: BrowserConfig?
 
     public init(worktree: WorktreeConfig? = nil, defaults: Defaults? = nil, actions: [Action]? = nil, browser: BrowserConfig? = nil) {
         self.worktree = worktree
@@ -66,8 +68,12 @@ public struct ProjectConfig: Codable, Sendable, Equatable {
     }
 
     public static func load(projectRoot: String) -> ProjectConfig? {
-        let path = filePath(projectRoot: projectRoot)
-        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        guard let root = PathTools.canonical(projectRoot) else { return nil }
+        let path = filePath(projectRoot: root)
+        guard PathTools.canonical(path) == path,
+              let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, (values.fileSize ?? .max) <= 1_048_576,
+              let data = FileManager.default.contents(atPath: path) else { return nil }
         return try? JSONDecoder().decode(ProjectConfig.self, from: data)
     }
 

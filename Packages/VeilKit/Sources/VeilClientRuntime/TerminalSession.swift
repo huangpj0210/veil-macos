@@ -17,6 +17,7 @@ public struct TerminalSessionSnapshot: Sendable, Equatable {
     public var throughputMBps: Double
     public var attached: Bool
     public var truncated: Bool
+    public var historyStartID: Int
 
     public init(
         terminalID: String,
@@ -32,7 +33,8 @@ public struct TerminalSessionSnapshot: Sendable, Equatable {
         totalBytes: UInt64 = 0,
         throughputMBps: Double = 0,
         attached: Bool = false,
-        truncated: Bool = false
+        truncated: Bool = false,
+        historyStartID: Int = 0
     ) {
         self.terminalID = terminalID
         self.title = title
@@ -48,6 +50,7 @@ public struct TerminalSessionSnapshot: Sendable, Equatable {
         self.throughputMBps = throughputMBps
         self.attached = attached
         self.truncated = truncated
+        self.historyStartID = historyStartID
     }
 }
 
@@ -426,7 +429,8 @@ public final class TerminalSession: @unchecked Sendable {
             totalBytes: core.totalBytes,
             throughputMBps: core.throughputMBps,
             attached: core.attached,
-            truncated: core.truncated
+            truncated: core.truncated,
+            historyStartID: core.emulator.activeGrid.historyStartID
         )
     }
 
@@ -435,36 +439,37 @@ public final class TerminalSession: @unchecked Sendable {
     public func resize(rows newRows: Int, cols newCols: Int) {
         let rows = min(500, max(1, newRows))
         let cols = min(500, max(2, newCols))
-        let (changed, dirtyHandler, client) = withCore { core -> (Bool, (@Sendable () -> Void)?, VPClient?) in
-            let didChange = core.emulator.rows != rows || core.emulator.cols != cols
-            if didChange {
-                core.emulator.resize(rows: rows, cols: cols)
+        let (changed, dirtyHandler) = withCore { core -> (Bool, (@Sendable () -> Void)?) in
+            guard core.emulator.rows != rows || core.emulator.cols != cols else { return (false, nil) }
+            core.emulator.resize(rows: rows, cols: cols)
+            // Coalesce one frame of live resizing. A continuous drag must not
+            // keep restarting the delay or leave the PTY at an intermediate size.
+            if core.resizeTask == nil, core.client != nil, core.running {
+                core.resizeTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                    await self?.commitResize()
+                }
             }
-            guard core.lastSentRows != rows || core.lastSentCols != cols else {
-                return (didChange, didChange ? core.onFrameDirty : nil, nil)
-            }
-            core.resizeTask?.cancel()
-            core.resizeTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled else { return }
-                await self?.commitResize(rows: rows, cols: cols)
-            }
-            return (didChange, didChange ? core.onFrameDirty : nil, core.client)
+            return (true, core.onFrameDirty)
         }
         if changed {
             dirtyHandler?()
-            if client != nil { pushMetadata(immediate: false) }
+            pushMetadata(immediate: false)
         }
     }
 
-    private func commitResize(rows: Int, cols: Int) async {
-        let (client, sid, running) = withCore { core -> (VPClient?, UInt64?, Bool) in
+    private func commitResize() async {
+        let pending = withCore { core -> (VPClient, UInt64?, Int, Int)? in
+            guard !Task.isCancelled else { return nil }
             core.resizeTask = nil
+            let rows = core.emulator.rows, cols = core.emulator.cols
+            guard let client = core.client, core.running,
+                  core.lastSentRows != rows || core.lastSentCols != cols else { return nil }
             core.lastSentRows = rows
             core.lastSentCols = cols
-            return (core.client, core.streamID, core.running)
+            return (client, core.streamID, rows, cols)
         }
-        guard let client, running else { return }
+        guard let (client, sid, rows, cols) = pending else { return }
         if let sid {
             client.send(input: sid, VPTerminalInput.with {
                 $0.rows = UInt32(rows)
@@ -567,25 +572,32 @@ public final class TerminalSession: @unchecked Sendable {
         row: Int,
         pressed: Bool,
         motion: Bool = false,
-        modifiers: TerminalKeyModifiers = []
+        modifiers: TerminalKeyModifiers = [],
+        repeatCount: Int = 1
     ) {
         let (mode, sgr) = withCore { ($0.emulator.mouseMode, $0.emulator.sgrMouseMode) }
-        guard mode != .none else { return }
-        if motion && mode != .buttonEvent && mode != .anyEvent { return }
+        guard mode != .none, repeatCount > 0, (0...3).contains(button) || (64...67).contains(button) else { return }
+        if mode == .x10 && (!pressed || button > 2) { return }
+        if motion && mode != .anyEvent && !(mode == .buttonEvent && button < 3) { return }
+        let modifiers: TerminalKeyModifiers = mode == .x10 ? [] : modifiers
         var cb = button
         if motion { cb += 32 }
         if modifiers.contains(.shift) { cb += 4 }
         if modifiers.contains(.option) { cb += 8 }
         if modifiers.contains(.control) { cb += 16 }
-        let x = max(1, col + 1)
-        let y = max(1, row + 1)
+        let x = max(0, min(col, Int.max - 1)) + 1
+        let y = max(0, min(row, Int.max - 1)) + 1
+        let bytes: [UInt8]
         if sgr {
             let suffix = pressed ? "M" : "m"
-            sendRaw(Data("\u{1B}[<\(cb);\(x);\(y)\(suffix)".utf8))
-        } else if x <= 223 && y <= 223 {
-            let encoded = pressed ? cb : 3
-            let bytes: [UInt8] = [0x1B, UInt8(ascii: "["), UInt8(ascii: "M"), UInt8(32 + encoded), UInt8(32 + x), UInt8(32 + y)]
-            sendRaw(Data(bytes))
+            bytes = Array("\u{1B}[<\(cb);\(x);\(y)\(suffix)".utf8)
+        } else {
+            guard x <= 223, y <= 223 else { return }
+            let encoded = pressed ? cb : (cb & ~3) | 3
+            bytes = [0x1B, UInt8(ascii: "["), UInt8(ascii: "M"), UInt8(32 + encoded), UInt8(32 + x), UInt8(32 + y)]
         }
+        var data = Data(bytes)
+        for _ in 1..<min(5, repeatCount) { data.append(contentsOf: bytes) }
+        sendRaw(data)
     }
 }

@@ -90,22 +90,24 @@ public struct TurnFold: Identifiable, Equatable, Sendable {
 public struct TurnFoldRowView: View, Equatable {
     let fold: TurnFold
     let expanded: Bool
+    let chat: Bool
     let onOpenTurnDiff: ((String) -> Void)?
     let hasOpenTurnDiff: Bool
     let toggle: () -> Void
 
-    public init(_ fold: TurnFold, expanded: Bool,
+    public init(_ fold: TurnFold, expanded: Bool, chat: Bool = false,
                 onOpenTurnDiff: ((String) -> Void)? = nil,
                 toggle: @escaping () -> Void) {
         self.fold = fold
         self.expanded = expanded
+        self.chat = chat
         self.onOpenTurnDiff = onOpenTurnDiff
         hasOpenTurnDiff = onOpenTurnDiff != nil
         self.toggle = toggle
     }
 
     public nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.fold == rhs.fold && lhs.expanded == rhs.expanded
+        lhs.fold == rhs.fold && lhs.expanded == rhs.expanded && lhs.chat == rhs.chat
             && lhs.hasOpenTurnDiff == rhs.hasOpenTurnDiff
     }
 
@@ -114,16 +116,17 @@ public struct TurnFoldRowView: View, Equatable {
             HStack(spacing: 8) {
                 Button(action: toggle) {
                     HStack(spacing: 6) {
+                        if chat { Image(systemName: "clock") }
                         Text(verbatim: fold.label)
                             .monospacedDigit()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .rotationEffect(.degrees(expanded ? 90 : 0))
                             .foregroundStyle(VeilTheme.tertiaryText)
-                        Spacer(minLength: 0)
+                        if !chat { Spacer(minLength: 0) }
                     }
-                    .font(.system(size: 13))
-                    .foregroundStyle(VeilTheme.secondaryText)
+                    .font(.system(size: chat ? 12 : 13))
+                    .foregroundStyle(chat ? VeilTheme.chatInk : VeilTheme.secondaryText)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -150,9 +153,12 @@ public struct TurnFoldRowView: View, Equatable {
                     }
                 }
             }
-            Rectangle().fill(VeilTheme.separator.opacity(0.6)).frame(height: 1)
+            if !chat { Rectangle().fill(VeilTheme.separator.opacity(0.6)).frame(height: 1) }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, chat ? 12 : 0)
+        .padding(.vertical, chat ? 6 : 0)
+        .background { if chat { Capsule().fill(VeilTheme.surface) } }
+        .frame(maxWidth: .infinity, alignment: chat ? .center : .leading)
     }
 }
 
@@ -161,6 +167,7 @@ public enum BottomLiveStatus: Equatable, Sendable {
     case waitingSubagents(count: Int)
     case queued
     case processing
+    case runningCommands(Int)
 }
 
 public struct BottomLiveStatusView: View {
@@ -182,6 +189,10 @@ public struct BottomLiveStatusView: View {
                 Image(systemName: "clock")
                     .font(.system(size: 11))
                 Text(verbatim: VeilLabels.status(.queued))
+            case let .runningCommands(count):
+                ThinkingOrbView(size: 18).frame(width: 16, height: 16)
+                Text(verbatim: VeilLabels.string("activity.running.commands \(count)"))
+                    .modifier(LiveShimmer(active: true))
             case .processing:
                 ThinkingOrbView(size: 18)
                     .frame(width: 16, height: 16)
@@ -197,6 +208,7 @@ public struct BottomLiveStatusView: View {
 /// The work between messages, folded to one line ("Ran 2 commands and edited
 /// 3 files"). While the agent works, the line shows the step it is on.
 public struct ActivityGroupView: View {
+    @Environment(\.veilChatActivity) private var chatActivity
     @Environment(\.veilToolDensity) private var toolDensity
     @Environment(\.veilOpenBrowser) private var openBrowser
     let group: ActivityGroup
@@ -228,7 +240,7 @@ public struct ActivityGroupView: View {
         self.watchCommandOutput = watchCommandOutput
     }
 
-    private var isLive: Bool { turnActive && (group.isInProgress || isLiveTrailing) }
+    private var isLive: Bool { !chatActivity && turnActive && (group.isInProgress || isLiveTrailing) }
     private var isGroupExpanded: Bool {
         isExpanded ?? (toolDensity == .detailed ? !expanded : expanded)
     }
@@ -403,7 +415,13 @@ public struct ActivityGroupView: View {
     }
 
     private var headline: String {
-        isLive ? liveHeadline : Self.summary(group)
+        if chatActivity, turnActive, group.isInProgress {
+            let count = group.items.filter { $0.kind == .command && $0.status == .inProgress }.count
+            if count > 0 {
+                return Self.summary(group) + " · " + VeilLabels.string("activity.running.commands \(count)")
+            }
+        }
+        return isLive ? liveHeadline : Self.summary(group)
     }
 
     static func running(_ item: VPItem, workspaceRoot: String? = nil) -> String {
@@ -429,6 +447,9 @@ public struct ActivityGroupView: View {
         if group.commandCount > 0 { parts.append(VeilLabels.string("activity.commands \(group.commandCount)")) }
         let edited = group.editedPaths.count
         if edited > 0 { parts.append(VeilLabels.string("activity.files \(edited)")) }
+        if group.incompleteEditCount > 0 {
+            parts.append(VeilLabels.string("activity.edits_incomplete \(group.incompleteEditCount)"))
+        }
         if group.readCount > 0 { parts.append(VeilLabels.string("activity.reads \(group.readCount)")) }
         if group.fileSearchCount > 0 { parts.append(VeilLabels.string("activity.file_searches")) }
         if group.codeSearchCount > 0 { parts.append(VeilLabels.string("activity.code_searches \(group.codeSearchCount)")) }
@@ -457,7 +478,7 @@ public struct ActivityGroupView: View {
         return sentence.prefix(1).uppercased() + sentence.dropFirst()
     }
 
-    static func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
+    static func fileName(_ path: String) -> String { HiddenControlVisuals.visualize((path as NSString).lastPathComponent) }
 }
 
 /// One step inside an expanded activity row.
@@ -536,19 +557,21 @@ struct ActivityEntryView: View {
                 ForEach(Array(item.fileChanges.enumerated()), id: \.offset) { _, change in
                     let shortPath = ActivityPathFormatter.relative(change.path, workspaceRoot: workspaceRoot)
                     let row = HStack(spacing: 7) {
-                        Image(systemName: icon(change.kind))
+                        Image(systemName: item.isAppliedFileChange ? icon(change.kind) : "doc")
                             .frame(width: 15)
                             .foregroundStyle(VeilTheme.tertiaryText)
-                        Text(verbatim: shortPath)
+                        Text(verbatim: HiddenControlVisuals.visualize(shortPath))
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(VeilTheme.primaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        ChangeCounts(additions: Int(change.additions), deletions: Int(change.deletions))
+                        if item.isAppliedFileChange {
+                            ChangeCounts(additions: Int(change.additions), deletions: Int(change.deletions))
+                        }
                         Spacer(minLength: 0)
-                        if item.status == .declined { declined }
+                        if !item.isAppliedFileChange { outcome }
                     }
-                    if let openFileDiff {
+                    if item.isAppliedFileChange, let openFileDiff {
                         Button { openFileDiff(change.path) } label: {
                             row
                                 .timelineRowHover(enabled: true)
@@ -663,21 +686,48 @@ public struct ChangeCounts: View {
     }
 }
 
+public enum VeilNoticeAction: Sendable {
+    case compactNow
+    case switchAgent(driver: String)
+}
+
 /// Host notices and errors, rendered from their codes (§19.1).
 public struct NoticeRowView: View {
     let item: VPItem
     let turnActive: Bool
-    public init(_ item: VPItem, turnActive: Bool = false) {
+    var onAction: ((VeilNoticeAction) -> Void)? = nil
+    public init(_ item: VPItem, turnActive: Bool = false, onAction: ((VeilNoticeAction) -> Void)? = nil) {
         self.item = item
         self.turnActive = turnActive
+        self.onAction = onAction
     }
 
     public var body: some View {
         if item.kind == .error, item.hasError {
-            Label { Text(verbatim: VeilLabels.error(item.error)) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+            if item.error.code == "provider.upstream_retrying", item.status == .inProgress, turnActive {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(verbatim: VeilLabels.error(item.error))
+                        .textSelection(.enabled)
+                }
                 .font(.system(size: 13))
-                .foregroundStyle(VeilTheme.danger)
+                .foregroundStyle(VeilTheme.warning)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Label {
+                    Text(verbatim: VeilLabels.error(item.error))
+                        .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(
+                    item.error.code == "provider.upstream_retrying" && item.status == .completed
+                        ? VeilTheme.secondaryText
+                        : VeilTheme.danger
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         } else if item.notice.code == "compaction", item.status == .inProgress, turnActive {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
@@ -687,10 +737,37 @@ public struct NoticeRowView: View {
             .foregroundStyle(VeilTheme.tertiaryText)
             .frame(maxWidth: .infinity, alignment: .center)
         } else {
-            Text(verbatim: Self.text(item.notice, status: item.status))
-                .font(.system(size: 12))
-                .foregroundStyle(VeilTheme.tertiaryText)
-                .frame(maxWidth: .infinity, alignment: .center)
+            HStack(spacing: 8) {
+                Text(verbatim: Self.text(item.notice, status: item.status))
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.tertiaryText)
+                if let (label, action) = Self.action(for: item.notice), let onAction {
+                    Button {
+                        onAction(action)
+                    } label: {
+                        Text(verbatim: label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(VeilTheme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(VeilTheme.accent.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    private static func action(for notice: VPNotice) -> (String, VeilNoticeAction)? {
+        switch notice.code {
+        case "switch.recommended":
+            guard let target = notice.args["to"], !target.isEmpty else { return nil }
+            return (VeilLabels.string("notice.action.switch_agent"), .switchAgent(driver: target))
+        case "thread.idle_compaction_suggested":
+            return (VeilLabels.string("notice.action.compact_now"), .compactNow)
+        default:
+            return nil
         }
     }
 
@@ -698,11 +775,57 @@ public struct NoticeRowView: View {
     /// plain ones are static strings (§19.1).
     nonisolated static func text(_ notice: VPNotice, status: VPItemStatus) -> String {
         switch notice.code {
+        case "role.selected", "role.fallback":
+            let label = [notice.args["role"], notice.args["agent"], notice.args["model"]]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            return notice.code == "role.fallback" ? VeilLabels.string("notice.role.fallback \(label)") :
+                VeilLabels.string("notice.role.selected \(label)")
+        case "integration.done":
+            return VeilLabels.string("notice.integration.done")
+        case "integration.stopped":
+            let files = HiddenControlVisuals.visualize(notice.args["files"] ?? "")
+            let reason: String = switch notice.args["step"] {
+            case "rebase": VeilLabels.string("notice.integration.rebase")
+            case "verify": VeilLabels.string("notice.integration.verify")
+            case "merge": VeilLabels.string("notice.integration.merge")
+            case "push", "pr": VeilLabels.string("notice.integration.publish")
+            default: VeilLabels.string("notice.integration.changed")
+            }
+            return files.isEmpty ? reason : reason + "\n" + files
+        case "turn.resumed":
+            return VeilLabels.string("notice.turn.resumed")
+        case "pipeline.stage":
+            return VeilLabels.string("notice.pipeline.stage")
+        case "pipeline.missing_report":
+            return VeilLabels.string("notice.pipeline.missing_report")
+        case "role.returned":
+            return VeilLabels.string("notice.role.returned \(notice.args["role"] ?? "")")
+        case "role.delivery_failed":
+            return VeilLabels.string("notice.role.delivery_failed \(notice.args["role"] ?? "")")
         case "compaction":
+            let before = notice.args["before"].flatMap(UInt64.init).map {
+                $0.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
+            }
+            let after = notice.args["after"].flatMap(UInt64.init).map {
+                $0.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
+            }
             switch status {
-            case .inProgress: return VeilLabels.string("notice.compaction.in_progress")
-            case .completed: return VeilLabels.string("notice.compaction.completed")
-            default: return VeilLabels.string("notice.compaction.failed")
+            case .inProgress:
+                if let before {
+                    return VeilLabels.string("notice.compaction.in_progress_tokens \(before)")
+                }
+                return VeilLabels.string("notice.compaction.in_progress")
+            case .completed:
+                if let before, let after {
+                    return VeilLabels.string("notice.compaction.completed_range \(before) \(after)")
+                } else if let after {
+                    return VeilLabels.string("notice.compaction.completed_after \(after)")
+                } else if let before {
+                    return VeilLabels.string("notice.compaction.completed_before \(before)")
+                }
+                return VeilLabels.string("notice.compaction.completed")
+            default:
+                return VeilLabels.string("notice.compaction.failed")
             }
         case "workspace.branch_changed":
             return VeilLabels.string("notice.workspace.branch_changed \(notice.args["from"] ?? "") \(notice.args["to"] ?? "")")
@@ -715,6 +838,12 @@ public struct NoticeRowView: View {
             return notice.args["restored"] == "1"
                 ? VeilLabels.string("notice.thread.rolled_back_files \(turns)")
                 : VeilLabels.string("notice.thread.rolled_back \(turns)")
+        case "switch.auto_applied":
+            return VeilLabels.string("notice.switch.auto_applied \(notice.args["from"] ?? "") \(notice.args["to"] ?? "")")
+        case "switch.recommended":
+            return VeilLabels.string("notice.switch.recommended \(notice.args["from"] ?? "") \(notice.args["to"] ?? "")")
+        case "thread.idle_compaction_suggested":
+            return VeilLabels.string("notice.idle_compaction_suggested \(notice.args["used"] ?? "") \(notice.args["window"] ?? "")")
         default:
             return VeilLabels.dynamic("notice.\(notice.code)", fallback: VeilLabels.string("notice.unknown"))
         }
@@ -739,6 +868,7 @@ public struct TimelineRowView: View {
     var retryActions: ((VPItem) -> AssistantRetryActions?)? = nil
     var watchCommandOutput: ((String) -> AsyncStream<CommandOutputChunk>)? = nil
     var planThreadStatus: VPThreadStatus? = nil
+    var onNoticeAction: ((VeilNoticeAction) -> Void)? = nil
 
     public init(_ row: TimelineRow, turnActive: Bool, isLiveTrailing: Bool = false,
                 workspaceRoot: String? = nil,
@@ -754,7 +884,8 @@ public struct TimelineRowView: View {
                 onEditResend: ((VPItem) -> Void)? = nil,
                 retryActions: ((VPItem) -> AssistantRetryActions?)? = nil,
                 watchCommandOutput: ((String) -> AsyncStream<CommandOutputChunk>)? = nil,
-                planThreadStatus: VPThreadStatus? = nil) {
+                planThreadStatus: VPThreadStatus? = nil,
+                onNoticeAction: ((VeilNoticeAction) -> Void)? = nil) {
         self.row = row
         self.turnActive = turnActive
         self.isLiveTrailing = isLiveTrailing
@@ -772,6 +903,7 @@ public struct TimelineRowView: View {
         self.retryActions = retryActions
         self.watchCommandOutput = watchCommandOutput
         self.planThreadStatus = planThreadStatus
+        self.onNoticeAction = onNoticeAction
     }
 
     public var body: some View {
@@ -795,8 +927,13 @@ public struct TimelineRowView: View {
                               isExpanded: isActivityExpanded, onToggleExpanded: onToggleActivityExpanded,
                               loadFullText: loadFullText, watchCommandOutput: watchCommandOutput)
         case let .plan(item): PlanCardView(item, threadStatus: planThreadStatus)
-        case let .notice(item): NoticeRowView(item, turnActive: turnActive)
+        case let .notice(item): NoticeRowView(item, turnActive: turnActive, onAction: onNoticeAction)
         case let .agentSwitch(item): AgentSwitchRowView(item)
         }
     }
+}
+
+
+extension EnvironmentValues {
+    @Entry public var veilChatActivity = false
 }

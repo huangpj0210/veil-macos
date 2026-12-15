@@ -88,6 +88,8 @@ import VeilTransport
         let base = "http://127.0.0.1:\(site.port)/"
         let script = ReplayScript(turns: [[
             .tool(id: "t1", name: "veil_browser_open", arguments: "{\"url\": \"\(base)\"}"),
+            .tool(id: "t2", name: "veil_browser_open", arguments: "{\"url\": \"\(base)#comparison\", \"newTab\": true}"),
+            .tool(id: "t3", name: "veil_browser_open", arguments: "{\"url\": \"\(base)\"}"),
             .message(id: "m", text: "Done."),
         ]])
         let env = Fixture()
@@ -133,6 +135,14 @@ import VeilTransport
         let tool = items.first { $0.kind == .toolCall }
         #expect(tool?.status == .completed, "\(tool?.toolCall?.resultSummary ?? "")")
         #expect(tool?.toolCall?.resultSummary?.contains("First use") == true)
+        // No finish call. MCP selected the original page and VP should expose
+        // only that tab after the turn, even though both tabs had the same title.
+        let calls = items.filter { $0.kind == .toolCall }
+        #expect(calls.count == 3 && calls.allSatisfy { $0.status == .completed })
+        #expect(calls.last?.toolCall?.resultSummary?.contains("\"reused\":true") == true)
+        let list: VPSurfaceListResponse = try await client.call(.surfaceList, VPSurfaceListRequest.with { $0.threadID = thread?.rawValue ?? "" })
+        #expect(list.spaces.first?.pages.map(\.label) == ["p1"])
+        #expect(list.spaces.first?.presentSurfaceID == list.spaces.first?.pages.first?.surfaceID)
         let requestStatus = await host.context.processor.read { state in approvedID.flatMap { state.requests[$0]?.status } }
         #expect(requestStatus == .resolved)
         client.close()
@@ -266,8 +276,10 @@ import VeilTransport
         let (_, events) = client.watch(.surfaceWatch, VPSurfaceWatchRequest.with { $0.surfaceID = opened.surfaceID })
         let widths = Array(stride(from: 600, through: 900, by: 30))
         let sent = OSAllocatedUnfairLock(initialState: [Int: ContinuousClock.Instant]())
+        let (started, start) = AsyncStream<Void>.makeStream()
         let driver = Task {
-            try await Task.sleep(for: .milliseconds(500))
+            var signal = started.makeAsyncIterator()
+            guard await signal.next() != nil else { return }
             for width in widths {
                 sent.withLock { $0[width * 2] = .now }
                 let _: VPEmpty = try await client.call(.surfaceConfigure, VPSurfaceConfigureRequest.with {
@@ -276,19 +288,36 @@ import VeilTransport
                 try await Task.sleep(for: .milliseconds(33))
             }
         }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            client.close()
+        }
         var lags: [Duration] = []
         let assembler = H264SampleAssembler()
-        let deadline = ContinuousClock.now + .seconds(15)
-        for try await event in events {
-            guard case let .frame(frame) = event else { continue }
-            if frame.flags & 2 != 0, assembler.configure(frame.payload) {
-                let width = Int(assembler.dimensions.width)
-                if let start = sent.withLock({ $0.removeValue(forKey: width) }) { lags.append(.now - start) }
-                if width == widths.last! * 2 { break }
+        var playing = false
+        do {
+            for try await event in events {
+                guard case let .frame(frame) = event else { continue }
+                if frame.flags & 2 != 0 {
+                    guard assembler.configure(frame.payload), playing else { continue }
+                    let width = Int(assembler.dimensions.width)
+                    if let asked = sent.withLock({ $0.removeValue(forKey: width) }) { lags.append(.now - asked) }
+                    if width == widths.last! * 2 { break }
+                } else if !playing, frame.flags & 1 != 0, assembler.sample(frame.payload, ptsMicros: frame.ptsUs) != nil {
+                    // Measure a drag on a live stream, independently of CEF and encoder startup.
+                    playing = true
+                    start.yield()
+                }
             }
-            if ContinuousClock.now > deadline { break }
+            start.finish()
+            try await driver.value
+        } catch {
+            start.finish()
+            driver.cancel()
+            Issue.record(error)
         }
-        try await driver.value
+        timeout.cancel()
+        #expect(playing, "no initial video keyframe before the drag")
         #expect(Int(assembler.dimensions.width) == widths.last! * 2)
         let worst = lags.max() ?? .seconds(99)
         let average = lags.isEmpty ? .seconds(99) : lags.reduce(.zero, +) / lags.count
@@ -335,11 +364,13 @@ import VeilTransport
         var context: UInt32 = 0
         var videoFrames = 0
         var last = VPSurfaceLayer()
+        var finalReports = 0
         do {
             for try await event in events {
                 switch event {
                 case .frame:
                     videoFrames += 1
+                    continue
                 case let .meta(meta) where meta.kind == "layer":
                     let layer = try VPSurfaceLayer(serializedBytes: meta.payload)
                     if context == 0, layer.contextID != 0, layer.width > 0 { start.yield() }
@@ -349,7 +380,14 @@ import VeilTransport
                 default:
                     continue
                 }
-                if last.width == UInt32(widths.last! * 2), last.height == 1400 { break }
+                if last.width == UInt32(widths.last! * 2), last.height == 1400 {
+                    finalReports += 1
+                    if finalReports == 2 { break }
+                    // Resync a static page after a missed final layer report.
+                    let _: VPEmpty = try await client.call(.surfaceConfigure, VPSurfaceConfigureRequest.with {
+                        $0.surfaceID = opened.surfaceID; $0.width = UInt32(widths.last!); $0.height = 700; $0.scale = 2
+                    })
+                }
             }
         } catch {}
         timeout.cancel()
@@ -358,6 +396,7 @@ import VeilTransport
         let average = lags.isEmpty ? .seconds(99) : lags.reduce(.zero, +) / lags.count
         print("layer resize: context \(context), \(lags.count)/\(widths.count) sizes shown, average \(average), worst \(worst), \(videoFrames) video frames")
         #expect(context != 0)
+        #expect(finalReports == 2)
         #expect(last.width == UInt32(widths.last! * 2) && last.height == 1400, "last shown \(last.width)x\(last.height)")
         #expect(videoFrames == 0, "a layer viewer should not get video")
         #expect(lags.count >= 6, "only \(lags.count) sizes shown during the drag")
@@ -589,6 +628,87 @@ import VeilTransport
             try await Task.sleep(for: .milliseconds(30))
         }
         #expect(title == "canPlay=probably;mse=true", "unexpected codec support title: \(title)")
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func threadSubscriptionReceivesLiveBrowserPresentWithoutSurfaceWatch() async throws {
+        guard let app = Self.kernel else { return }
+        let site = try LoopbackHTTPServer { _ in
+            .text(200, "<!doctype html><title>Live Present</title><p>Hello</p>", type: "text/html")
+        }
+        defer { site.stop() }
+        let base = "http://127.0.0.1:\(site.port)/"
+        let script = ReplayScript(turns: [[
+            .tool(id: "t1", name: "veil_browser_open", arguments: "{\"url\": \"\(base)\"}"),
+            .tool(id: "t2", name: "veil_browser_present", arguments: "{\"visible\": false}"),
+            .message(id: "m", text: "Done."),
+        ]])
+        let env = Fixture()
+        var configuration = env.configuration(script: script)
+        configuration.browserApp = app
+        let host = try await VeilHost.start(configuration)
+        try await host.probeProviders()
+        let client = try await env.client()
+        let settings: VPHostSettings = try await client.call(.settingsGet)
+        var allowed = settings
+        allowed.browserAccess = .allow
+        let _: VPHostSettings = try await client.call(.settingsPut, VPSettingsPutRequest.with { $0.settings = allowed })
+        let instances = await host.context.processor.read { Array($0.instances.values) }
+        let project = try await addProjectAt(client, path: try await env.repository())
+        let created: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
+            $0.projectID = project
+            $0.workspaceMode = .main
+            $0.selection = .with { $0.instanceID = instances[0].id.rawValue }
+        })
+        let subscription = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with {
+            $0.threadID = created.threadID
+            $0.window = 50
+        })
+
+        let observed = OSAllocatedUnfairLock(initialState: (sawShow: false, showSeq: UInt64(0), sawHide: false, model: ThreadModel()))
+        let reader = Task {
+            for try await item in subscription.items {
+                let update = try VPThreadUpdate(serializedBytes: item.payload)
+                observed.withLock { state in
+                    state.model.apply(update, seq: item.seq)
+                    if let space = state.model.browserSpace, space.presentSeq > 0 {
+                        if space.presentRequested && !space.pages.isEmpty && space.pages.contains(where: { $0.surfaceID == space.presentSurfaceID }) {
+                            state.sawShow = true
+                            state.showSeq = max(state.showSeq, space.presentSeq)
+                        } else if !space.presentRequested && state.sawShow && space.presentSeq > state.showSeq {
+                            state.sawHide = true
+                        }
+                    }
+                }
+                if observed.withLock({ $0.sawShow && $0.sawHide }) { break }
+            }
+        }
+
+        // Wait for initial snapshot before starting the turn so live deltas are exercised end-to-end.
+        let snapDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < snapDeadline {
+            if observed.withLock({ $0.model.hasSnapshot }) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(observed.withLock { $0.model.hasSnapshot })
+
+        let _: VPTurnSendResponse = try await client.call(.turnSend, VPTurnSendRequest.with {
+            $0.threadID = created.threadID
+            $0.message = .with { $0.text = "Open and hide" }
+        })
+
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            if observed.withLock({ $0.sawShow && $0.sawHide }) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let result = observed.withLock { ($0.sawShow, $0.sawHide) }
+        #expect(result.0 == true, "expected live presentRequested=true via thread.subscribe")
+        #expect(result.1 == true, "expected live presentRequested=false via thread.subscribe")
+
+        reader.cancel()
+        client.cancel(stream: subscription.sid)
         client.close()
         await host.shutdown()
     }

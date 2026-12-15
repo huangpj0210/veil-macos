@@ -376,8 +376,8 @@ extension ClaudeSession {
                 let content = block["content"]
                 let errorCode = content?["error_code"]?.string
                 let failed = block["is_error"]?.bool == true || (content?["type"]?.string?.hasSuffix("_tool_result_error") == true) || errorCode != nil
-                let fullText = ClaudeMapping.fullResultText(content) ?? content.flatMap(CodexMapping.compactJSON) ?? errorCode
-                let summary = fullText.map { CodexMapping.summarize($0) }
+                let fullText = ClaudeMapping.fullResultText(content) ?? content.flatMap(ProviderMapping.compactJSON) ?? errorCode
+                let summary = fullText.map { ProviderMapping.summarize($0) }
                 let kind = tool?.kind ?? .toolCall
                 var item = AgentItem(nativeID: id, kind: kind, status: failed ? .failed : .completed)
                 if kind == .webSearch {
@@ -413,7 +413,7 @@ extension ClaudeSession {
             let failed = itemStatus == .failed || itemStatus == .interrupted || itemStatus == .declined
             let tool = state.withLock { $0.tools[id] }
             let fullText = ClaudeMapping.fullResultText(block["content"]) ?? ClaudeMapping.fullStructuredResult(frameResult)
-            let text = fullText.map { CodexMapping.summarize($0) }
+            let text = fullText.map { ProviderMapping.summarize($0) }
             if let origin = state.withLock({ $0.childTurns[id] }) {
                 let rawDelivery = frameResult?["content"]?.string ?? ACPMapping.text(frameResult?["content"])
                     ?? block["content"]?.string ?? ACPMapping.text(block["content"]) ?? text

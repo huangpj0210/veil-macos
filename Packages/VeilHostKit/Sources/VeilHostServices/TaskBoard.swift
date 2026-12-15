@@ -79,18 +79,14 @@ public struct TaskChangeEvent: Sendable, Equatable {
 }
 
 /// Task DAG with dependencies (`blockedBy`), exclusive claims, stale-holder
-/// protection, and lane slot scheduling, persisted in `<dataDir>/tasks.sqlite`.
+/// protection, and lane slot scheduling, persisted in the host database.
 actor TaskBoard {
     private let pool: DatabasePool
     private var listeners: [UUID: @Sendable (TaskChangeEvent) async -> Void] = [:]
 
-    init(path: String) throws {
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
-        }
-        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        pool = try DatabasePool(path: path, configuration: config)
+    /// Tables live in the host database (`EngineStore.database`); one file, one writer.
+    init(database: DatabasePool) throws {
+        pool = database
         try Self.migrator.migrate(pool)
     }
 

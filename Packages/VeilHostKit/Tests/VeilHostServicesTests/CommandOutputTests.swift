@@ -83,7 +83,7 @@ import VeilProviders
         let fixture = Fixture()
         let lines = (1...12).map { "line-\($0): diagnostic output" }.joined(separator: "\n") + "\n"
         let script = ReplayScript(turns: [[
-            .command(id: "c1", command: "swift test", approval: false, exitCode: 0, output: lines),
+            .command(id: "c1", command: "swift test", approval: true, exitCode: 0, output: lines),
         ]])
         let host = try await fixture.start(script: script, pace: .milliseconds(15))
         let client = try await fixture.client()
@@ -97,6 +97,7 @@ import VeilProviders
         let created: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
             $0.workspaceMode = .scratch
             $0.selection = .with { $0.instanceID = replay.id }
+            $0.runtimeMode = .supervised
         })
 
         let threadStream = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with {
@@ -113,20 +114,31 @@ import VeilProviders
             $0.message = .with { $0.text = "Run tests" }
         })
 
-        // Wait until the command item appears as inProgress.
+        // Hold the replay command at its approval until the output subscription
+        // has actually attached, independent of scheduling across the socket.
         let started = try await follow(threadStream.items, into: initial, apply: apply, until: { model in
             model.timeline.contains { $0.kind == .command && $0.status == .inProgress }
+                && model.openRequests.contains { $0.kind == .commandApproval }
         })
         let commandItem = try #require(started.timeline.first { $0.kind == .command })
+        let approval = try #require(started.openRequests.first { $0.kind == .commandApproval })
 
         // Subscribe to live command output while the command is still running.
         let outputStream = client.subscribe(.itemOutputSubscribe, VPItemOutputSubscribeRequest.with {
             $0.itemID = commandItem.id
         })
+        var frames = outputStream.items.makeAsyncIterator()
+        let frame = try #require(try await frames.next())
+        let snapshot = try VPItemOutputUpdate(serializedBytes: frame.payload)
+        try #require(snapshot.reset && !snapshot.done && snapshot.chunk.isEmpty)
+        let _: VPEmpty = try await client.call(.requestRespond, VPRequestRespondRequest.with {
+            $0.requestID = approval.id
+            $0.decision = .with { $0.kind = .accept; $0.optionID = "accept" }
+        })
         var liveChunks = 0
         var receivedText = ""
         var sawDone = false
-        for try await frame in outputStream.items {
+        while let frame = try await frames.next() {
             let update = try VPItemOutputUpdate(serializedBytes: frame.payload)
             if update.reset { receivedText = "" }
             if !update.chunk.isEmpty {

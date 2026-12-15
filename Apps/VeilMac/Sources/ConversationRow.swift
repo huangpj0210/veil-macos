@@ -34,6 +34,8 @@ final class ConversationViewport {
     var visibleRowIDs: Set<String> = []
     var hiddenScrollAnchor: String?
     var restoredThreadID: String?
+    var pendingRestore: String?
+    var navigationEpoch = 0
 
     func handleMetrics(_ metrics: ScrollViewportMetrics) -> AutoScrollTracker.Action {
         scrollTracker.handleMetrics(metrics, now: ProcessInfo.processInfo.systemUptime)
@@ -130,7 +132,7 @@ final class ConversationViewport {
         guard let store, let window else { return }
         let workspaceRoot = thread?.workspacePath.isEmpty == false ? thread?.workspacePath : nil
         let isGit = thread?.isGit(project: project) == true
-        let changedPaths = isGit ? store.timeline.fileItems.flatMap(\.fileChanges).map(\.path) : []
+        let changedPaths = isGit ? store.timeline.fileItems.filter(\.isAppliedFileChange).flatMap(\.fileChanges).map(\.path) : []
         let resolution = MarkdownFileLinks.resolve(ref, workspaceRoot: workspaceRoot, changedPaths: changedPaths)
         if let diffPath = resolution.diffPath, isGit {
             focusDiffPath?.wrappedValue = diffPath
@@ -148,7 +150,7 @@ final class ConversationViewport {
                     return
                 }
             }
-            NSWorkspace.shared.open(URL(fileURLWithPath: filePath))
+            SafeExternalOpen.open(filePath)
         }
     }
 }
@@ -186,17 +188,87 @@ struct TurnScrubber: View {
 }
 
 struct StatusBanner: View {
+    @Environment(HostStore.self) private var host
+    @Environment(WindowModel.self) private var window
+    @State private var resuming = false
+    @State private var togglingResetResume = false
     let thread: VPThreadSummary
     let openAgents: () -> Void
+    var onRetry: (() -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(thread.status == .failed ? VeilTheme.danger : VeilTheme.warning)
-            Text(verbatim: ErrorText.describe(thread.statusError)).font(.system(size: 13)).foregroundStyle(VeilTheme.primaryText)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: ErrorText.describe(thread.statusError))
+                    .font(.system(size: 13))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if thread.status == .limited, thread.limitResetAtMs > 0 {
+                    let date = Date(timeIntervalSince1970: TimeInterval(thread.limitResetAtMs) / 1000)
+                    let formatted = Calendar.current.isDateInToday(date)
+                        ? date.formatted(date: .omitted, time: .shortened)
+                        : date.formatted(date: .abbreviated, time: .shortened)
+                    Text("thread.limit_reset_at \(formatted)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                }
+            }
             Spacer(minLength: 8)
+            if thread.status == .limited, host.isConnected {
+                Button(thread.resumeOnReset ? "thread.cancel_resume_on_reset" : "thread.resume_on_reset") {
+                    togglingResetResume = true
+                    let id = thread.id, enabled = !thread.resumeOnReset
+                    Task {
+                        defer { togglingResetResume = false }
+                        await host.perform { try await $0.resumeOnReset(thread: id, enabled: enabled) }
+                    }
+                }
+                .buttonStyle(SecondaryCapsuleStyle())
+                .disabled(togglingResetResume)
+            }
+            if !thread.restartTurnID.isEmpty, host.isConnected {
+                Button("thread.resume_interrupted") {
+                    resuming = true
+                    let id = thread.id, turn = thread.restartTurnID
+                    Task {
+                        defer { resuming = false }
+                        await host.perform { try await $0.resume(thread: id, turn: turn) }
+                    }
+                }.buttonStyle(SecondaryCapsuleStyle()).disabled(resuming)
+            }
             if thread.statusError.recovery.contains(where: { if case .runSetup = $0.kind { true } else { false } }) {
-                Button("banner.open_agents", action: openAgents).buttonStyle(SecondaryCapsuleStyle())
+                if let provider = host.shell.providers[thread.selection.instanceID],
+                   let step = SetupNextStep.of(provider, running: false) {
+                    switch step {
+                    case .configureProviders:
+                        Button(step.title) { window.providerSetup = .modelProviders(provider) }
+                            .buttonStyle(SecondaryCapsuleStyle())
+                    case .logIn where !provider.capabilities.accountLoginTargets.isEmpty:
+                        Menu(step.title) { AccountLoginButtons(provider: provider) }.fixedSize()
+                    case .logIn, .setUp, .copyCommand, .update:
+                        Button(step.title) {
+                            Task {
+                                guard let plan = await host.setupPlan(instance: provider.id) else { return }
+                                window.providerSetup = .login(provider, "", plan)
+                            }
+                        }.buttonStyle(SecondaryCapsuleStyle())
+                    default:
+                        Button("banner.open_agents", action: openAgents).buttonStyle(SecondaryCapsuleStyle())
+                    }
+                } else {
+                    Button("banner.open_agents", action: openAgents).buttonStyle(SecondaryCapsuleStyle())
+                }
+            }
+            if thread.statusError.code == VPErrorCode.workspaceFolderDenied || thread.statusError.code == VPErrorCode.workspaceFolderTimeout {
+                Button("workspace.permissions.open_settings") { WorkspacePrivacy.openSettings() }
+                    .buttonStyle(SecondaryCapsuleStyle())
+            }
+            if let onRetry {
+                Button("conversation.retry", action: onRetry)
+                    .buttonStyle(SecondaryCapsuleStyle())
             }
             if let onDismiss {
                 Button(action: onDismiss) {
@@ -219,7 +291,7 @@ struct StatusBanner: View {
 extension VPThreadStatus {
     var needsAttention: Bool {
         switch self {
-        case .waitingApproval, .waitingAnswer, .waitingGate, .failed, .limited, .cannotRun, .interrupted, .needsReview, .waitingHandback: true
+        case .waitingApproval, .waitingAnswer, .waitingGate, .failed, .limited, .cannotRun, .interrupted, .waitingHandback: true
         default: false
         }
     }
@@ -229,6 +301,7 @@ extension VPThreadStatus {
 struct ConversationRow: View, Equatable {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
+    @State private var pendingModeChange: ModeChangeConfirmation?
     let store: ThreadStore
     let row: TimelinePresentation.Row
     let turnActive: Bool
@@ -240,6 +313,8 @@ struct ConversationRow: View, Equatable {
     let isGit: Bool
     let canRollback: Bool
     let canRetry: Bool
+    /// Who said it, in a team chat (MA-50).
+    var chat: ChatPresentation? = nil
     let scheduleRevision: Int
     var planThreadStatus: VPThreadStatus? = nil
     let onToggleActivityExpanded: () -> Void
@@ -260,6 +335,7 @@ struct ConversationRow: View, Equatable {
               lhs.isGit == rhs.isGit,
               lhs.canRollback == rhs.canRollback,
               lhs.scheduleRevision == rhs.scheduleRevision,
+              lhs.chat == rhs.chat,
               lhs.planThreadStatus == rhs.planThreadStatus else {
             return false
         }
@@ -272,25 +348,40 @@ struct ConversationRow: View, Equatable {
     var body: some View {
         let value = row.value
         VStack(alignment: .leading, spacing: 10) {
-            TimelineRowView(
-                value,
-                turnActive: turnActive,
-                isLiveTrailing: isLiveTrailing && turnActive,
-                workspaceRoot: workspaceRoot,
-                threadTitle: { host.shell.threads[$0]?.title },
-                assistantMeta: isTerminalAssistant ? { meta(for: $0) } : nil,
-                openFileDiff: openFileDiff,
-                onOpenTurnDiff: isTerminalAssistant ? openTurnDiff : nil,
-                onRollbackTurn: (isTerminalAssistant && canRollback) ? onRollbackTurn : nil,
-                isActivityExpanded: isActivityExpanded,
-                onToggleActivityExpanded: onToggleActivityExpanded,
-                loadFullText: { id in Task { await store.loadFullText(itemID: id) } },
-                onFork: isTerminalAssistant ? { fork(from: $0) } : nil,
-                onEditResend: canRollback ? onEditResend : nil,
-                retryActions: (isTerminalAssistant && canRetry) ? { retryActions(for: $0) } : nil,
-                watchCommandOutput: store.watchCommandOutput,
-                planThreadStatus: planThreadStatus
-            )
+            if let chat, case let .assistant(item) = value {
+                let metadata = isTerminalAssistant ? meta(for: item) : nil
+                ChatMessageRow(chat: chat, item: item, store: store, metadata: metadata) {
+                    AssistantMessageView(item, meta: metadata,
+                                         onFork: isTerminalAssistant ? { fork(from: item) } : nil,
+                                         onOpenTurnDiff: isTerminalAssistant ? openTurnDiff : nil,
+                                         onRollbackTurn: (isTerminalAssistant && canRollback) ? onRollbackTurn : nil,
+                                         retryActions: isTerminalAssistant && canRetry ? retryActions(for: item) : nil).footer
+                }
+            } else if let chat, case let .user(item) = value {
+                ChatMessageRow(chat: chat, item: item, store: store, edit: canRollback ? onEditResend : nil) { EmptyView() }
+            } else {
+                TimelineRowView(
+                    value,
+                    turnActive: turnActive,
+                    isLiveTrailing: isLiveTrailing && turnActive,
+                    workspaceRoot: workspaceRoot,
+                    threadTitle: { host.shell.threads[$0]?.title },
+                    assistantMeta: isTerminalAssistant ? { meta(for: $0) } : nil,
+                    openFileDiff: openFileDiff,
+                    onOpenTurnDiff: isTerminalAssistant ? openTurnDiff : nil,
+                    onRollbackTurn: (isTerminalAssistant && canRollback) ? onRollbackTurn : nil,
+                    isActivityExpanded: isActivityExpanded,
+                    onToggleActivityExpanded: onToggleActivityExpanded,
+                    loadFullText: { id in Task { await store.loadFullText(itemID: id) } },
+                    onFork: isTerminalAssistant ? { fork(from: $0) } : nil,
+                    onEditResend: canRollback ? onEditResend : nil,
+                    retryActions: (isTerminalAssistant && canRetry) ? { retryActions(for: $0) } : nil,
+                    watchCommandOutput: store.watchCommandOutput,
+                    planThreadStatus: planThreadStatus,
+                    onNoticeAction: handleNoticeAction
+                )
+                .confirmModeChange($pendingModeChange)
+            }
 
             if case let .activity(group) = value, group.otherToolCount > 0 {
                 let entries = ScheduledTaskPayloadParser.extractEntries(from: group.items)
@@ -369,6 +460,52 @@ struct ConversationRow: View, Equatable {
             }
         }
     }
+
+    private func handleNoticeAction(_ action: VeilNoticeAction) {
+        guard host.connection == .connected else { return }
+        switch action {
+        case .compactNow:
+            let request = VPTurnSendRequest.with {
+                $0.threadID = store.threadID
+                $0.delivery = .queue
+                $0.message = .with {
+                    $0.text = "/compact"
+                    $0.clientMessageID = UUID().uuidString
+                }
+            }
+            Task {
+                let _: VPTurnSendResponse? = await host.call(.turnSend, request)
+            }
+        case let .switchAgent(driver: targetDriver):
+            guard !targetDriver.isEmpty else { return }
+            let target = host.shell.providers.values
+                .filter { $0.driver == targetDriver && $0.isReady && !$0.isSynthetic }
+                .sorted { ($0.isDefault ? 0 : 1, $0.id) < ($1.isDefault ? 0 : 1, $1.id) }
+                .first
+            guard let target, let thread = host.shell.threads[store.threadID] else { return }
+            let nextMode = ModelPickerSwitchDiff.modeChange(from: thread.selection.instanceID, to: target,
+                                                            mode: thread.runtimeMode, inThread: true)
+            let selection = VPModelSelection.with {
+                $0.instanceID = target.id
+                if !target.preferences.defaultModel.isEmpty {
+                    $0.model = target.preferences.defaultModel
+                }
+            }
+            let apply: () -> Void = {
+                guard let current = host.shell.threads[store.threadID], current.selection == thread.selection,
+                      current.runtimeMode == thread.runtimeMode, let live = host.shell.providers[target.id], live.isReady,
+                      ModelPickerSwitchDiff.modeChange(from: current.selection.instanceID, to: live,
+                                                      mode: current.runtimeMode, inThread: true) == nextMode else { return }
+                Task { await host.setSelection(thread: store.threadID, selection: selection, runtimeMode: nextMode) }
+            }
+            if let nextMode {
+                pendingModeChange = ModeChangeConfirmation(from: thread.runtimeMode, to: nextMode, target: target,
+                                                          selection: selection, apply: apply)
+            } else {
+                apply()
+            }
+        }
+    }
 }
 
 struct TimelineFindOverlay: View {
@@ -377,8 +514,48 @@ struct TimelineFindOverlay: View {
     let workspaceRoot: String?
     let revealRow: (String) -> Void
     let onClose: () -> Void
+    @State private var searchID: UUID?
 
     var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            bar
+            if searchID != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("conversation.searching_earlier")
+                    Button("action.cancel") { searchID = nil }
+                }
+                .padding(6)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            } else if (store.hasMoreBefore || !store.searchablePreviews.isEmpty),
+                      !find.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("conversation.search_earlier") { searchID = UUID() }
+            }
+        }
+        .font(.system(size: 12))
+        .onChange(of: find.query) { searchID = nil }
+        .task(id: searchID) {
+            guard let id = searchID else { return }
+            defer { if searchID == id { searchID = nil } }
+            let query = find.query
+            let known = Set(find.matches)
+            let generation = store.snapshotGeneration
+            while !Task.isCancelled, find.query == query, store.snapshotGeneration == generation {
+                if let preview = store.searchablePreviews.first {
+                    guard await store.ensureFullText(itemID: preview) != nil else { return }
+                } else {
+                    guard store.hasMoreBefore, await store.loadEarlier() else { return }
+                }
+                guard !Task.isCancelled, searchID == id, store.snapshotGeneration == generation else { return }
+                if let match = await find.selectNewMatch(excluding: known, query: query) {
+                    revealRow(match)
+                    return
+                }
+            }
+        }
+    }
+
+    private var bar: some View {
         TimelineFindBar(
             query: Binding(
                 get: { find.query },

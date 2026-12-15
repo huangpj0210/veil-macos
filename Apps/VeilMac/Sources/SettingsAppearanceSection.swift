@@ -5,6 +5,8 @@ import VeilUI
 /// Device-local appearance, timeline density, and diff review layout (OPS-01).
 struct SettingsAppearanceSection: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(VeilFontScale.storageKey) private var fontScaleRaw = VeilFontScale.standard.rawValue
+    @AppStorage(AgentLogo.neutralIconsKey) private var neutralIcons = AgentLogo.defaultNeutralIcons
     @AppStorage(TimelineToolDensity.storageKey) private var densityRaw = TimelineToolDensity.standard.rawValue
     @AppStorage("review.layout") private var diffLayoutRaw = DiffLayout.unified.rawValue
 
@@ -18,6 +20,7 @@ struct SettingsAppearanceSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            GuideSettings()
             SettingsCard(
                 title: "settings.appearance",
                 subtitle: "settings.appearance.explain",
@@ -34,6 +37,33 @@ struct SettingsAppearanceSection: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
+
+                Rectangle().fill(VeilTheme.separator.opacity(0.75)).frame(height: 1)
+
+                SettingsRow(
+                    "settings.appearance.font_size",
+                    description: "settings.appearance.font_size.explain"
+                ) {
+                    Picker("settings.appearance.font_size", selection: $fontScaleRaw) {
+                        ForEach(VeilFontScale.allCases) { option in
+                            Text(option.titleKey).tag(option.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+
+                Rectangle().fill(VeilTheme.separator.opacity(0.75)).frame(height: 1)
+
+                SettingsRow(
+                    "settings.appearance.neutral_icons",
+                    description: "settings.appearance.neutral_icons.desc"
+                ) {
+                    Toggle("", isOn: $neutralIcons)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
             }
 
             SettingsCard(

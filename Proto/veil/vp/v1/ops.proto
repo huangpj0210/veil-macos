@@ -1,13 +1,15 @@
 // Veil Protocol (VP) v1 — operation payloads. Architecture §11.3.
 //
-// Op names and their required scopes live in VeilProtocol (`VPOperation`),
-// next to the generated code, so the host and every client agree on them.
+// Op names, shapes and request/response types live in VeilProtocol
+// (`VPOperation`, `VPOp`), next to the generated code, so the host and every
+// client agree on them.
 syntax = "proto3";
 
 package veil.vp.v1;
 
 import "veil/vp/v1/frame.proto";
 import "veil/vp/v1/model.proto";
+import "veil/vp/v1/surface.proto";
 
 option swift_prefix = "VP";
 
@@ -21,6 +23,21 @@ message HostInfo {
   string app_version = 3;
   ProtocolVersion protocol_version = 4;
   int64 started_at_ms = 5;
+  HostPower power = 6;
+}
+
+enum SleepPolicy {
+  SLEEP_POLICY_UNSPECIFIED = 0;
+  SLEEP_POLICY_ACTIVE = 1;
+  SLEEP_POLICY_PLUGGED_IN = 2;
+  SLEEP_POLICY_NEVER = 3;
+}
+
+message HostPower {
+  SleepPolicy policy = 1;
+  bool preventing_idle_sleep = 2;
+  optional bool external_power = 3;
+  optional uint32 battery_percent = 4;
 }
 
 // project.add
@@ -101,6 +118,21 @@ message ShellUpdate {
 }
 
 // thread.list
+message ThreadSearchRequest { string query = 1; }
+message ThreadSearchMatch {
+  ThreadSummary thread = 1;
+  string excerpt = 2;
+}
+message ThreadSearchResponse { repeated ThreadSearchMatch matches = 1; }
+message SideChatRequest {
+  string thread_id = 1;
+  string question = 2;
+}
+message ThreadResumeRequest {
+  string thread_id = 1;
+  string turn_id = 2;
+}
+
 message ThreadListRequest {
   ThreadGroup group = 1;
   string project_id = 2;
@@ -133,6 +165,9 @@ message ThreadCreateRequest {
   RuntimeMode runtime_mode = 5;
   string title = 6;
   MessageInput initial_message = 7;
+  string role_id = 8;
+  ModelSelection initial_route = 9;
+  string base_branch = 10;
 }
 
 message ThreadCreateResponse {
@@ -163,6 +198,8 @@ message ThreadSnapshot {
   bool has_more_before = 5;
   // Recent native children outside the timeline window, for the inspector.
   repeated Item earlier_subagents = 6;
+  repeated DecisionReceipt recent_decisions = 7;
+  BrowserSpace browser_space = 8;
 }
 
 message ThreadDelta {
@@ -173,6 +210,7 @@ message ThreadDelta {
   // Coalesced text increments, applied in order after `items`.
   repeated TextAppend appends = 4;
   repeated RuntimeRequest requests = 5;
+  BrowserSpace browser_space = 6;
 }
 
 message ThreadUpdate {
@@ -193,6 +231,40 @@ message ThreadPageRequest {
 message ThreadPageResponse {
   repeated Item items = 1;
   bool has_more_before = 2;
+  repeated Turn turns = 3;
+}
+
+// Local-only unsent state (THR-05). Live browser context stays in memory.
+message ThreadDraft {
+  message Reference { string thread_id = 1; string title = 2; }
+  message Comment {
+    string path = 1;
+    uint32 line_number = 2;
+    string side = 3;
+    string snippet = 4;
+    string body = 5;
+  }
+  string text = 1;
+  repeated Attachment attachments = 2;
+  repeated Reference references = 3;
+  ModelSelection route = 4;
+  string role_id = 8;
+  Delivery delivery = 5;
+  repeated Comment comments = 6;
+  // Displaced edits and interrupted sends. Restored as drafts only.
+  repeated ThreadDraft saved = 7;
+}
+
+message ThreadDraftGetRequest { string thread_id = 1; }
+message ThreadDraftPutRequest {
+  string thread_id = 1;
+  uint64 expected_revision = 2;
+  ThreadDraft draft = 3; // absent clears the draft, preserving the revision
+}
+message ThreadDraftResponse {
+  uint64 revision = 1;
+  ThreadDraft draft = 2;
+  bool conflict = 3;
 }
 
 // thread.setLifecycle
@@ -210,8 +282,8 @@ message ThreadPromoteRequest {
   string name = 2;
 }
 
-// thread.markReviewed: the user looked at the latest turn's changes (§5.11).
-message ThreadMarkReviewedRequest {
+// thread.dismissRestartInterruption: dismiss the interruption notice after a host restart.
+message ThreadDismissRestartInterruptionRequest {
   string thread_id = 1;
 }
 
@@ -238,6 +310,10 @@ message TurnSendRequest {
   Delivery delivery = 3;
   // Single-turn routing (`@model`): only this turn runs on `route` (MA-23).
   ModelSelection route = 4;
+  string role_id = 5;
+  // Team chats (MA-50): the member this message is for. Empty addresses the
+  // group's lead, or the member who is speaking when the turn is steered.
+  string member_id = 6;
 }
 
 message TurnSendResponse {
@@ -263,8 +339,9 @@ message TurnCancelQueuedRequest {
 message RequestRespondRequest {
   string request_id = 1;
   Decision decision = 2;
-  // Approval signature for high-risk requests from remote devices (§12.5).
-  bytes signature = 3;
+  reserved 3;
+  // Informational only. The host also checks the peer kind and origin.
+  bool from_notification = 4;
 }
 
 // item.body
@@ -394,6 +471,8 @@ message DiffReadResponse {
   repeated CommitSummary commits = 6;
   // BASE: the ref compared against, e.g. "main" or "origin/main".
   string base_ref = 7;
+  // THREAD: set for a settled isolated delegation eligible for human review.
+  string delegation_checkpoint = 8;
 }
 
 // blob.put (THR-04, §9.6): stores an attachment on the host, content-addressed,
@@ -486,6 +565,7 @@ message FileWriteResponse {
 
 // provider.list
 message ProviderListResponse {
+  repeated string update_check_failures = 2;
   repeated ProviderInstance providers = 1;
 }
 
@@ -511,7 +591,7 @@ message ProviderUpdateResponse {
   ProviderInstance provider = 1;
 }
 
-// provider.delete (PRV-08): removes an extra instance and its isolated environment.
+// provider.delete (PRV-08): removes an instance and its isolated environment, seeding a fresh default if needed.
 message ProviderDeleteRequest {
   string instance_id = 1;
 }
@@ -529,6 +609,33 @@ message ProviderAPIKeyDeleteRequest {
   string instance_id = 1;
   // Optional upstream model provider id (e.g. "google" on Pi); empty keeps the single-provider behavior.
   string model_provider = 2;
+}
+
+// provider.cloud_config.put / delete (PRV-11)
+message ProviderCloudConfigPutRequest {
+  string instance_id = 1;
+  string cloud_provider = 2;
+  string region = 3;
+  string project_id = 4;
+  string aws_profile = 5;
+  string endpoint = 6;
+  string credential_secret = 7;
+}
+
+message ProviderCloudConfigDeleteRequest {
+  string instance_id = 1;
+}
+
+// provider.manifest.refresh (PRV-12, SEC-07)
+message ProviderManifestRefreshRequest {
+  string url = 1;
+}
+
+message ProviderManifestRefreshResponse {
+  bool updated = 1;
+  string generated_at = 2;
+  uint32 entry_count = 3;
+  string source = 4;
 }
 
 // provider.usage: read one instance's subscription without opening a turn.
@@ -549,6 +656,8 @@ message ProviderRefreshRequest {
   // A user-requested catalog harvest for one named instance. May open a
   // scratch session. Never set by periodic or automatic probes.
   bool refresh_model_catalog = 2;
+  // Explicit user action only, independent of catalog harvesting.
+  bool check_updates = 3;
 }
 
 // Whether an agent may use a host-owned surface (SRF-08). ASK is the default:
@@ -650,6 +759,9 @@ message HostSettings {
   repeated ProjectConfigOverview project_configs = 7;
   // Host-owned built-in browser settings.
   BrowserHostSettings browser_settings = 8;
+  SleepPolicy sleep_policy = 9;
+  optional bool cleanup_merged_worktrees = 10;
+  optional string summary_mode = 11;
 }
 
 message SettingsPutRequest {
@@ -684,6 +796,7 @@ message SetupPlan {
 
 // provider.setup.plan: the single next step for an agent; unset when there is none.
 message ProviderSetupPlanRequest {
+  bool for_update = 3;
   string instance_id = 1;
   // Optional vendor login variant advertised by the host.
   string login_target = 2;
@@ -708,6 +821,7 @@ message ProviderSetupCancelRequest {
 
 // provider.setup.input: keystrokes for the running step's terminal.
 message ProviderSetupInputRequest {
+  string prompt_id = 3;
   string instance_id = 1;
   bytes data = 2;
 }
@@ -728,6 +842,13 @@ enum SetupPhase {
   SETUP_PHASE_CANCELLED = 6;
 }
 
+enum SetupInteraction {
+  SETUP_INTERACTION_NONE = 0;
+  SETUP_INTERACTION_LINE = 1;
+  SETUP_INTERACTION_CONFIRM = 2;
+  SETUP_INTERACTION_TERMINAL = 3;
+}
+
 message SetupFlow {
   string instance_id = 1;
   SetupAction action = 2;
@@ -740,6 +861,10 @@ message SetupFlow {
   VeilError error = 7;
   int64 started_at_ms = 8;
   optional bool accepts_input = 9;
+  SetupAction step_action = 10;
+  SetupInteraction interaction = 11;
+  string driver = 12;
+  string prompt_id = 13;
 }
 
 message ProviderSetupUpdate {
@@ -807,6 +932,7 @@ message GitWhyResponse {
 message WorkspaceWorktreesRequest {
   string project_id = 1;
   string path = 2;
+  bool include_maintenance = 3;
 }
 
 message WorktreeInfo {
@@ -817,17 +943,23 @@ message WorktreeInfo {
   uint32 unpushed_commits = 5;
   bool is_main = 6;
   string thread_id = 7;
+  optional uint64 allocated_bytes = 8;
+  bool merged_and_clean = 9;
+  bool can_integrate = 10;
 }
 
 message WorkspaceWorktreesResponse {
   repeated WorktreeInfo worktrees = 1;
   repeated string recovery_refs = 2;
+  string baseline = 3;
+  string baseline_head = 4;
 }
 
 // workspace.cleanup (WS-09): preserve recovery snapshot if dirty, remove worktree, archive thread.
 message WorkspaceCleanupRequest {
   string thread_id = 1;
   bool delete_branch = 2;
+  bool only_merged = 3;
 }
 
 message WorkspaceCleanupResponse {
@@ -1109,4 +1241,92 @@ message ThreadRollbackResponse {
   string restored_checkpoint = 1;
   string safety_checkpoint = 2;
   uint32 rolled_back_turns = 3;
+}
+
+// git.branches (MA-03)
+message GitBranchesRequest {
+  string project_id = 1;
+}
+
+message GitBranchesResponse {
+  repeated string branches = 1;
+  string current_branch = 2;
+  string default_branch = 3;
+}
+
+// thread.resumeOnReset (PRV-09)
+message ThreadResumeOnResetRequest {
+  string thread_id = 1;
+  bool enabled = 2;
+}
+
+// history.import.* (ONB-18)
+message ImportedSessionCandidate {
+  string source = 1;
+  string session_id = 2;
+  string project_path = 3;
+  string title = 4;
+  int64 updated_at_ms = 5;
+  uint32 message_count = 6;
+}
+
+message HistoryImportScanResponse {
+  repeated ImportedSessionCandidate sessions = 1;
+}
+
+message HistoryImportRunRequest {
+  string source = 1;
+  repeated string session_ids = 2;
+}
+
+message HistoryImportRunResponse {
+  repeated string imported_thread_ids = 1;
+}
+
+// pipeline.custom.list (MA-45)
+message CustomPipelineDefinition {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  repeated string stages = 4;
+  string verify_command = 5;
+}
+
+message CustomPipelineListRequest {
+  string project_id = 1;
+}
+
+message CustomPipelineListResponse {
+  repeated CustomPipelineDefinition pipelines = 1;
+}
+
+// trigger.fire (MA-46)
+message TriggerEventRequest {
+  string kind = 1;
+  string project_id = 2;
+  string title = 3;
+  string body = 4;
+  string source_ref = 5;
+}
+
+message TriggerEventResponse {
+  string thread_id = 1;
+}
+
+// trigger.webhook.* (MA-46): opt-in loopback-only (127.0.0.1) HTTP webhook receiver.
+message TriggerWebhookStatusResponse {
+  bool enabled = 1;
+  bool running = 2;
+  uint32 port = 3;
+  string url = 4;
+  string token = 5;
+  string default_project_id = 6;
+  string last_error = 7;
+}
+
+message TriggerWebhookConfigureRequest {
+  optional bool enabled = 1;
+  optional uint32 port = 2;
+  optional string default_project_id = 3;
+  bool rotate_token = 4;
 }

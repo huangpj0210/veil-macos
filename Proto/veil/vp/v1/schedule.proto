@@ -80,6 +80,8 @@ enum SchedulePauseReason {
   SCHEDULE_PAUSE_REASON_THREAD_ARCHIVED = 2;
   SCHEDULE_PAUSE_REASON_AWAITING_USER_ACTION = 3;
   SCHEDULE_PAUSE_REASON_AGENT_UNAVAILABLE = 4;
+  // The user has not written in the chat for a week while the rules kept running (MA-56).
+  SCHEDULE_PAUSE_REASON_UNATTENDED = 5;
 }
 
 enum ScheduleRunOutcome {
@@ -111,6 +113,9 @@ message ScheduledTask {
   uint32 run_count = 17;
   int64 created_at_ms = 18;
   int64 updated_at_ms = 19;
+  // A rule of a team chat (MA-56): the member whose turn each run starts.
+  // Empty for an ordinary scheduled task.
+  string member_id = 20;
 }
 
 // schedule.list
@@ -135,6 +140,8 @@ message ScheduleCreateRequest {
   ModelSelection selection = 7;
   RuntimeMode runtime_mode = 8;
   bool paused = 9;
+  // Makes the task a rule of the team chat `thread_id` (MA-56).
+  string member_id = 10;
 }
 
 // schedule.update

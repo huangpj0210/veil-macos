@@ -41,7 +41,8 @@ public actor CommandProcessor {
     public func submit(_ envelope: CommandEnvelope) throws -> CommandReceipt {
         if let receipt = try store.receipt(for: envelope.id) { return receipt }
         let references = envelope.command.references
-        try store.hydrate(&state, turns: references.turns, requests: references.requests, threadTurnsFrom: references.threadTurnsFrom)
+        try store.hydrate(&state, turns: references.turns, requests: references.requests, items: references.items,
+                          threadTurnsFrom: references.threadTurnsFrom)
         let decision = try Decider.decide(envelope, state: state)
         let committed = try store.commit(envelope: envelope, decision: decision)
         state = decision.state
@@ -88,9 +89,19 @@ public final class EventBus: Sendable {
 
     public init() {}
 
+    /// Snapshot readers can recover a missing prefix from the store. Keep
+    /// the newest commit so even a final overflow signals the gap.
+    public func subscribeForCatchUp(bufferLimit: Int = 2048) -> (id: UUID, stream: AsyncStream<CommitNotification>) {
+        subscribe(policy: .bufferingNewest(max(1, bufferLimit)))
+    }
+
     public func subscribe(bufferLimit: Int = 2048) -> (id: UUID, stream: AsyncStream<CommitNotification>) {
+        subscribe(policy: .bufferingOldest(bufferLimit))
+    }
+
+    private func subscribe(policy: AsyncStream<CommitNotification>.Continuation.BufferingPolicy) -> (id: UUID, stream: AsyncStream<CommitNotification>) {
         let id = UUID()
-        let (stream, continuation) = AsyncStream<CommitNotification>.makeStream(bufferingPolicy: .bufferingOldest(bufferLimit))
+        let (stream, continuation) = AsyncStream<CommitNotification>.makeStream(bufferingPolicy: policy)
         continuation.onTermination = { [weak self] _ in self?.unsubscribe(id) }
         subscribers.withLock { $0[id] = continuation }
         return (id, stream)

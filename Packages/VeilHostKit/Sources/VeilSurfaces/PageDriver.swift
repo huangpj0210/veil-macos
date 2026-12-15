@@ -143,11 +143,19 @@ public final class PageDriver: Sendable {
         for session in sessions { _ = try? await channel.call(on ? "Runtime.enable" : "Runtime.disable", session: session, timeout: .seconds(2)) }
     }
 
+    /// A CDP Frame carries its hash route separately from its base URL.
+    /// Keep it in the tab identity just like navigatedWithinDocument does.
+    private static func frameURL(_ frame: JSON) -> String {
+        let url = frame["url"]?.string ?? ""
+        guard let fragment = frame["urlFragment"]?.string, !fragment.isEmpty, !url.contains("#") else { return url }
+        return url + (fragment.hasPrefix("#") ? fragment : "#" + fragment)
+    }
+
     private func absorb(_ tree: JSON?, session: String?, parent: String?) {
         guard let tree, let frame = tree["frame"], let id = frame["id"]?.string else { return }
         state.withLock { state in
             let record = FrameRecord(id: id, parent: parent ?? frame["parentId"]?.string, loader: frame["loaderId"]?.string ?? "",
-                                     url: frame["url"]?.string ?? "", session: session)
+                                     url: Self.frameURL(frame), session: session)
             state.frames[id] = record
             if parent == nil, session == nil { state.mainFrame = id }
         }
@@ -229,7 +237,7 @@ public final class PageDriver: Sendable {
         case "Page.frameNavigated":
             guard let frame = params["frame"], let id = frame["id"]?.string else { return }
             let loader = frame["loaderId"]?.string ?? ""
-            let url = frame["url"]?.string ?? ""
+            let url = Self.frameURL(frame)
             let isMain = state.withLock { state -> Bool in
                 let existing = state.frames[id]
                 state.frames[id] = FrameRecord(id: id, parent: frame["parentId"]?.string ?? existing?.parent, loader: loader, url: url,

@@ -25,20 +25,29 @@ final class HostMCPServer: Sendable {
         }
 
         let thread: ThreadID?
+        let sessionID: SessionID?
+        let reportOnly: Bool
+        let stageReporting: Bool
         let videoInput: Bool
         let inlineVideoResource: Bool
         let target: Target
         let workspacePath: String?
         let disabledGroups: Set<VPBuiltinMcpGroup>
+        let scope: SessionToolScope
 
-        init(thread: ThreadID?, videoInput: Bool = false, inlineVideoResource: Bool = false,
-             target: Target = .veil, workspacePath: String? = nil, disabledGroups: Set<VPBuiltinMcpGroup> = []) {
+        init(thread: ThreadID?, sessionID: SessionID? = nil, reportOnly: Bool = false, stageReporting: Bool = false, videoInput: Bool = false, inlineVideoResource: Bool = false,
+             target: Target = .veil, workspacePath: String? = nil, disabledGroups: Set<VPBuiltinMcpGroup> = [],
+             scope: SessionToolScope = .init(.ordinary)) {
             self.thread = thread
+            self.sessionID = sessionID
+            self.reportOnly = reportOnly
+            self.stageReporting = stageReporting || reportOnly || thread == nil
             self.videoInput = videoInput
             self.inlineVideoResource = inlineVideoResource
             self.target = target
             self.workspacePath = workspacePath
             self.disabledGroups = disabledGroups
+            self.scope = thread == nil ? .init(.discovery) : scope
         }
     }
     private let http: LoopbackHTTPServer
@@ -68,12 +77,16 @@ final class HostMCPServer: Sendable {
     var inboundURL: String { "http://127.0.0.1:\(http.port)/inbound/mcp" }
 
     private static func catalog(_ browser: BrowserService?, hostTools: HostToolDispatcher?,
-                                disabledGroups: Set<VPBuiltinMcpGroup> = []) -> [HostToolCatalog.Tool] {
+                                client: Client = Client(thread: nil)) -> [HostToolCatalog.Tool] {
         var tools: [HostToolCatalog.Tool] = []
         if hostTools != nil {
-            tools.append(contentsOf: HostToolCatalog.tools.filter { !disabledGroups.contains(VPBuiltinMcpGroup.group(forToolName: $0.name)) })
+            tools = HostToolCatalog.tools.compactMap { tool in
+                guard !client.disabledGroups.contains(.group(forToolName: tool.name)),
+                      tool.name == "veil_stage_report" ? client.stageReporting : !client.reportOnly else { return nil }
+                return client.scope.project(tool)
+            }
         }
-        if browser?.isAvailable == true && !disabledGroups.contains(.browser) {
+        if !client.reportOnly, client.scope.context != .answer, browser?.isAvailable == true, !client.disabledGroups.contains(.browser) {
             tools.append(contentsOf: BrowserCatalog.tools.map {
                 HostToolCatalog.Tool(name: $0.name, description: $0.description, schema: $0.schema, readOnly: $0.readOnly)
             })
@@ -93,14 +106,16 @@ final class HostMCPServer: Sendable {
     }
 
     /// A credential for one agent session on one thread, or discovery only.
-    func issue(for thread: ThreadID?, videoInput: Bool = false, inlineVideoResource: Bool = false,
-               disabledGroups: Set<VPBuiltinMcpGroup> = []) -> McpEndpoint {
+    func issue(for thread: ThreadID?, sessionID: SessionID? = nil, reportOnly: Bool = false, stageReporting: Bool = false, videoInput: Bool = false, inlineVideoResource: Bool = false,
+               disabledGroups: Set<VPBuiltinMcpGroup> = [], scope: SessionToolScope = .init(.ordinary)) -> McpEndpoint {
         let token = Self.randomToken()
-        tokens.withLock {
-            $0[token] = Client(thread: thread, videoInput: videoInput, inlineVideoResource: inlineVideoResource,
-                               disabledGroups: disabledGroups)
-        }
-        return McpEndpoint(url: url, token: token, bridgeExecutable: bridgeExecutable)
+        let client = Client(thread: thread, sessionID: sessionID, reportOnly: reportOnly, stageReporting: stageReporting,
+                            videoInput: videoInput, inlineVideoResource: inlineVideoResource, disabledGroups: disabledGroups, scope: scope)
+        tokens.withLock { $0[token] = client }
+        let names = Set(Self.catalog(browser, hostTools: hostTools, client: client).map(\.name))
+        var endpoint = McpEndpoint(url: url, token: token, bridgeExecutable: bridgeExecutable, builtinTools: names)
+        endpoint.collaborationTools = client.scope.collaborationTools(in: names)
+        return endpoint
     }
 
     func issueCompat(_ spec: CompatServerSpec, thread: ThreadID?, workspacePath: String? = nil) throws -> McpEndpoint {
@@ -173,21 +188,6 @@ final class HostMCPServer: Sendable {
         http.stop()
     }
 
-    private static func isLoopbackHost(_ raw: String) -> Bool {
-        var host = raw.lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
-        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" { return true }
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        var octets: [Int] = []
-        for part in parts {
-            guard !part.isEmpty, part.count <= 3, part.allSatisfy({ $0 >= "0" && $0 <= "9" }),
-                  let value = Int(part), (0...255).contains(value) else { return false }
-            octets.append(value)
-        }
-        return octets[0] == 127
-    }
-
     static func isLoopbackAuthority(_ authority: String) -> Bool {
         let trimmed = authority.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return false }
@@ -204,14 +204,14 @@ final class HostMCPServer: Sendable {
         } else {
             host = trimmed
         }
-        return isLoopbackHost(host)
+        return MCPCompatCatalog.isLoopbackHost(host)
     }
 
     static func isLoopbackOrigin(_ raw: String) -> Bool {
         guard let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host else { return false }
-        return isLoopbackHost(host)
+        return MCPCompatCatalog.isLoopbackHost(host)
     }
 
     private static func handle(_ request: LoopbackHTTPServer.Request, tokens: OSAllocatedUnfairLock<[String: Client]>,
@@ -284,14 +284,30 @@ final class HostMCPServer: Sendable {
         guard let method = message["method"]?.string else { return nil }
         guard let id = message["id"], !id.isNull else { return nil }
         let thread = client.thread
-        let tools = catalog(browser, hostTools: hostTools, disabledGroups: client.disabledGroups)
-        let browserEnabled = browser?.isAvailable == true && !client.disabledGroups.contains(.browser)
-        let hasHostTools = hostTools != nil && HostToolCatalog.tools.contains { !client.disabledGroups.contains(VPBuiltinMcpGroup.group(forToolName: $0.name)) }
+        if client.reportOnly && !["initialize", "ping", "tools/list", "tools/call"].contains(method) {
+            return error(id, -32601, "method not found")
+        }
+        let tools = catalog(browser, hostTools: hostTools, client: client)
+        let browserEnabled = tools.contains { $0.name.hasPrefix("veil_browser_") }
+        if client.scope.isMember, ["tools/call", "resources/list", "resources/read"].contains(method) {
+            // A previous speaker may still have a live session in this chat.
+            guard let thread, let session = client.sessionID, let hostTools,
+                  await hostTools.processor.read({ state in
+                      guard let parent = state.threads[thread], let id = parent.activeTurnID,
+                            let turn = state.turns[id], turn.sessionID == session, turn.status.isActive else { return false }
+                      let current = SessionToolScope(thread: parent, turn: turn)
+                      guard current.context == client.scope.context else { return false }
+                      if let name = message["params"]?["name"]?.string, let tool = tools.first(where: { $0.name == name }) {
+                          return current.project(tool) != nil
+                      }
+                      return true
+                  }) else { return error(id, -32602, "inactive session") }
+        }
         switch method {
         case "initialize":
             let requested = message["params"]?["protocolVersion"]?.string ?? protocolVersions[0]
             var guides: [String] = []
-            if hasHostTools { guides.append(HostToolCatalog.guide) }
+            if let guide = HostToolCatalog.guide(for: tools) { guides.append(guide) }
             if browserEnabled {
                 guides.append(BrowserCatalog.guide)
                 if client.videoInput {
@@ -321,12 +337,18 @@ final class HostMCPServer: Sendable {
             })])
         case "tools/call":
             guard let thread else { return error(id, -32601, "method not found") }
-            guard let name = message["params"]?["name"]?.string, tools.contains(where: { $0.name == name }) else {
+            guard let name = message["params"]?["name"]?.string else { return error(id, -32602, "unknown tool") }
+            guard tools.contains(where: { $0.name == name }) else {
+                // A resumed client may still have the former schedule schema.
+                if !client.disabledGroups.contains(.schedules), tools.contains(where: { $0.name == "veil_rule_propose" }),
+                   ["veil_schedule_create", "veil_schedule_update", "veil_schedule_delete"].contains(name) {
+                    return result(id, content(HostToolDispatcher.proposeRuleInstead))
+                }
                 return error(id, -32602, "unknown tool")
             }
             let args = message["params"]?["arguments"] ?? [:]
             if let hostTools, HostToolCatalog.tools.contains(where: { $0.name == name }) {
-                let outcome = await hostTools.call(name, arguments: args, thread: thread)
+                let outcome = await hostTools.call(name, arguments: args, thread: thread, sessionID: client.sessionID)
                 return result(id, content(outcome))
             }
             guard let browser else { return error(id, -32602, "unknown tool") }
@@ -378,7 +400,11 @@ final class HostMCPServer: Sendable {
     }
 
     static func content(_ outcome: HostToolResult) -> JSON {
-        ["content": .array([["type": "text", "text": JSON(outcome.json.text)]]), "isError": JSON(outcome.isError)]
+        var parts: [JSON] = [["type": "text", "text": JSON(outcome.json.text)]]
+        if let image = outcome.image, !outcome.isError {
+            parts.append(["type": "image", "mimeType": "image/png", "data": JSON(image.base64EncodedString())])
+        }
+        return ["content": .array(parts), "isError": JSON(outcome.isError)]
     }
 
     /// The tool result as MCP content: the structured result without its

@@ -9,6 +9,8 @@ import VeilUI
 /// in the workspace, otherwise uploaded to the host first.
 typealias ComposerAttachment = DraftAttachment
 
+private enum AttachmentReadError: Error { case unreadable, tooLarge }
+
 private struct ModelButtonBounds: PreferenceKey {
     static let defaultValue: Anchor<CGRect>? = nil
 
@@ -29,6 +31,8 @@ struct ComposerCard<Accessory: View>: View {
     @Binding var threadRefs: [ComposerThreadRef]
     /// `@model` one-shot routing for the next message (MA-23); nil keeps the
     /// thread's own selection.
+    @Binding var roleID: String
+    var roles: [VPRoleProfile] = []
     @Binding var route: VPModelSelection?
     /// Inline diff review comments queued for the next message (WS-04).
     @Binding var reviewComments: [ReviewComment]
@@ -43,6 +47,9 @@ struct ComposerCard<Accessory: View>: View {
     /// thread exists, which turns the file section off.
     let fileThreadID: String?
     var projectID: String? = nil
+    /// In a team chat (MA-50) members bring their own model and permission, so
+    /// the picker and the mode are not shown, and `@` offers the members first.
+    var chat: ThreadChatConfig? = nil
     let placeholder: String
     let provider: VPProviderInstance?
     let mode: VPRuntimeMode
@@ -57,10 +64,14 @@ struct ComposerCard<Accessory: View>: View {
     let changeMode: (VPRuntimeMode) -> Void
     let changeSelection: (VPModelSelection) -> Void
     let send: () -> Void
+    var sendBackground: (() -> Void)? = nil
     let stop: () -> Void
     @ViewBuilder let accessory: Accessory
+    @State private var emojiTarget = ComposerEmojiTarget()
+    @State private var showingEmoji = false
     @State private var height: CGFloat = ComposerTextView.minHeight
     @State private var editorFocused = false
+    @State private var isComposing = false
     @State private var picker = PanelPresentation()
     @State private var completion = CompletionModel()
     @State private var completionPanel = PanelPresentation()
@@ -69,9 +80,13 @@ struct ComposerCard<Accessory: View>: View {
     @State private var workspaceSkills: [VPWorkspaceSkill] = []
     @State private var workspaceSkillsKey = ""
     @State private var workspaceSkillTask: Task<Void, Never>?
+    @State private var isDropTargeted = false
+    @State private var quickLookURL: URL?
+    @State private var localFileURLs: [UUID: URL] = [:]
+    @State private var recorder = DesktopRecorder()
 
     private var effectiveProvider: VPProviderInstance? {
-        if let routeID = route?.instanceID, !routeID.isEmpty, let target = host.shell.providers[routeID] {
+        if let routeID = roles.first(where: { $0.id == roleID })?.selection.instanceID ?? route?.instanceID, !routeID.isEmpty, let target = host.shell.providers[routeID] {
             return target
         }
         if !selection.instanceID.isEmpty, let target = host.shell.providers[selection.instanceID] {
@@ -87,15 +102,54 @@ struct ComposerCard<Accessory: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !attachments.isEmpty || !threadRefs.isEmpty || route != nil || !reviewComments.isEmpty || !browserPageRefs.isEmpty || !browserAnnotations.isEmpty {
+            if let recordingError = recorder.lastError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VeilTheme.danger)
+                    Text(verbatim: recordingError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.danger)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        recorder.clearError()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(VeilTheme.tertiaryText)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VeilTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if !attachments.isEmpty || !threadRefs.isEmpty || !roleID.isEmpty || route != nil || !reviewComments.isEmpty || !browserPageRefs.isEmpty || !browserAnnotations.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(attachments) { item in
+                            let previewURL = previewableURL(for: item)
                             HStack(spacing: 4) {
                                 AttachmentChip(name: item.name, isImage: item.isImage, reference: item.attachment?.blobID.isEmpty ?? false)
                                     .opacity(item.isReady ? 1 : 0.5)
-                                if !item.isReady { ProgressView().controlSize(.mini) }
-                                Button { attachments.removeAll { $0.id == item.id } } label: {
+                                if let previewURL {
+                                    Button { quickLookURL = previewURL } label: {
+                                        Image(systemName: "eye").foregroundStyle(VeilTheme.tertiaryText)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(Text("inspector.files.quick_look"))
+                                    .accessibilityLabel(Text("inspector.files.quick_look"))
+                                }
+                                if let url = item.failedFile {
+                                    Button("conversation.retry") { read(url, into: item) }
+                                        .controlSize(.small)
+                                        .disabled(host.connection != .connected)
+                                } else if !item.isReady {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Button {
+                                    localFileURLs.removeValue(forKey: item.id)
+                                    attachments.removeAll { $0.id == item.id }
+                                } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(VeilTheme.tertiaryText)
                                 }
                                 .buttonStyle(.plain)
@@ -106,6 +160,16 @@ struct ComposerCard<Accessory: View>: View {
                             HStack(spacing: 4) {
                                 RefChip(text: ref.title, icon: "bubble.left.and.bubble.right")
                                 Button { threadRefs.removeAll { $0.id == ref.id } } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundStyle(VeilTheme.tertiaryText)
+                                }
+                                .buttonStyle(.plain)
+                                .help(Text("composer.chip.remove"))
+                            }
+                        }
+                        if !roleID.isEmpty {
+                            HStack(spacing: 4) {
+                                RefChip(text: roles.first(where: { $0.id == roleID && !$0.name.isEmpty })?.name ?? roleID, icon: "person.2")
+                                Button { roleID = "" } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(VeilTheme.tertiaryText)
                                 }
                                 .buttonStyle(.plain)
@@ -161,59 +225,96 @@ struct ComposerCard<Accessory: View>: View {
                 .scrollIndicators(.never)
                 .fixedSize(horizontal: false, vertical: true)
             }
-            ComposerTextView(text: $draft, height: $height, focused: $editorFocused,
-                             enabled: enabled,
-                             focusRequest: isSecondarySplitPane ? 0 : focusRequest, clickAcceptNonce: clickAcceptNonce, submit: { if canSend { send() } },
-                             pasteFiles: { urls in add(urls) },
-                             pasteImage: { data in upload(data, name: String(localized: "composer.attachment.pasted_image"), type: .png) },
-                             pasteLongText: { text in upload(Data(text.utf8), name: String(localized: "composer.attachment.pasted_text"), type: .plainText) },
-                             completionChanged: completionChanged, completionKey: completionKey,
-                             completionReplacement: { acceptReplacementText() })
-                .frame(height: height)
-                .overlay(alignment: .topLeading) {
-                    if draft.isEmpty {
-                        Text(verbatim: placeholder)
-                            .font(.system(size: 14))
-                            .foregroundStyle(VeilTheme.composerSecondaryText)
-                            .padding(.top, 4)
-                            .allowsHitTesting(false)
-                    }
-                }
-            // The editor keeps its identity (and marked text) when controls wrap.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
+            if chat != nil {
+                editor.padding(.horizontal, 4)
+                HStack(spacing: 10) {
                     inputOptions
+                    Button {
+                        showingEmoji.toggle()
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.system(size: 15))
+                            .foregroundStyle(VeilTheme.chatInk)
+                            .frame(width: 24, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverHighlightStyle(cornerRadius: 10))
+                    .background(ComposerEmojiAnchor(target: emojiTarget))
+                    .popover(isPresented: $showingEmoji, arrowEdge: .bottom) {
+                        ChatEmojiPicker { emoji in
+                            showingEmoji = false
+                            emojiTarget.choose(emoji)
+                        }
+                    }
+                    .help(Text("team.chat.emoji"))
+                    .accessibilityLabel(Text("team.chat.emoji"))
                     Spacer(minLength: 8)
                     accessory
-                    modelButton
                     sendButton
                 }
-                VStack(spacing: 8) {
+            } else {
+                editor
+                // The editor keeps its identity (and marked text) when controls wrap.
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         inputOptions
-                        Spacer(minLength: 4)
-                    }
-                    HStack(spacing: 8) {
-                        modelButton
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 8)
                         accessory
+                        modelButton
                         sendButton
+                    }
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            inputOptions
+                            Spacer(minLength: 4)
+                        }
+                        HStack(spacing: 8) {
+                            modelButton
+                            Spacer(minLength: 0)
+                            accessory
+                            sendButton
+                        }
                     }
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.leading, chat == nil ? 16 : 12)
+        .padding(.trailing, chat == nil ? 16 : 9)
+        .padding(.vertical, chat == nil ? 12 : 9)
         .background {
             // Clicking the empty margins focuses the editor, without taking
             // clicks or text selection away from the controls above it.
-            ComposerSurface(focused: editorFocused)
-                .onTapGesture {
-                    if !isSecondarySplitPane {
-                        window.focusComposer()
-                    }
+            Group {
+                if chat == nil {
+                    ComposerSurface(focused: editorFocused)
+                } else {
+                    RoundedRectangle(cornerRadius: VeilTheme.Metrics.composerRadius, style: .continuous)
+                        .fill(VeilTheme.chatSidebar)
+                        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.composerRadius, style: .continuous).stroke(
+                            editorFocused ? VeilTheme.chatAccent.opacity(0.65) : VeilTheme.border))
                 }
+            }
+            .onTapGesture { if !isSecondarySplitPane { window.focusComposer() } }
         }
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: VeilTheme.Metrics.composerRadius, style: .continuous)
+                    .strokeBorder(VeilTheme.accent, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: ComposerDropHelper.acceptedTypes, isTargeted: $isDropTargeted) { providers in
+            ComposerDropHelper.handleDrop(
+                providers: providers,
+                onFiles: { add($0) },
+                onImageData: { data in
+                    upload(data, name: String(localized: "composer.attachment.pasted_image"), type: .png)
+                }
+            )
+        }
+        .veilQuickLookPreview($quickLookURL)
+        .onAppear { consumeQueuedDropsIfNeeded() }
+        .onChange(of: host.droppedURLsByThread[fileThreadID ?? ""]) { consumeQueuedDropsIfNeeded() }
         // Keep one panel alive when ViewThatFits moves the button to another row.
         .backgroundPreferenceValue(ModelButtonBounds.self) { bounds in
             GeometryReader { geometry in
@@ -242,16 +343,16 @@ struct ComposerCard<Accessory: View>: View {
             }
         }
         .onChange(of: effectiveProvider?.id) {
-            if completion.trigger == .slash { refilter(trigger: .slash, query: completion.query ?? "") }
+            refilterSlashLikeCompletion()
         }
         .onChange(of: effectiveProvider?.slashCommands) {
-            if completion.trigger == .slash { refilter(trigger: .slash, query: completion.query ?? "") }
+            refilterSlashLikeCompletion()
         }
         .onChange(of: host.agentLibrary.catalog.revision) {
-            if completion.trigger == .slash { refilter(trigger: .slash, query: completion.query ?? "") }
+            refilterSlashLikeCompletion()
         }
         .onChange(of: host.agentLibrary.loaded) {
-            if completion.trigger == .slash { refilter(trigger: .slash, query: completion.query ?? "") }
+            refilterSlashLikeCompletion()
         }
         #if DEBUG
         // Screenshots: `-VeilPicker open` opens the model picker at launch.
@@ -263,6 +364,29 @@ struct ComposerCard<Accessory: View>: View {
         #endif
     }
 
+    private var editor: some View {
+        ComposerTextView(text: $draft, height: $height, focused: $editorFocused, isComposing: $isComposing,
+                         enabled: inThread || enabled,
+                         emojiTarget: emojiTarget, focusRequest: isSecondarySplitPane ? 0 : focusRequest, clickAcceptNonce: clickAcceptNonce, submit: { if canSend { send() } },
+                         submitBackground: sendBackground.map { bg in { if canSend { bg() } } },
+                         pasteFiles: { urls in add(urls) },
+                         pasteImage: { data in upload(data, name: String(localized: "composer.attachment.pasted_image"), type: .png) },
+                         pasteLongText: { text in upload(Data(text.utf8), name: String(localized: "composer.attachment.pasted_text"), type: .plainText) },
+                         completionChanged: completionChanged, completionKey: completionKey,
+                         completionReplacement: { acceptReplacementText() })
+            .frame(height: height)
+            .overlay(alignment: .topLeading) {
+                if draft.isEmpty && !isComposing {
+                    Text(verbatim: placeholder)
+                        .font(.system(size: 14))
+                        .lineLimit(1)
+                        .foregroundStyle(chat == nil ? VeilTheme.composerSecondaryText : VeilTheme.chatInk)
+                        .padding(.top, 4)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+
     private var multipleAccounts: Bool {
         guard let driver = provider?.driver else { return false }
         return host.shell.providers.values.filter { $0.driver == driver && $0.isOffered }.count > 1
@@ -270,14 +394,27 @@ struct ComposerCard<Accessory: View>: View {
 
     private var modelButton: some View {
         ModelPickerButton(provider: provider, selection: selection, presentation: picker, multipleAccounts: multipleAccounts)
+            .disabled(inThread && host.connection != .connected)
             .anchorPreference(key: ModelButtonBounds.self, value: .bounds) { $0 }
     }
 
     @ViewBuilder private var inputOptions: some View {
         Menu {
             Button("composer.attach") { attachFiles() }
+            Divider()
+            Button(recorder.isRecording ? "composer.record.stop" : "composer.record.start") {
+                Task {
+                    await recorder.toggle { url in
+                        add([url])
+                    }
+                }
+            }
         } label: {
-            Image(systemName: "plus").font(.system(size: 14, weight: .regular)).frame(width: 24, height: 28).contentShape(Rectangle())
+            Image(systemName: recorder.isRecording ? "record.circle.fill" : "plus")
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(recorder.isRecording ? VeilTheme.danger : VeilTheme.composerSecondaryText)
+                .frame(width: 24, height: chat == nil ? 28 : 32)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
@@ -286,27 +423,51 @@ struct ComposerCard<Accessory: View>: View {
         .foregroundStyle(VeilTheme.composerSecondaryText)
         .help(Text("composer.add"))
 
-        ModeMenu(modes: provider?.capabilities.permissionModes ?? [.supervised], mode: mode, support: provider?.capabilities.modeSupport ?? [], change: changeMode)
+        if recorder.isRecording && chat == nil {
+            Button {
+                Task {
+                    await recorder.toggle { url in
+                        add([url])
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.circle.fill")
+                    Text("composer.record.stop_pill")
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(VeilTheme.danger)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(VeilTheme.danger.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+
+        if chat == nil {
+            ModeMenu(modes: provider?.capabilities.permissionModes ?? [.supervised], mode: mode, support: provider?.capabilities.modeSupport ?? [], change: changeMode)
+                .disabled(inThread && host.connection != .connected)
+        }
     }
 
     /// The queue/steer switch sits in the model picker's footer next to the
     /// fast tier; it only matters while a turn runs and the agent can steer.
-    private var showsDelivery: Bool { running && provider?.capabilities.steer == true }
+    private var showsDelivery: Bool { roleID.isEmpty && route == nil && running && provider?.capabilities.steer == true }
 
     private var showsStop: Bool { canStop ?? running }
-    private var isStopButton: Bool { showsStop && !canSend }
+    private var isStopButton: Bool { showsStop && !canSend && attachments.isEmpty && draft.isEmpty }
 
     @ViewBuilder private var sendButton: some View {
         Button(action: isStopButton ? stop : send) {
             Image(systemName: isStopButton ? "stop.fill" : "arrow.up")
                 .font(.system(size: isStopButton ? 10 : 13, weight: .bold))
-                .foregroundStyle(isStopButton ? VeilTheme.background : .white)
+                .foregroundStyle(isStopButton ? VeilTheme.background : (chat != nil && !canSend ? VeilTheme.chatInk : .white))
                 .contentTransition(.symbolEffect(.replace))
-                .frame(width: 28, height: 28)
+                .frame(width: chat == nil ? 28 : 32, height: chat == nil ? 28 : 32)
                 .background(
                     isStopButton
                         ? VeilTheme.primaryText
-                        : (canSend ? VeilTheme.accent : VeilTheme.tertiaryText),
+                        : (chat == nil ? (canSend ? VeilTheme.accent : VeilTheme.tertiaryText) : (canSend ? VeilTheme.chatSent : VeilTheme.surface)),
                     in: Circle()
                 )
         }
@@ -337,7 +498,9 @@ struct ComposerCard<Accessory: View>: View {
         guard let match else {
             completion.files = []
             completion.browserPages = []
+            completion.members = []
             completion.threads = []
+            completion.roles = []
             completion.models = []
             completion.projectSkills = []
             completion.addedSkills = []
@@ -366,13 +529,20 @@ struct ComposerCard<Accessory: View>: View {
 
     /// Threads, models, and slash commands filter locally and immediately;
     /// files ask the host, debounced a little so a fast typist does not fan out searches.
+    private func refilterSlashLikeCompletion() {
+        guard let trigger = completion.trigger, trigger == .slash || trigger == .dollar else { return }
+        refilter(trigger: trigger, query: completion.query ?? "")
+    }
+
     private func refilter(trigger: CompletionTrigger, query: String) {
         let lowered = query.lowercased()
         if trigger == .slash || trigger == .dollar {
             fileSearch?.cancel()
             completion.files = []
             completion.browserPages = []
+            completion.members = []
             completion.threads = []
+            completion.roles = []
             completion.models = []
             if !host.agentLibrary.loaded, host.connection == .connected {
                 Task { await host.agentLibrary.load(host) }
@@ -404,6 +574,13 @@ struct ComposerCard<Accessory: View>: View {
         completion.projectSkills = []
         completion.addedSkills = []
         completion.commands = []
+        completion.members = (chat?.members ?? []).filter {
+            lowered.isEmpty || $0.name.lowercased().contains(lowered) || $0.duty.lowercased().contains(lowered)
+        }.prefix(8).map(CompletionItem.member)
+        completion.roles = roles.filter {
+            $0.workspace != .toolFree && (lowered.isEmpty || $0.id.lowercased().contains(lowered) ||
+                $0.name.lowercased().contains(lowered))
+        }.prefix(7).map(CompletionItem.role)
         let current = fileThreadID
         completion.threads = host.shell.threads.values
             .filter { $0.id != current && !$0.title.isEmpty }
@@ -411,12 +588,15 @@ struct ComposerCard<Accessory: View>: View {
             .sorted { $0.updatedAtMs > $1.updatedAtMs }
             .prefix(5)
             .map { .thread(id: $0.id, title: $0.title, driver: $0.driver) }
-        let providers = host.shell.providers.values.filter(\.isReady)
-        if lowered.isEmpty, let provider = providers.first(where: { $0.id == selection.instanceID }) ?? providers.first {
-            completion.models = ModelPickerRows.of(provider).prefix(5).map { .model(row: $0) }
-        } else {
-            completion.models = ModelPickerRows.search(query, in: providers, agentName: VeilLabels.instance, driverName: VeilLabels.driver)
-                .prefix(5).map { .model(row: $0) }
+        completion.models = []
+        if chat == nil {
+            let providers = host.shell.providers.values.filter(\.isReady)
+            if lowered.isEmpty, let provider = providers.first(where: { $0.id == selection.instanceID }) ?? providers.first {
+                completion.models = ModelPickerRows.of(provider).prefix(5).map { .model(row: $0) }
+            } else {
+                completion.models = ModelPickerRows.search(query, in: providers, agentName: VeilLabels.instance, driverName: VeilLabels.driver)
+                    .prefix(5).map { .model(row: $0) }
+            }
         }
         fileSearch?.cancel()
         guard let threadID = fileThreadID else {
@@ -470,10 +650,12 @@ struct ComposerCard<Accessory: View>: View {
     }
 
     private func acceptReplacementText() -> String {
-        guard completion.isOpen, !completion.items.isEmpty,
-              case let .command(name, _, _, appendSpace, _) = completion.items[completion.selection] else {
-            return ""
-        }
+        guard completion.isOpen, !completion.items.isEmpty else { return "" }
+        let item = completion.items[completion.selection]
+        // A member is named in the text itself, as `@Name`: the host reads the
+        // name from the message when the turn is routed (MA-50).
+        if case let .member(member) = item { return "@\(member.name) " }
+        guard case let .command(name, _, _, appendSpace, _) = item else { return "" }
         if completion.trigger == .dollar {
             return "$\(name) "
         }
@@ -493,7 +675,14 @@ struct ComposerCard<Accessory: View>: View {
             if !browserPageRefs.contains(where: { $0.surfaceID == surfaceID }) {
                 browserPageRefs.append(DraftBrowserPageRef(surfaceID: surfaceID, label: label, title: title, url: url))
             }
+        case let .role(role):
+            roleID = role.id
+            route = nil
+            delivery = .queue
+        case .member:
+            break
         case let .model(row):
+            roleID = ""
             route = ModelCatalog.choose(row.model, of: row.provider, from: selection)
         case .command:
             break
@@ -528,35 +717,83 @@ struct ComposerCard<Accessory: View>: View {
             let type = UTType(filenameExtension: url.pathExtension) ?? .data
             let image = type.conforms(to: .image) && provider?.capabilities.imageInput == true
             if let workspace, !image, url.path.hasPrefix(workspace.hasSuffix("/") ? workspace : workspace + "/") {
-                attachments.append(ComposerAttachment(name: url.lastPathComponent, isImage: false, attachment: .with {
+                let item = ComposerAttachment(name: url.lastPathComponent, isImage: false, attachment: .with {
                     $0.path = url.path
                     $0.fileName = url.lastPathComponent
                     $0.mediaType = type.preferredMIMEType ?? ""
-                }))
+                })
+                localFileURLs[item.id] = url
+                attachments.append(item)
             } else {
-                let name = url.lastPathComponent
-                let maxBlobBytes = 6 * 1024 * 1024
-                if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxBlobBytes {
-                    host.presentAttachmentTooLarge()
-                    continue
-                }
-                Task {
-                    guard let data = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: url) }).value else { return }
-                    upload(data, name: name, type: type)
-                }
+                let pending = ComposerAttachment(name: url.lastPathComponent, isImage: image)
+                localFileURLs[pending.id] = url
+                attachments.append(pending)
+                read(url, into: pending)
             }
         }
     }
 
-    private func upload(_ data: Data, name: String, type: UTType) {
+    private func previewableURL(for item: ComposerAttachment) -> URL? {
+        if let local = localFileURLs[item.id], FileManager.default.fileExists(atPath: local.path) {
+            return local
+        }
+        if let failed = item.failedFile, FileManager.default.fileExists(atPath: failed.path) {
+            return failed
+        }
+        if let path = item.attachment?.path, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    private func consumeQueuedDropsIfNeeded() {
+        guard let fileThreadID, !fileThreadID.isEmpty else { return }
+        let queued = host.consumeDroppedURLs(for: fileThreadID)
+        if !queued.isEmpty {
+            add(queued)
+        }
+    }
+
+    private func markFailed(_ pending: ComposerAttachment, source: URL?) {
+        guard let index = attachments.firstIndex(where: { $0.id == pending.id }) else { return }
+        if let source { attachments[index].failedFile = source }
+        else { attachments.remove(at: index) }
+    }
+
+    private func read(_ url: URL, into pending: ComposerAttachment) {
+        guard let index = attachments.firstIndex(where: { $0.id == pending.id }) else { return }
+        attachments[index].failedFile = nil
+        let type = UTType(filenameExtension: url.pathExtension) ?? .data
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<Data, AttachmentReadError> in
+                let file = url.resolvingSymlinksInPath()
+                guard let info = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                      info.isRegularFile == true else { return .failure(.unreadable) }
+                if let size = info.fileSize, size > 6 * 1024 * 1024 { return .failure(.tooLarge) }
+                guard let data = try? Data(contentsOf: file) else { return .failure(.unreadable) }
+                return .success(data)
+            }.value
+            guard attachments.contains(where: { $0.id == pending.id }) else { return }
+            switch result {
+            case .success(let data):
+                upload(data, name: pending.name, type: type, staged: pending, source: url)
+            case .failure(let error):
+                markFailed(pending, source: url)
+                if error == .tooLarge { host.presentAttachmentTooLarge() }
+                else { host.presentedError = VPVeilError(code: VPErrorCode.attachmentNotFound) }
+            }
+        }
+    }
+
+    private func upload(_ data: Data, name: String, type: UTType, staged: ComposerAttachment? = nil, source: URL? = nil) {
         let image = type.conforms(to: .image) && provider?.capabilities.imageInput == true
-        let pending = ComposerAttachment(name: name, isImage: image)
-        attachments.append(pending)
+        let pending = staged ?? ComposerAttachment(name: name, isImage: image)
+        if staged == nil { attachments.append(pending) }
         Task {
             // Images go as images only to agents that take image input (PRV-07).
             let mediaType = image ? (type.preferredMIMEType ?? "image/png") : (type.conforms(to: .image) ? "application/octet-stream" : type.preferredMIMEType ?? "")
             guard let uploaded = await host.uploadBlob(name: name, mediaType: mediaType, data: data) else {
-                attachments.removeAll { $0.id == pending.id }
+                markFailed(pending, source: source)
                 return
             }
             if let index = attachments.firstIndex(where: { $0.id == pending.id }) { attachments[index].attachment = uploaded }
@@ -604,341 +841,6 @@ private struct ComposerSurface: View {
     }
 }
 
-struct ModeMenu: View {
-    let modes: [VPRuntimeMode]
-    let mode: VPRuntimeMode
-    var support: [VPRuntimeModeSupport] = []
-    /// A bordered button with the menu indicator, as in the model picker's footer.
-    var bordered = false
-    let change: (VPRuntimeMode) -> Void
-
-    private var labelColor: Color {
-        if mode == .fullAccess { return VeilTheme.warning }
-        return bordered ? VeilTheme.secondaryText : VeilTheme.composerSecondaryText
-    }
-
-    var body: some View {
-        let menu = Menu {
-            ForEach(modes, id: \.self) { item in
-                Button { change(item) } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: VeilLabels.mode(item))
-                            if let native = support.nativeModeLabel(for: item), native != VeilLabels.mode(item) {
-                                Text(verbatim: native).font(.system(size: 11)).foregroundStyle(VeilTheme.secondaryText)
-                            }
-                        }
-                    } icon: { Image(systemName: item == mode ? "checkmark" : Self.icon(item)) }
-                }
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: Self.icon(mode)).font(.system(size: 11))
-                Text(verbatim: VeilLabels.mode(mode)).font(.system(size: 12.5))
-            }
-            .foregroundStyle(labelColor)
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.button)
-        Group {
-            if bordered {
-                menu.buttonStyle(.bordered).menuIndicator(.visible)
-            } else {
-                menu.buttonStyle(.plain).menuIndicator(.hidden)
-            }
-        }
-        .fixedSize()
-        .help(Text("composer.mode"))
-    }
-
-    static func icon(_ mode: VPRuntimeMode) -> String {
-        switch mode {
-        case .autoAcceptEdits: "pencil.and.outline"
-        case .auto: "wand.and.stars"
-        case .fullAccess: "exclamationmark.shield"
-        default: "hand.raised"
-        }
-    }
-}
-
-
-extension Array where Element == VPRuntimeModeSupport {
-    func row(for mode: VPRuntimeMode) -> VPRuntimeModeSupport? {
-        first { $0.mode == mode }
-    }
-
-    func nativeModeLabel(for mode: VPRuntimeMode) -> String? {
-        guard let row = row(for: mode) else { return nil }
-        let name = row.nativeName.isEmpty ? row.nativeID : row.nativeName
-        return name.isEmpty ? nil : name
-    }
-
-    func fallbackMode(for mode: VPRuntimeMode) -> VPRuntimeMode? {
-        guard let fallback = row(for: mode)?.fallback, fallback != .unspecified else { return nil }
-        return fallback
-    }
-}
-
-/// The system text view, so input methods compose normally (§19.4). Return
-/// sends; Shift- or Option-Return inserts a newline; Return that confirms an
-/// input-method candidate never sends.
-struct ComposerTextView: NSViewRepresentable {
-    /// Three lines of 14 pt text (17 pt each) plus the vertical insets: the
-    /// empty prompt box is never a single cramped line.
-    static let minHeight: CGFloat = 3 * 17 + 8
-    static let maxHeight: CGFloat = 200
-
-    @Binding var text: String
-    @Binding var height: CGFloat
-    @Binding var focused: Bool
-    var enabled: Bool = true
-    let focusRequest: Int
-    var clickAcceptNonce: Int = 0
-    let submit: () -> Void
-    var pasteFiles: ([URL]) -> Void = { _ in }
-    var pasteImage: (Data) -> Void = { _ in }
-    var pasteLongText: (String) -> Void = { _ in }
-    /// `@` / `/` completion (THR-04, THR-10): reports the active trigger & query
-    /// while live, nil when it ends; keys the panel handles return true.
-    var completionChanged: ((CompletionTrigger, String)?) -> Void = { _ in }
-    var completionKey: (CompletionKey) -> Bool = { _ in false }
-    var completionReplacement: () -> String = { "" }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = PastingTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        let textView = scroll.documentView as! NSTextView
-        textView.delegate = context.coordinator
-        textView.drawsBackground = false
-        textView.isRichText = false
-        textView.importsGraphics = false
-        textView.allowsUndo = true
-        textView.font = .systemFont(ofSize: 14)
-        textView.textColor = .labelColor
-        textView.isEditable = enabled
-        textView.insertionPointColor = .labelColor
-        textView.textContainerInset = NSSize(width: 0, height: 4)
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.isAutomaticQuoteSubstitutionEnabled = false
-        textView.isAutomaticDashSubstitutionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
-        textView.string = text
-        context.coordinator.textView = textView
-        (textView as? PastingTextView)?.paster = context.coordinator
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.parent = self
-        guard let textView = coordinator.textView else { return }
-        if textView.isEditable != enabled {
-            textView.isEditable = enabled
-        }
-        if textView.string != text, !textView.hasMarkedText() {
-            textView.string = text
-            coordinator.measure()
-            coordinator.updateCompletion()
-        }
-        if coordinator.focusRequest != focusRequest {
-            coordinator.focusRequest = focusRequest
-            Task { @MainActor in textView.window?.makeFirstResponder(textView) }
-        }
-        if coordinator.clickAcceptNonce != clickAcceptNonce {
-            coordinator.clickAcceptNonce = clickAcceptNonce
-            Task { @MainActor in coordinator.acceptSelectedFromPanel() }
-        }
-    }
-
-    @MainActor final class Coordinator: NSObject, NSTextViewDelegate, ComposerPaster {
-        var parent: ComposerTextView
-        weak var textView: NSTextView?
-        var focusRequest = -1
-        var clickAcceptNonce = 0
-
-        init(_ parent: ComposerTextView) { self.parent = parent }
-
-        func focusChanged(_ focused: Bool) {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.parent.focused = focused
-                if !focused {
-                    self.completionToken = nil
-                    self.lastCompletion = nil
-                    self.parent.completionChanged(nil)
-                }
-            }
-        }
-
-        func paste(files: [URL]) { parent.pasteFiles(files) }
-        func paste(image: Data) { parent.pasteImage(image) }
-        func paste(longText: String) { parent.pasteLongText(longText) }
-
-        func textDidChange(_ notification: Notification) {
-            guard let textView else { return }
-            parent.text = textView.string
-            measure()
-            updateCompletion()
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            updateCompletion()
-        }
-
-        /// The live `@` token's range in the text view, if any. A token starts
-        /// at `@` at the very start or after whitespace and runs to the cursor
-        /// without whitespace; anything else is ordinary text (§19.4, THR-04).
-        private var completionToken: NSRange?
-
-        func updateCompletion() {
-            guard let textView else { return }
-            let cursor = textView.selectedRange().location
-            let string = textView.string as NSString
-            let scanned = !textView.hasMarkedText() ? CompletionTokenScanner.scan(string: string, cursor: cursor) : nil
-            completionToken = scanned?.token
-            let next: (CompletionTrigger, String)? = scanned.map { ($0.trigger, $0.query) }
-            let same = switch (next, lastCompletion) {
-            case (.none, .none): true
-            case let (.some(a), .some(b)): a.0 == b.0 && a.1 == b.1
-            default: false
-            }
-            guard !same else { return }
-            lastCompletion = next
-            parent.completionChanged(next)
-        }
-
-        private var lastCompletion: (CompletionTrigger, String)?
-
-        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            if completionToken != nil, !textView.hasMarkedText() {
-                switch selector {
-                case #selector(NSResponder.moveUp(_:)):
-                    if parent.completionKey(.up) { return true }
-                case #selector(NSResponder.moveDown(_:)):
-                    if parent.completionKey(.down) { return true }
-                case #selector(NSResponder.insertTab(_:)):
-                    let replacement = parent.completionReplacement()
-                    if parent.completionKey(.accept) { acceptCompletion(in: textView, replacement: replacement); return true }
-                case #selector(NSResponder.cancelOperation(_:)):
-                    if parent.completionKey(.cancel) { return true }
-                case #selector(NSResponder.insertNewline(_:)):
-                    let flags = NSApp.currentEvent?.modifierFlags ?? []
-                    if !flags.contains(.shift), !flags.contains(.option) {
-                        let replacement = parent.completionReplacement()
-                        if parent.completionKey(.accept) {
-                            acceptCompletion(in: textView, replacement: replacement)
-                            return true
-                        }
-                    }
-                default:
-                    break
-                }
-            }
-            guard selector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() else { return false }
-            let flags = NSApp.currentEvent?.modifierFlags ?? []
-            if flags.contains(.shift) || flags.contains(.option) {
-                textView.insertNewlineIgnoringFieldEditor(nil)
-            } else {
-                parent.submit()
-            }
-            return true
-        }
-
-        /// The panel accepted a row: `@` removes the token (turned into a chip),
-        /// while `/` replaces it with the chosen command. Insertion keeps undo intact.
-        private func acceptCompletion(in textView: NSTextView, replacement: String) {
-            guard let token = completionToken, token.location + token.length <= (textView.string as NSString).length else { return }
-            if replacement.hasPrefix("/"), replacement.last?.isWhitespace != true {
-                lastCompletion = (.slash, String(replacement.dropFirst()))
-            }
-            textView.insertText(replacement, replacementRange: token)
-        }
-
-        func acceptSelectedFromPanel() {
-            guard let textView, completionToken != nil, !textView.hasMarkedText() else { return }
-            let replacement = parent.completionReplacement()
-            if parent.completionKey(.accept) {
-                acceptCompletion(in: textView, replacement: replacement)
-            }
-        }
-
-        /// Starts at three lines, grows with the text up to about eleven,
-        /// then scrolls.
-        func measure() {
-            guard let textView else { return }
-            let width = max(textView.bounds.width, 100)
-            let font = textView.font ?? .systemFont(ofSize: 14)
-            var string = textView.string.isEmpty ? " " : textView.string
-            if string.hasSuffix("\n") { string += " " }
-            let bounds = (string as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
-                                                           options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-            let natural = ceil(bounds.height) + textView.textContainerInset.height * 2
-            let next = min(max(natural, ComposerTextView.minHeight), ComposerTextView.maxHeight)
-            textView.enclosingScrollView?.hasVerticalScroller = natural > ComposerTextView.maxHeight
-            guard abs(next - parent.height) > 0.5 else { return }
-            Task { @MainActor [weak self] in self?.parent.height = next }
-        }
-    }
-}
-
-@MainActor protocol ComposerPaster: AnyObject {
-    func focusChanged(_ focused: Bool)
-    func measure()
-    func paste(files: [URL])
-    func paste(image: Data)
-    func paste(longText: String)
-}
-
-/// Pasted files and images become attachments, and so does text too long to
-/// read in the prompt box (THR-04). Everything else pastes as usual.
-final class PastingTextView: NSTextView {
-    static let longPasteCharacters = 4000
-    static let longPasteLines = 80
-    weak var paster: ComposerPaster?
-
-    override func becomeFirstResponder() -> Bool {
-        guard super.becomeFirstResponder() else { return false }
-        paster?.focusChanged(true)
-        return true
-    }
-
-    override func resignFirstResponder() -> Bool {
-        guard super.resignFirstResponder() else { return false }
-        paster?.focusChanged(false)
-        return true
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        let previousWidth = bounds.width
-        super.setFrameSize(newSize)
-        if bounds.width != previousWidth, !string.isEmpty { paster?.measure() }
-    }
-
-    override func paste(_ sender: Any?) {
-        let board = NSPasteboard.general
-        if let paster {
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-                return paster.paste(files: urls)
-            }
-            if let png = board.data(forType: .png) ?? board.data(forType: .tiff).flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }) {
-                return paster.paste(image: png)
-            }
-            if let text = board.string(forType: .string),
-               text.count > Self.longPasteCharacters || text.split(whereSeparator: \.isNewline).count > Self.longPasteLines {
-                return paster.paste(longText: text)
-            }
-        }
-        super.paste(sender)
-    }
-}
-
-
 /// A referenced thread or a one-shot model route on the next message (THR-04),
 /// styled like the attachment chips.
 private struct RefChip: View {
@@ -958,5 +860,44 @@ private struct RefChip: View {
         .background(VeilTheme.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(VeilTheme.border.opacity(0.6)))
         .frame(maxWidth: 220)
+    }
+}
+
+private struct ChatEmojiPicker: View {
+    let choose: (String?) -> Void
+    private static let rows = ["👍👏🙏🤝🙌💪👌❤️", "😀😂🥳😍😎🤔😅😭", "✅🎉🚀🔥💡👀🐛🛠️"]
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Grid(horizontalSpacing: 2, verticalSpacing: 2) {
+                ForEach(Self.rows, id: \.self) { row in
+                    GridRow {
+                        ForEach(row.map { String($0) }, id: \.self) { emoji in
+                            Button { choose(emoji) } label: {
+                                Text(verbatim: emoji)
+                                    .font(.system(size: 21))
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(Text("team.chat.insert \(emoji)"))
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button { choose(nil) } label: {
+                HStack {
+                    Label("team.chat.emoji", systemImage: "magnifyingglass")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption)
+                }
+                .foregroundStyle(.secondary)
+                .padding(6)
+                .contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(HoverHighlightStyle(cornerRadius: 7))
+        .fixedSize()
+        .padding(10)
     }
 }

@@ -80,7 +80,7 @@ extension PiSession {
         let success = frame["success"]?.bool == true
 
         if id == nil, command == "parse", !success {
-            let msg = frame["error"]?.string ?? frame["error"].flatMap { PiMapping.compactJSON($0) } ?? "parse_error"
+            let msg = frame["error"]?.string ?? frame["error"].flatMap { ProviderMapping.compactJSON($0) } ?? "parse_error"
             failActiveTurn(message: msg)
             return
         }
@@ -94,7 +94,7 @@ extension PiSession {
         guard matchesPrompt else { return }
 
         if !success {
-            let msg = frame["error"]?.string ?? frame["error"].flatMap { PiMapping.compactJSON($0) } ?? "prompt_failed"
+            let msg = frame["error"]?.string ?? frame["error"].flatMap { ProviderMapping.compactJSON($0) } ?? "prompt_failed"
             failActiveTurn(message: msg)
             return
         }
@@ -159,7 +159,7 @@ extension PiSession {
 
     private func handleExtensionError(_ frame: JSONValue) {
         let raw = frame["error"]?.string ?? frame["message"]?.string
-            ?? frame["error"].flatMap { PiMapping.compactJSON($0) }
+            ?? frame["error"].flatMap { ProviderMapping.compactJSON($0) }
             ?? "extension_error"
         let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }

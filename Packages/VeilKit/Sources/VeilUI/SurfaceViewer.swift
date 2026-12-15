@@ -37,10 +37,6 @@ private final class SessionCleanup: Sendable {
         }
     }
 
-    func updateFlush(_ flushTask: Task<Void, Never>?) {
-        state.withLock { $0.flushTask = flushTask }
-    }
-
     func tearDown() {
         let snapshot = state.withLock { state -> State in
             defer {
@@ -75,7 +71,7 @@ public final class SurfaceSession {
     public private(set) var caption: VPOverlayLabel?
     public private(set) var pulse: (point: VPOverlayPoint, id: Int)?
     /// Frame size in pixels.
-    public private(set) var videoSize = CGSize(width: 1280, height: 800)
+    public private(set) var videoSize = CGSize.zero
     /// Where the picture is, in viewer points.
     public private(set) var displayRect = CGRect.zero
     public private(set) var ended = false
@@ -97,17 +93,14 @@ public final class SurfaceSession {
     @ObservationIgnored private let cleanup = SessionCleanup()
     @ObservationIgnored private var container = CGSize.zero
     @ObservationIgnored private var pixelScale = 2.0
-    @ObservationIgnored private var fitted: VPSurfaceConfigureRequest?
     @ObservationIgnored private var wantedFit: VPSurfaceConfigureRequest?
+    @ObservationIgnored private var acceptedFit: VPSurfaceConfigureRequest?
     @ObservationIgnored private var fitTask: Task<Void, Never>?
-    @ObservationIgnored private var fitGeneration: UInt64 = 0
-    @ObservationIgnored private var fitting = false
-    @ObservationIgnored private var immediateFit = false
-    @ObservationIgnored private var lastFit = ContinuousClock.now - .seconds(1)
-    @ObservationIgnored private var lastMirror = ContinuousClock.now - .seconds(1)
-    @ObservationIgnored private var lastMismatchFit = ContinuousClock.now - .seconds(5)
+    @ObservationIgnored private var fitDelay: Task<Void, Never>?
+    @ObservationIgnored private var lastFit: ContinuousClock.Instant?
     @ObservationIgnored private var mismatchRetryTask: Task<Void, Never>?
     @ObservationIgnored private var mismatchRetryCount = 0
+    @ObservationIgnored private var lastMirror = ContinuousClock.now - .seconds(1)
     /// Chromium's GPU `CAContext` while presenting the page; screencast video is off meanwhile.
     @ObservationIgnored private var hostLayer: CALayer?
     @ObservationIgnored private var layerContext: UInt32 = 0
@@ -164,10 +157,7 @@ public final class SurfaceSession {
                     case let .item(item):
                         self.receivedEventsCount &+= 1
                         if let update = try? VPSurfaceWatchUpdate(serializedBytes: item.payload) {
-                            self.page = update.page
-                            self.space = update.space
-                            self.cursor = update.cursor
-                            self.sendFit()
+                            self.apply(update)
                         }
                     default:
                         break
@@ -183,28 +173,7 @@ public final class SurfaceSession {
     }
 
     private func handleStreamEnded() {
-        task = nil
-        activeRunID = nil
-        flushTask?.cancel()
-        flushTask = nil
-        mismatchRetryTask?.cancel()
-        mismatchRetryTask = nil
-        mismatchRetryCount = 0
-        fitGeneration &+= 1
-        fitTask?.cancel()
-        fitTask = nil
-        fitting = false
-        immediateFit = false
-        pending = []
-        wantedFit = nil
-        fitted = nil
-        removeHostLayer()
-        decoder.output = nil
-        decoder.onDecodeFailure = nil
-        decoder.invalidate()
-        if let inputSID { client.closeInput(inputSID) }
-        inputSID = nil
-        cleanup.tearDown()
+        stop()
         ended = true
     }
 
@@ -214,20 +183,12 @@ public final class SurfaceSession {
         task = nil
         flushTask?.cancel()
         flushTask = nil
-        mismatchRetryTask?.cancel()
-        mismatchRetryTask = nil
-        mismatchRetryCount = 0
-        fitGeneration &+= 1
-        fitTask?.cancel()
-        fitTask = nil
-        fitting = false
-        immediateFit = false
+        cancelFit()
+        wantedFit = nil
         pending = []
         // A cached tab must learn the current controller again on reactivation.
         page = VPBrowserPage()
         overlay = VPSurfaceOverlay()
-        wantedFit = nil
-        fitted = nil
         removeHostLayer()
         decoder.output = nil
         decoder.onDecodeFailure = nil
@@ -244,7 +205,7 @@ public final class SurfaceSession {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contents = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
-        let rect = place(size)
+        place(size)
         CATransaction.commit()
         if let color = FrameDecoder.edgeColor(buffer), color != edgeColor {
             edgeColor = color
@@ -258,7 +219,7 @@ public final class SurfaceSession {
                 mirroredFrame = DebugFrameMirror.image(buffer)
             }
         }
-        followFit(rect)
+        verifyFit()
     }
 
     /// The kernel forwards Chromium's GPU `CAContext` (or context 0 when unavailable,
@@ -285,8 +246,8 @@ public final class SurfaceSession {
         }
         guard info.width > 0, info.height > 0 else { return }
         layerScale = info.scale >= 1 ? info.scale : pixelScale
-        let rect = place(CGSize(width: Int(info.width), height: Int(info.height)))
-        followFit(rect)
+        place(CGSize(width: Int(info.width), height: Int(info.height)))
+        verifyFit()
     }
 
     private func removeHostLayer() {
@@ -299,164 +260,162 @@ public final class SurfaceSession {
         layerContext = 0
     }
 
-    /// Puts a picture of `pixels` where `placement` says. The layer is scaled
-    /// like the video would be when the page is larger than the viewer.
-    @discardableResult
-    private func place(_ pixels: CGSize) -> CGRect {
-        let scale = hostLayer != nil ? layerScale : nil
-        let rect = placement(for: pixels, scale: scale)
+    /// Unscaled page dimensions in points, independent of viewer transforms.
+    private var nativeSize: CGSize {
+        let scale = hostLayer != nil ? layerScale : (page.viewportOverrideScale > 0 ? page.viewportOverrideScale : pixelScale)
+        return CGSize(width: videoSize.width / scale, height: videoSize.height / scale)
+    }
+
+    private func place(_ pixels: CGSize) {
+        if pixels != videoSize { videoSize = pixels }
+        reposition()
+    }
+
+    /// Keep live pages at 1:1 between compositor commits so text doesn't
+    /// shrink and grow on every drag tick. Only scale a fixed viewport.
+    private func reposition() {
+        guard videoSize.width > 0, videoSize.height > 0 else { return }
+        let size = nativeSize
+        let ratio = page.viewportOverrideWidth > 0 && container.width > 0 && container.height > 0
+            ? min(1, container.width / size.width, container.height / size.height) : 1
+        let rect = CGRect(x: 0, y: 0, width: size.width * ratio, height: size.height * ratio)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.frame = rect
-        if let hostLayer, let scale {
-            let points = pixels.width / scale
-            let ratio = points > 0 ? rect.width / points : 1
-            hostLayer.setAffineTransform(abs(ratio - 1) < 0.0001 ? .identity : CGAffineTransform(scaleX: ratio, y: ratio))
-        }
+        hostLayer?.setAffineTransform(ratio == 1 ? .identity : CGAffineTransform(scaleX: ratio, y: ratio))
         CATransaction.commit()
-        if pixels != videoSize { videoSize = pixels }
         if rect != displayRect { displayRect = rect }
-        return rect
     }
 
-    /// The page should end up at the viewer's size (unless overridden); ask again if it did not.
-    private func followFit(_ rect: CGRect) {
-        if mayFit, container.width > 0, container.height > 0 {
-            let targetWidth = min(3840, max(320, container.width.rounded()))
-            let targetHeight = min(2400, max(240, container.height.rounded()))
-            if abs(rect.width - targetWidth) <= 2, abs(rect.height - targetHeight) <= 2 {
-                mismatchRetryTask?.cancel()
-                mismatchRetryTask = nil
-                mismatchRetryCount = 0
-            } else if !fitting {
-                if ContinuousClock.now - lastMismatchFit > .milliseconds(500) {
-                    lastMismatchFit = .now
-                    mismatchRetryTask?.cancel()
-                    mismatchRetryTask = nil
-                    fitted = nil
-                    fit(to: container, scale: pixelScale)
-                }
-            } else if mismatchRetryTask == nil, mismatchRetryCount < 3 {
-                mismatchRetryCount += 1
-                mismatchRetryTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    guard let self, !Task.isCancelled else { return }
-                    self.mismatchRetryTask = nil
-                    self.resyncIfNeeded()
-                }
-            }
+    private func apply(_ update: VPSurfaceWatchUpdate) {
+        let wasAutomatic = mayFit
+        let oldScale = page.viewportOverrideScale
+        page = update.page
+        space = update.space
+        cursor = update.cursor
+        if wasAutomatic != mayFit || oldScale != page.viewportOverrideScale {
+            reposition()
+        }
+        if wasAutomatic != mayFit {
+            if mayFit { sendFit(immediate: true) } else { cancelFit() }
         }
     }
 
-    /// Ensures the page's rendered frame matches the visible container unless viewport is overridden.
+    /// Only a native-size match confirms that the page actually followed the panel.
+    private var matchesViewport: Bool {
+        guard let target = wantedFit else { return false }
+        let size = nativeSize
+        return abs(size.width - CGFloat(target.width)) < 1 && abs(size.height - CGFloat(target.height)) < 1
+    }
+
+    private func cancelFitRetry() {
+        mismatchRetryTask?.cancel()
+        mismatchRetryTask = nil
+    }
+
+    private func cancelFit() {
+        cancelFitRetry()
+        mismatchRetryCount = 0
+        fitDelay?.cancel()
+        fitDelay = nil
+        fitTask?.cancel()
+        fitTask = nil
+        acceptedFit = nil
+    }
+
+    /// An ACK only means the host accepted the request. Static pages may never
+    /// produce another frame, so verify after the ACK as well as on every frame.
+    private func verifyFit() {
+        guard mayFit, wantedFit != nil, fitTask == nil, fitDelay == nil else { return }
+        if acceptedFit == wantedFit, matchesViewport {
+            cancelFitRetry()
+            return
+        }
+        // Bound retries per layout, even if another window also sizes this page.
+        guard mismatchRetryTask == nil, mismatchRetryCount < 3 else { return }
+        let delay = Duration.milliseconds(180 << mismatchRetryCount)
+        mismatchRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.mismatchRetryTask = nil
+            self.mismatchRetryCount += 1
+            self.resyncIfNeeded()
+        }
+    }
+
     public func resyncIfNeeded() {
-        guard mayFit, container.width > 0, container.height > 0 else { return }
-        let targetWidth = min(3840, max(320, container.width.rounded()))
-        let targetHeight = min(2400, max(240, container.height.rounded()))
-        if displayRect == .zero || abs(displayRect.width - targetWidth) > 2 || abs(displayRect.height - targetHeight) > 2 {
-            fitted = nil
-            fit(to: container, scale: pixelScale, immediate: true)
-        }
+        guard mayFit, wantedFit != nil else { return }
+        if !matchesViewport { acceptedFit = nil }
+        sendFit(immediate: true)
     }
 
-    /// 1:1 at the top-left; scaled down only if the page is larger than the viewer (while an agent holds it or viewport is overridden).
-    /// `scale` is the page's own device scale when known (the layer reports it).
-    private func placement(for pixels: CGSize, scale: Double? = nil) -> CGRect {
-        let activeScale = scale ?? (page.viewportOverrideScale > 0 ? page.viewportOverrideScale : pixelScale)
-        var size = CGSize(width: pixels.width / activeScale, height: pixels.height / activeScale)
-        if container.width > 0, container.height > 0, size.width > container.width + 1 || size.height > container.height + 1,
-           (!personMayAct || page.viewportOverrideWidth > 0) {
-            let ratio = min(container.width / size.width, container.height / size.height)
-            size = CGSize(width: size.width * ratio, height: size.height * ratio)
-        }
-        return CGRect(origin: .zero, size: size)
-    }
-
-    /// The viewer changed size. The page follows at once, latest size wins: at most every 33 ms
-    /// for video (each size is a new keyframe), every 8 ms for the layer. Until its next frame
-    /// the current one stays where it is.
     func containerChanged(_ size: CGSize, scale: Double) {
         guard size.width > 0, size.height > 0 else { return }
-        let previous = container
         let nextScale = max(1, scale)
-        let scaleChanged = nextScale != pixelScale
-        if size != container || scaleChanged {
-            mismatchRetryCount = 0
-        }
+        guard size != container || nextScale != pixelScale else { return }
+        let jump = abs(size.width - container.width) >= 120 || abs(size.height - container.height) >= 120
+        let needsPlacement = page.viewportOverrideWidth > 0 || nextScale != pixelScale
         container = size
         pixelScale = nextScale
-        if (!personMayAct || scaleChanged), videoSize.width > 0, videoSize.height > 0 {
-            place(videoSize)
-        }
-        let isLargeJump = previous.width > 0 && previous.height > 0
-            && (abs(size.width - previous.width) >= 120 || abs(size.height - previous.height) >= 120)
-        fit(to: size, scale: pixelScale, immediate: hostLayer != nil && personMayAct && isLargeJump)
+        if needsPlacement { reposition() }
+        fit(to: size, scale: pixelScale, immediate: jump)
     }
 
-    /// The page takes the viewer's size, like a browser window; throttled to 200 ms while an agent holds it
-    /// (the host defers mid-batch resizes until the active action batch finishes).
+    /// Keep the latest target even across an explicit viewport override.
     public func fit(to size: CGSize, scale: Double, immediate: Bool = false) {
         guard size.width > 0, size.height > 0 else { return }
-        wantedFit = .with {
+        let request = VPSurfaceConfigureRequest.with {
             $0.surfaceID = surfaceID
             $0.width = UInt32(min(3840, max(320, size.width.rounded())))
             $0.height = UInt32(min(2400, max(240, size.height.rounded())))
             $0.scale = min(max(scale, 1), 3)
         }
-        if immediate {
-            immediateFit = true
+        if wantedFit != request {
+            wantedFit = request
+            cancelFitRetry()
+            mismatchRetryCount = 0
         }
-        sendFit()
+        sendFit(immediate: immediate)
     }
 
-    private func sendFit() {
-        // Layout can precede the first watch update. Wait for the first watch update
-        // before sending configures, and preserve explicit viewport overrides.
-        guard !fitting, wantedFit != nil, mayFit else { return }
-        guard wantedFit != fitted else {
-            wantedFit = nil
-            immediateFit = false
+    /// One configure at a time. Native layers follow every layout pass.
+    /// Only throttle video, where a new size requires a new keyframe.
+    private func sendFit(immediate: Bool = false) {
+        guard mayFit, wantedFit != nil else { return }
+        if immediate {
+            fitDelay?.cancel()
+            fitDelay = nil
+            lastFit = nil
+        }
+        guard fitTask == nil, fitDelay == nil else { return }
+        guard wantedFit != acceptedFit else {
+            verifyFit()
             return
         }
-        let bypassThrottle = immediateFit
-        immediateFit = false
-        let interval: Duration = personMayAct ? (hostLayer != nil ? .milliseconds(8) : .milliseconds(33)) : .milliseconds(200)
-        let wait: Duration = bypassThrottle ? .zero : (lastFit + interval - ContinuousClock.now)
-        let generation = fitGeneration
-        fitting = true
-        fitTask = Task { [weak self] in
-            if wait > .zero { try? await Task.sleep(for: wait) }
-            guard let self, !Task.isCancelled, self.fitGeneration == generation else { return }
-            defer {
-                if self.fitGeneration == generation {
-                    self.fitTask = nil
-                    self.fitting = false
-                    self.sendFit()
-                }
+        if hostLayer == nil, let lastFit, lastFit + .milliseconds(33) > .now {
+            fitDelay = Task { [weak self] in
+                try? await Task.sleep(until: lastFit + .milliseconds(33), clock: .continuous)
+                guard let self, !Task.isCancelled else { return }
+                self.fitDelay = nil
+                self.sendFit()
             }
-            // Both the viewport and override state can change during the wait.
-            guard self.mayFit, let request = self.wantedFit else { return }
-            self.wantedFit = nil
-            guard request != self.fitted else { return }
-            self.lastFit = .now
-            let succeeded = (try? await self.client.call(.surfaceConfigure, request, as: VPEmpty.self)) != nil
-            guard !Task.isCancelled, self.fitGeneration == generation else { return }
-            if succeeded {
-                self.fitted = request
-            }
+            return
+        }
+        fitTask = Task { [weak self, client] in
+            // AppKit can assign several bounds in one layout pass.
+            guard !Task.isCancelled, let request = self?.wantedFit else { return }
+            self?.lastFit = .now
+            let succeeded = (try? await client.call(.surfaceConfigure, request, as: VPEmpty.self)) != nil
+            guard let self, !Task.isCancelled else { return }
+            self.fitTask = nil
+            self.acceptedFit = succeeded ? request : nil
+            if self.wantedFit != request { self.sendFit() } else { self.verifyFit() }
         }
     }
 
     private func apply(_ update: VPSurfaceOverlay) {
         guard update.epoch >= overlay.epoch else { return }
-        let couldActBefore = personMayAct
         overlay = update
-        // Control changes arrive even when a static page has no new frames.
-        if !couldActBefore, personMayAct, container.width > 0, container.height > 0 {
-            fit(to: container, scale: pixelScale)
-        } else {
-            sendFit()
-        }
         switch update.update {
         case let .cursor(point)?:
             agentCursor = point
@@ -555,26 +514,30 @@ public struct SurfaceViewer: View {
     let session: SurfaceSession
     let agentName: String
     public let active: Bool
+    let showEdgeGlow: Bool
+    let showAgentCursor: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
     @State private var reconnectAttempts = 0
 
-    public init(session: SurfaceSession, agentName: String, active: Bool = true) {
+    public init(
+        session: SurfaceSession,
+        agentName: String,
+        active: Bool = true,
+        showEdgeGlow: Bool = true,
+        showAgentCursor: Bool = true
+    ) {
         self.session = session
         self.agentName = agentName
         self.active = active
+        self.showEdgeGlow = showEdgeGlow
+        self.showAgentCursor = showAgentCursor
     }
 
     public var body: some View {
-        // BRW-03: only the panel sizes the viewport. GeometryReader prevents the
-        // overlay's sized frame from setting a minimum layout size on the host view.
+        // BRW-03: use only the native view's bounds. During sidebar animations
+        // SwiftUI may already report the destination while AppKit is in transit.
         SurfaceVideo(session: session, active: active)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                if active, size.width > 0, size.height > 0 {
-                    session.containerChanged(size, scale: displayScale)
-                }
-            }
             .overlay(alignment: .topLeading) {
                 if active {
                     GeometryReader { _ in
@@ -583,7 +546,13 @@ public struct SurfaceViewer: View {
                                 Image(decorative: mirrored, scale: 1).resizable()
                                     .frame(width: session.displayRect.width, height: session.displayRect.height)
                             }
-                            SurfaceOverlayView(session: session, agentName: agentName, reduceMotion: reduceMotion)
+                            SurfaceOverlayView(
+                                session: session,
+                                agentName: agentName,
+                                reduceMotion: reduceMotion,
+                                showEdgeGlow: showEdgeGlow,
+                                showAgentCursor: showAgentCursor
+                            )
                                 .frame(width: session.displayRect.width, height: session.displayRect.height)
                                 .offset(x: session.displayRect.minX, y: session.displayRect.minY)
                         }
@@ -631,6 +600,8 @@ struct SurfaceOverlayView: View {
     let session: SurfaceSession
     let agentName: String
     let reduceMotion: Bool
+    let showEdgeGlow: Bool
+    let showAgentCursor: Bool
 
     var agentControls: Bool { session.overlay.controller == .agent }
     var isActing: Bool { session.overlay.phase == .acting }
@@ -648,16 +619,16 @@ struct SurfaceOverlayView: View {
                         .transition(.opacity.animation(.easeInOut(duration: 0.25)))
                 }
                 // The flowing aura is a Core Animation layer (LayerAnimations.swift), present while the agent holds the page.
-                if agentControls {
+                if agentControls && showEdgeGlow {
                     AgentEdgeGlow(animated: !reduceMotion, acting: isActing)
                         .transition(.opacity.animation(.easeInOut(duration: 0.35)))
                 }
-                if let pulse = session.pulse, agentControls {
+                if let pulse = session.pulse, agentControls && showAgentCursor {
                     AgentActionPulse(triggerID: pulse.id, reduceMotion: reduceMotion)
                         .frame(width: 76, height: 76)
                         .position(x: CGFloat(pulse.point.x) * proxy.size.width, y: CGFloat(pulse.point.y) * proxy.size.height)
                 }
-                if agentControls, let cursor = session.agentCursor {
+                if agentControls && showAgentCursor, let cursor = session.agentCursor {
                     let point = CGPoint(x: CGFloat(cursor.x) * proxy.size.width, y: CGFloat(cursor.y) * proxy.size.height)
                     let flipCaption = proxy.size.width > 220 && point.x > proxy.size.width - 155
                     AgentCursor(
@@ -668,7 +639,7 @@ struct SurfaceOverlayView: View {
                         reduceMotion: reduceMotion
                     )
                     .offset(x: flipCaption ? max(6, point.x - 140) : max(2, point.x - 3), y: max(2, point.y - 2))
-                    .animation(reduceMotion ? nil : .easeOut(duration: Self.travel(cursor, proxy.size)), value: point)
+                    .animation(reduceMotion ? nil : .easeOut(duration: Self.travel(cursor, proxy.size)), value: cursor)
                 }
                 if session.isRecording {
                     BrowserRecordingBadge(startedAtMs: session.recordingStartedAtMs)

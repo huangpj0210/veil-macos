@@ -47,8 +47,7 @@ import Testing
 
         try harness.run(.respondToRequest(
             requestID: requestID,
-            decision: RequestDecision(kind: .decline, optionID: "deny", feedback: "Use make clean instead"),
-            signatureVerified: false
+            decision: RequestDecision(kind: .decline, optionID: "deny", feedback: "Use make clean instead")
         ))
 
         let effects = harness.takeOutbox()
@@ -73,8 +72,7 @@ import Testing
 
         try harness.run(.respondToRequest(
             requestID: requestID,
-            decision: RequestDecision(kind: .decline, optionID: "decline", feedback: "Run swift test --filter OnlyMe"),
-            signatureVerified: false
+            decision: RequestDecision(kind: .decline, optionID: "decline", feedback: "Run swift test --filter OnlyMe")
         ))
 
         let effects = harness.takeOutbox()
@@ -104,8 +102,7 @@ import Testing
 
         try harness.run(.respondToRequest(
             requestID: requestID,
-            decision: RequestDecision(kind: .cancel, optionID: "cancel", feedback: "Don't touch Package.swift, edit Tests only"),
-            signatureVerified: false
+            decision: RequestDecision(kind: .cancel, optionID: "cancel", feedback: "Don't touch Package.swift, edit Tests only")
         ))
 
         let effects = harness.takeOutbox()
@@ -141,8 +138,7 @@ import Testing
 
         try harness.run(.respondToRequest(
             requestID: requestID,
-            decision: RequestDecision(kind: .decline, optionID: "reject", feedback: "Check stderr instead"),
-            signatureVerified: false
+            decision: RequestDecision(kind: .decline, optionID: "reject", feedback: "Check stderr instead")
         ))
 
         let effects = harness.takeOutbox()

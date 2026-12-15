@@ -1,0 +1,18 @@
+{
+  "images": [
+    {
+      "filename": "mcpHttp.png",
+      "idiom": "mac",
+      "scale": "1x"
+    },
+    {
+      "filename": "mcpHttp@2x.png",
+      "idiom": "mac",
+      "scale": "2x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

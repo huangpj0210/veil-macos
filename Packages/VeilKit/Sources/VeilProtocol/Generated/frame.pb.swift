@@ -10,9 +10,10 @@
 
 /// Veil Protocol (VP) v1 — framing and primitives. Architecture §11.
 ///
-/// Compatibility rules (§11.4): within a major version only add fields, ops and
-/// enum values; never change existing semantics. Unknown fields are ignored and
-/// unknown enum values are treated as "unknown", never as decode failures.
+/// Version rule (§11.4): the host and its clients are built from the same
+/// source and must speak exactly the same schema. The handshake compares a
+/// fingerprint of the schema and the operation table and refuses any mismatch;
+/// there are no downgrade or compatibility paths.
 
 #if canImport(FoundationEssentials)
 import FoundationEssentials
@@ -36,7 +37,6 @@ public nonisolated enum VPPeerKind: SwiftProtobuf.Enum, Swift.CaseIterable {
   case unspecified // = 0
   case host // = 1
   case macApp // = 2
-  case iosApp // = 3
   case cli // = 4
   case UNRECOGNIZED(Int)
 
@@ -49,7 +49,6 @@ public nonisolated enum VPPeerKind: SwiftProtobuf.Enum, Swift.CaseIterable {
     case 0: self = .unspecified
     case 1: self = .host
     case 2: self = .macApp
-    case 3: self = .iosApp
     case 4: self = .cli
     default: self = .UNRECOGNIZED(rawValue)
     }
@@ -60,7 +59,6 @@ public nonisolated enum VPPeerKind: SwiftProtobuf.Enum, Swift.CaseIterable {
     case .unspecified: return 0
     case .host: return 1
     case .macApp: return 2
-    case .iosApp: return 3
     case .cli: return 4
     case .UNRECOGNIZED(let i): return i
     }
@@ -71,51 +69,7 @@ public nonisolated enum VPPeerKind: SwiftProtobuf.Enum, Swift.CaseIterable {
     .unspecified,
     .host,
     .macApp,
-    .iosApp,
     .cli,
-  ]
-
-}
-
-/// Device scope (§12.4). Ordered: a higher value includes the lower ones.
-public nonisolated enum VPScope: SwiftProtobuf.Enum, Swift.CaseIterable {
-  public typealias RawValue = Int
-  case unspecified // = 0
-  case readOnly // = 1
-  case approve // = 2
-  case full // = 3
-  case UNRECOGNIZED(Int)
-
-  public init() {
-    self = .unspecified
-  }
-
-  public init?(rawValue: Int) {
-    switch rawValue {
-    case 0: self = .unspecified
-    case 1: self = .readOnly
-    case 2: self = .approve
-    case 3: self = .full
-    default: self = .UNRECOGNIZED(rawValue)
-    }
-  }
-
-  public var rawValue: Int {
-    switch self {
-    case .unspecified: return 0
-    case .readOnly: return 1
-    case .approve: return 2
-    case .full: return 3
-    case .UNRECOGNIZED(let i): return i
-    }
-  }
-
-  // The compiler won't synthesize support with the UNRECOGNIZED case.
-  public static let allCases: [VPScope] = [
-    .unspecified,
-    .readOnly,
-    .approve,
-    .full,
   ]
 
 }
@@ -306,8 +260,8 @@ public nonisolated struct VPProtocolVersion: Sendable {
 }
 
 /// First frame in each direction. The client speaks first; the host answers
-/// with its own Hello. A successful handshake grants nothing by itself: every
-/// call is authorized individually against `scope` (§11.3).
+/// with its own Hello. Only local processes of the same user reach the socket
+/// (§12.2), so a completed handshake is the whole authorization.
 public nonisolated struct VPHello: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -326,25 +280,8 @@ public nonisolated struct VPHello: Sendable {
 
   public var appVersion: String = String()
 
-  public var capabilities: [String] = []
-
   /// Host → client only.
   public var hostID: String = String()
-
-  public var minClientVersion: VPProtocolVersion {
-    get {_minClientVersion ?? VPProtocolVersion()}
-    set {_minClientVersion = newValue}
-  }
-  /// Returns true if `minClientVersion` has been explicitly set.
-  public var hasMinClientVersion: Bool {self._minClientVersion != nil}
-  /// Clears the value of `minClientVersion`. Subsequent reads from it will return its default value.
-  public mutating func clearMinClientVersion() {self._minClientVersion = nil}
-
-  public var scope: VPScope = .unspecified
-
-  /// Host → client only: set when the client is older than `min_client_version`.
-  /// The connection stays up with read-only access plus an upgrade prompt.
-  public var upgradeRequired: Bool = false
 
   public var error: VPVeilError {
     get {_error ?? VPVeilError()}
@@ -358,12 +295,14 @@ public nonisolated struct VPHello: Sendable {
   /// Opaque per-client-install identifier, used for presence and drafts.
   public var clientInstanceID: String = String()
 
+  /// `VPProtocol.schemaFingerprint`: both sides must send the same value.
+  public var schemaFingerprint: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _version: VPProtocolVersion? = nil
-  fileprivate var _minClientVersion: VPProtocolVersion? = nil
   fileprivate var _error: VPVeilError? = nil
 }
 
@@ -741,11 +680,7 @@ public nonisolated struct VPRunDoctorFix: Sendable {
 fileprivate nonisolated let _protobuf_package = "veil.vp.v1"
 
 nonisolated extension VPPeerKind: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PEER_KIND_UNSPECIFIED\0\u{1}PEER_KIND_HOST\0\u{1}PEER_KIND_MAC_APP\0\u{1}PEER_KIND_IOS_APP\0\u{1}PEER_KIND_CLI\0")
-}
-
-nonisolated extension VPScope: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SCOPE_UNSPECIFIED\0\u{1}SCOPE_READ_ONLY\0\u{1}SCOPE_APPROVE\0\u{1}SCOPE_FULL\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PEER_KIND_UNSPECIFIED\0\u{1}PEER_KIND_HOST\0\u{1}PEER_KIND_MAC_APP\0\u{2}\u{2}PEER_KIND_CLI\0")
 }
 
 nonisolated extension VPMediaCodec: SwiftProtobuf._ProtoNameProviding {
@@ -1043,7 +978,7 @@ nonisolated extension VPProtocolVersion: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension VPHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Hello"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}kind\0\u{3}app_version\0\u{1}capabilities\0\u{3}host_id\0\u{3}min_client_version\0\u{1}scope\0\u{3}upgrade_required\0\u{1}error\0\u{3}client_instance_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}kind\0\u{3}app_version\0\u{4}\u{2}host_id\0\u{2}\u{4}error\0\u{3}client_instance_id\0\u{3}schema_fingerprint\0\u{c}\u{4}\u{1}\u{c}\u{6}\u{1}\u{c}\u{7}\u{1}\u{c}\u{8}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1054,13 +989,10 @@ nonisolated extension VPHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImpl
       case 1: try { try decoder.decodeSingularMessageField(value: &self._version) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.appVersion) }()
-      case 4: try { try decoder.decodeRepeatedStringField(value: &self.capabilities) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.hostID) }()
-      case 6: try { try decoder.decodeSingularMessageField(value: &self._minClientVersion) }()
-      case 7: try { try decoder.decodeSingularEnumField(value: &self.scope) }()
-      case 8: try { try decoder.decodeSingularBoolField(value: &self.upgradeRequired) }()
       case 9: try { try decoder.decodeSingularMessageField(value: &self._error) }()
       case 10: try { try decoder.decodeSingularStringField(value: &self.clientInstanceID) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.schemaFingerprint) }()
       default: break
       }
     }
@@ -1080,26 +1012,17 @@ nonisolated extension VPHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImpl
     if !self.appVersion.isEmpty {
       try visitor.visitSingularStringField(value: self.appVersion, fieldNumber: 3)
     }
-    if !self.capabilities.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.capabilities, fieldNumber: 4)
-    }
     if !self.hostID.isEmpty {
       try visitor.visitSingularStringField(value: self.hostID, fieldNumber: 5)
-    }
-    try { if let v = self._minClientVersion {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
-    } }()
-    if self.scope != .unspecified {
-      try visitor.visitSingularEnumField(value: self.scope, fieldNumber: 7)
-    }
-    if self.upgradeRequired != false {
-      try visitor.visitSingularBoolField(value: self.upgradeRequired, fieldNumber: 8)
     }
     try { if let v = self._error {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
     } }()
     if !self.clientInstanceID.isEmpty {
       try visitor.visitSingularStringField(value: self.clientInstanceID, fieldNumber: 10)
+    }
+    if !self.schemaFingerprint.isEmpty {
+      try visitor.visitSingularStringField(value: self.schemaFingerprint, fieldNumber: 11)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -1108,13 +1031,10 @@ nonisolated extension VPHello: SwiftProtobuf.Message, SwiftProtobuf._MessageImpl
     if lhs._version != rhs._version {return false}
     if lhs.kind != rhs.kind {return false}
     if lhs.appVersion != rhs.appVersion {return false}
-    if lhs.capabilities != rhs.capabilities {return false}
     if lhs.hostID != rhs.hostID {return false}
-    if lhs._minClientVersion != rhs._minClientVersion {return false}
-    if lhs.scope != rhs.scope {return false}
-    if lhs.upgradeRequired != rhs.upgradeRequired {return false}
     if lhs._error != rhs._error {return false}
     if lhs.clientInstanceID != rhs.clientInstanceID {return false}
+    if lhs.schemaFingerprint != rhs.schemaFingerprint {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

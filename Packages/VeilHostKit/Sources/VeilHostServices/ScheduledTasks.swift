@@ -4,20 +4,17 @@ import os
 import VeilEngine
 import VeilProtocol
 
-/// Persistent host-owned scheduled & recurring task service (`<dataDir>/schedules.sqlite`).
+/// Persistent host-owned scheduled & recurring task service (tables in the host database).
 /// Runs inside `veild` independent of UI windows (HOST-01), firing scheduled prompts into
 /// their linked conversation threads, auto-pausing on archived threads or pending user
 /// requests, and streaming live deltas over `schedule.subscribe`.
 actor ScheduledTaskService {
     static let maxActiveTasks = 100
 
-    private struct StoredTask: Codable, Sendable {
-        var protoBytes: Data
-    }
-
     private let pool: DatabasePool
-    private let processor: CommandProcessor
-    private let clock: @Sendable () -> Date
+    let processor: CommandProcessor
+    let store: EngineStore
+    let clock: @Sendable () -> Date
     private let maxSleepChunk: Duration
     private let log = Logger(subsystem: "com.veildawn.veil.veild", category: "schedule")
 
@@ -26,27 +23,33 @@ actor ScheduledTaskService {
     private var busTask: Task<Void, Never>?
     private var busSubID: UUID?
     private var wakeContinuation: CheckedContinuation<Void, Never>?
-    private var stopped = false
+    var stopped = false
+    /// The assignment a member of a team chat runs under (MA-56); set by the host.
+    var memberRole: (@Sendable (String) async throws -> RoleAssignment)?
+    /// The rules of a chat were paused because nobody was reading (MA-56).
+    var rulesPaused: (@Sendable (ThreadID, Int) async -> Void)?
+    /// The chats that have running event rules, and the way to pause those (MA-57).
+    var eventRuleChats: (@Sendable () async -> Set<String>)?
+    var pauseEventRules: (@Sendable (ThreadID) async -> Int)?
+    var lastSweep = Date.distantPast
+    /// Tasks currently inside `execute`. The actor re-enters at every dispatch
+    /// suspension point, so without this a manual `schedule.run` (or the test
+    /// entry point) overlapping the scheduler loop fires the same task twice.
+    var inFlight: Set<String> = []
 
+    /// Tables live in the host database (`EngineStore.database`); one file, one writer.
     init(
-        path: String,
+        database: DatabasePool,
         processor: CommandProcessor,
+        store: EngineStore,
         clock: @escaping @Sendable () -> Date = { Date() },
         maxSleepChunk: Duration = .seconds(20)
     ) throws {
         self.processor = processor
+        self.store = store
         self.clock = clock
         self.maxSleepChunk = maxSleepChunk
-
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
-        }
-        try FileManager.default.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true
-        )
-        pool = try DatabasePool(path: path, configuration: config)
+        pool = database
         try Self.migrator.migrate(pool)
     }
 
@@ -85,6 +88,22 @@ actor ScheduledTaskService {
         }
         schedulerTask = Task { [weak self] in
             await self?.schedulerLoop()
+        }
+        Task { [weak self] in
+            await self?.reconcileInterruptedOutcomes()
+        }
+    }
+
+    /// Turns in flight when the previous host died are marked interrupted
+    /// during boot — possibly before this service subscribed, so the bus may
+    /// never deliver them. Without reconciliation the affected tasks keep a
+    /// "running" outcome forever, lying to the user about what happened.
+    private func reconcileInterruptedOutcomes() async {
+        guard let all = try? list(includeCompleted: true) else { return }
+        for task in all where task.lastRunOutcome == .running && !task.lastTurnID.isEmpty {
+            guard let turnID = TurnID(validating: task.lastTurnID) else { continue }
+            guard let turn = await processor.read({ $0.turns[turnID] }), turn.status.isTerminal else { continue }
+            await recordTerminalTurn(turn)
         }
     }
 
@@ -130,7 +149,7 @@ actor ScheduledTaskService {
         subscribers.removeValue(forKey: id)
     }
 
-    private func broadcast(updated: [VPScheduledTask] = [], removed: [String] = []) {
+    func broadcast(updated: [VPScheduledTask] = [], removed: [String] = []) {
         guard !updated.isEmpty || !removed.isEmpty, !subscribers.isEmpty else { return }
         let msg = VPScheduleUpdate.with {
             $0.delta = .with {
@@ -218,7 +237,7 @@ actor ScheduledTaskService {
         }
     }
 
-    func create(_ request: VPScheduleCreateRequest) async throws -> VPScheduledTask {
+    func create(_ request: VPScheduleCreateRequest, receipt: AtomicHostReceipt<VPScheduledTask>? = nil) async throws -> VPScheduledTask {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
         let trimmedName = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedInstructions = request.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -323,18 +342,19 @@ actor ScheduledTaskService {
             $0.workspaceMode = resolvedWorkspaceMode
             $0.selection = resolvedSelection
             $0.runtimeMode = resolvedRuntimeMode
+            $0.memberID = request.memberID.trimmingCharacters(in: .whitespacesAndNewlines)
             $0.nextRunAtMs = VPMap.millis(nextDate)
             $0.createdAtMs = nowMs
             $0.updatedAtMs = nowMs
         }
 
-        try save(task)
+        try insert(task, receipt: receipt)
         broadcast(updated: [task])
         wakeScheduler()
         return task
     }
 
-    func update(_ request: VPScheduleUpdateRequest) async throws -> VPScheduledTask {
+    func update(_ request: VPScheduleUpdateRequest, receipt: AtomicHostReceipt<VPScheduledTask>? = nil) async throws -> VPScheduledTask {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
         guard let initial = try get(id: request.taskID) else {
             throw DomainError(VPErrorCode.scheduleNotFound, ["task": request.taskID])
@@ -456,10 +476,18 @@ actor ScheduledTaskService {
         switch task.status {
         case .active:
             task.pauseReason = .unspecified
-            guard let next = ScheduleRecurrence.nextOccurrence(for: task.rule, after: now, runCount: task.runCount) else {
+            if let next = ScheduleRecurrence.nextOccurrence(for: task.rule, after: now, runCount: task.runCount) {
+                task.nextRunAtMs = VPMap.millis(next)
+            } else if task.rule.frequency == .once, task.runCount == 0, task.rule.startAtMs > 0 {
+                // A one-shot that never ran must not die here: its fire time
+                // passed while paused (by the user, or because the thread was
+                // busy/archived at fire time), and reactivating a completed
+                // one-shot resets runCount with the same intent. Either way
+                // resume means "run it now", not "invalid rule".
+                task.nextRunAtMs = VPMap.millis(now)
+            } else {
                 throw DomainError(VPErrorCode.scheduleInvalidRule, ["reason": "no_future_occurrence"])
             }
-            task.nextRunAtMs = VPMap.millis(next)
         case .paused:
             if task.pauseReason == .unspecified { task.pauseReason = .user }
             task.nextRunAtMs = 0
@@ -469,17 +497,21 @@ actor ScheduledTaskService {
         }
 
         task.updatedAtMs = VPMap.millis(now)
-        try save(task)
+        guard try save(task, receipt: receipt) else {
+            throw DomainError(VPErrorCode.scheduleNotFound, ["task": request.taskID])
+        }
         broadcast(updated: [task])
         wakeScheduler()
         return task
     }
 
-    func delete(id: String) throws {
+    func delete(id: String, receipt: AtomicHostReceipt<Void>? = nil) throws {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
         let removed = try pool.write { db -> Bool in
             try db.execute(sql: "DELETE FROM scheduled_task WHERE id = ?", arguments: [id])
-            return db.changesCount > 0
+            let changed = db.changesCount > 0
+            if changed { try receipt?.write((), in: db) }
+            return changed
         }
         guard removed else {
             throw DomainError(VPErrorCode.scheduleNotFound, ["task": id])
@@ -514,20 +546,35 @@ actor ScheduledTaskService {
 
     private func schedulerLoop() async {
         while !Task.isCancelled && !stopped {
+            await pauseUnattendedRules()
             await evaluateDueTasks()
             guard !Task.isCancelled && !stopped else { break }
 
             let nextMs = try? earliestNextRunMs()
+            let maxChunkMs = Int64(maxSleepChunk.components.seconds) * 1000
+                + Int64(maxSleepChunk.components.attoseconds / 1_000_000_000_000_000)
+            let chunkCapMs = max(100, maxChunkMs)
 
             if let nextMs, nextMs > 0 {
                 let nowMs = VPMap.millis(clock())
                 let waitMs = max(0, nextMs - nowMs)
                 if waitMs == 0 {
+                    // A task that stays continuously due — its execution neither
+                    // advanced the schedule nor paused it, e.g. an in-flight
+                    // collision throw escaping execute()'s failure recovery —
+                    // must not hot-spin the loop at full CPU. Floor every such
+                    // iteration with a short interruptible sleep; wakeScheduler()
+                    // still wakes the loop promptly for genuine state changes.
+                    // Empirical evidence: orphaned test services spun three cores
+                    // at 98% for nearly an hour on exactly this path.
+                    await waitForWakeOrTimeout(.milliseconds(250))
                     continue
                 }
-                let maxChunkMs = Int64(maxSleepChunk.components.seconds) * 1000
-                    + Int64(maxSleepChunk.components.attoseconds / 1_000_000_000_000_000)
-                let sleepMs = min(waitMs, max(100, maxChunkMs))
+                let sleepMs = min(waitMs, chunkCapMs)
+                await waitForWakeOrTimeout(.milliseconds(sleepMs))
+            } else if !(await eventRuleChats?().isEmpty ?? true) {
+                let remaining = Self.sweepInterval - clock().timeIntervalSince(lastSweep)
+                let sleepMs = remaining <= 0 ? 250 : min(Int64((remaining * 1000).rounded(.up)), chunkCapMs)
                 await waitForWakeOrTimeout(.milliseconds(sleepMs))
             } else {
                 await waitForWake()
@@ -535,7 +582,7 @@ actor ScheduledTaskService {
         }
     }
 
-    private func wakeScheduler() {
+    func wakeScheduler() {
         wakeContinuation?.resume()
         wakeContinuation = nil
     }
@@ -572,6 +619,8 @@ actor ScheduledTaskService {
             switch event.payload {
             case let .thread(record) where record.lifecycle == .archived:
                 await autoPauseForArchivedThread(record.id.rawValue)
+            case let .instanceDeleted(id):
+                await autoPauseForDeletedInstance(id.rawValue)
             case let .turn(record) where record.status.isTerminal:
                 await recordTerminalTurn(record)
             default:
@@ -589,13 +638,23 @@ actor ScheduledTaskService {
             task.pauseReason = .threadArchived
             task.nextRunAtMs = 0
             task.updatedAtMs = nowMs
-            try? save(task)
-            changed.append(task)
+            if (try? save(task)) == true {
+                changed.append(task)
+            }
         }
         if !changed.isEmpty {
             broadcast(updated: changed)
             wakeScheduler()
         }
+    }
+
+    private func autoPauseForDeletedInstance(_ instanceID: String) async {
+        guard let active = try? list(includeCompleted: false) else { return }
+        let affected = active.filter {
+            $0.status == .active && $0.memberID.isEmpty && $0.selection.instanceID == instanceID
+        }
+        guard !affected.isEmpty else { return }
+        _ = try? pause(affected, reason: .agentUnavailable)
     }
 
     private func recordTerminalTurn(_ turn: TurnRecord) async {
@@ -612,8 +671,9 @@ actor ScheduledTaskService {
                     task.clearLastError()
                 }
                 task.updatedAtMs = nowMs
-                try? save(task)
-                changed.append(task)
+                if (try? save(task)) == true {
+                    changed.append(task)
+                }
             }
         }
         if !changed.isEmpty {
@@ -621,245 +681,116 @@ actor ScheduledTaskService {
         }
     }
 
-    // MARK: - Execution
-
-    private func execute(task initial: VPScheduledTask, manual: Bool) async throws -> (task: VPScheduledTask, threadID: String, turnID: String) {
-        guard var current = try get(id: initial.id) else {
-            throw DomainError(VPErrorCode.scheduleNotFound, ["task": initial.id])
-        }
-        if !manual {
-            guard current.status == .active else {
-                throw DomainError(VPErrorCode.invalidArgument, ["field": "status"])
-            }
-        }
-
-        let now = clock()
-        let nowMs = VPMap.millis(now)
-
-        // Check linked thread state if one exists.
-        var existingThread: ThreadRecord?
-        if !current.threadID.isEmpty, let tid = ThreadID(validating: current.threadID) {
-            existingThread = await processor.read { $0.threads[tid] }
-            if let existingThread {
-                if existingThread.lifecycle == .archived {
-                    if !manual, var latest = try get(id: initial.id) {
-                        latest.status = .paused
-                        latest.pauseReason = .threadArchived
-                        latest.nextRunAtMs = 0
-                        latest.updatedAtMs = nowMs
-                        try save(latest)
-                        broadcast(updated: [latest])
-                        wakeScheduler()
-                    }
-                    throw DomainError(VPErrorCode.threadArchived, ["thread": current.threadID])
-                }
-                if !manual && existingThread.pendingRequestCount > 0 {
-                    if var latest = try get(id: initial.id) {
-                        latest.status = .paused
-                        latest.pauseReason = .awaitingUserAction
-                        latest.nextRunAtMs = 0
-                        latest.updatedAtMs = nowMs
-                        try save(latest)
-                        broadcast(updated: [latest])
-                        wakeScheduler()
-                    }
-                    throw DomainError(VPErrorCode.threadBusy, ["thread": current.threadID])
-                }
-            } else {
-                // Linked thread no longer exists; start a fresh thread on execution.
-                current.threadID = ""
-            }
-        }
-
-        do {
-            let dispatched: (threadID: ThreadID, turnID: TurnID)
-            var createdThreadSelection: VPModelSelection?
-            if let thread = existingThread {
-                let receipt = try await processor.submit(
-                    .sendMessage(
-                        threadID: thread.id,
-                        message: MessageInput(text: current.instructions),
-                        delivery: .queue,
-                        route: nil
-                    ),
-                    origin: .system
-                )
-                guard case let .sent(turnID, _, _) = receipt.result else {
-                    throw DomainError(VPErrorCode.hostInternal)
-                }
-                dispatched = (thread.id, turnID)
-            } else {
-                let resolved = try await resolveLaunchConfiguration(for: current)
-                let spec = NewThread(
-                    projectID: resolved.projectID,
-                    title: current.name,
-                    workMode: .direct,
-                    workspaceMode: resolved.workspaceMode,
-                    selection: resolved.selection,
-                    runtimeMode: resolved.runtimeMode,
-                    initialMessage: MessageInput(text: current.instructions)
-                )
-                let receipt = try await processor.submit(.createThread(spec), origin: .system)
-                guard case let .thread(threadID, maybeTurnID) = receipt.result, let turnID = maybeTurnID else {
-                    throw DomainError(VPErrorCode.hostInternal)
-                }
-                createdThreadSelection = VPMap.selection(resolved.selection)
-                dispatched = (threadID, turnID)
-            }
-
-            // Re-read the latest row so concurrent user updates/pauses/deletes are never overwritten or resurrected.
-            guard var latest = try get(id: initial.id) else {
-                var fallback = current
-                fallback.threadID = dispatched.threadID.rawValue
-                if let createdThreadSelection { fallback.selection = createdThreadSelection }
-                fallback.lastRunAtMs = nowMs
-                fallback.lastTurnID = dispatched.turnID.rawValue
-                fallback.lastRunOutcome = .running
-                fallback.clearLastError()
-                return (fallback, dispatched.threadID.rawValue, dispatched.turnID.rawValue)
-            }
-
-            if existingThread == nil {
-                latest.threadID = dispatched.threadID.rawValue
-                if let createdThreadSelection, latest.selection.instanceID.isEmpty {
-                    latest.selection = createdThreadSelection
-                }
-            } else if current.threadID.isEmpty, latest.threadID == initial.threadID {
-                latest.threadID = ""
-            }
-            latest.lastRunAtMs = nowMs
-            latest.lastTurnID = dispatched.turnID.rawValue
-            latest.lastRunOutcome = .running
-            latest.clearLastError()
-
-            if !manual {
-                latest.runCount &+= 1
-                if latest.status == .active {
-                    if let next = ScheduleRecurrence.nextOccurrence(for: latest.rule, after: now, runCount: latest.runCount) {
-                        latest.nextRunAtMs = VPMap.millis(next)
-                    } else {
-                        latest.status = .completed
-                        latest.pauseReason = .unspecified
-                        latest.nextRunAtMs = 0
-                    }
-                }
-            } else if latest.status == .active, latest.nextRunAtMs <= nowMs {
-                if let next = ScheduleRecurrence.nextOccurrence(for: latest.rule, after: now, runCount: latest.runCount) {
-                    latest.nextRunAtMs = VPMap.millis(next)
-                }
-            }
-
-            latest.updatedAtMs = nowMs
-            try save(latest)
-            broadcast(updated: [latest])
-            return (latest, dispatched.threadID.rawValue, dispatched.turnID.rawValue)
-        } catch let domainErr as DomainError {
-            if !manual, var latest = try? get(id: initial.id) {
-                latest.lastRunAtMs = nowMs
-                latest.lastRunOutcome = .failed
-                latest.lastError = VPMap.error(domainErr)
-                if domainErr.code == VPErrorCode.providerNotFound || domainErr.code == VPErrorCode.providerUnsupported {
-                    latest.status = .paused
-                    latest.pauseReason = .agentUnavailable
-                    latest.nextRunAtMs = 0
-                } else {
-                    latest.runCount &+= 1
-                    if latest.status == .active {
-                        if let next = ScheduleRecurrence.nextOccurrence(for: latest.rule, after: now, runCount: latest.runCount) {
-                            latest.nextRunAtMs = VPMap.millis(next)
-                        } else {
-                            latest.status = .completed
-                            latest.nextRunAtMs = 0
-                        }
-                    }
-                }
-                latest.updatedAtMs = nowMs
-                try? save(latest)
-                broadcast(updated: [latest])
-            }
-            throw domainErr
-        }
+    func notifyRemoved(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        broadcast(removed: ids)
+        wakeScheduler()
     }
 
-    private func resolveLaunchConfiguration(for task: VPScheduledTask) async throws -> (
-        projectID: ProjectID?,
-        workspaceMode: WorkspaceMode,
-        selection: ModelSelection,
-        runtimeMode: RuntimeMode
-    ) {
-        let snapshot = await processor.read { ($0.projects, $0.instances) }
-        let projects = snapshot.0
-        let instances = snapshot.1
-
-        var projectID: ProjectID?
-        var workspaceMode: WorkspaceMode = .scratch
-        if !task.projectID.isEmpty, let pid = ProjectID(validating: task.projectID), let project = projects[pid] {
-            projectID = pid
-            if task.workspaceMode == .worktree && project.git?.isRepository == true {
-                workspaceMode = .worktree
-            } else {
-                workspaceMode = .main
-            }
-        }
-
-        let chosenInstance: InstanceRecord
-        if !task.selection.instanceID.isEmpty,
-           let iid = InstanceID(validating: task.selection.instanceID),
-           let existing = instances[iid],
-           existing.state != .unsupported {
-            chosenInstance = existing
+    static func deleteRules(memberID: String, threadID: String? = nil, in db: Database) throws -> [String] {
+        let trimmedMember = memberID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMember.isEmpty else { return [] }
+        let trimmedThread = threadID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedThread, trimmedThread.isEmpty { return [] }
+        guard try db.tableExists("scheduled_task") else { return [] }
+        let rows: [Row]
+        if let trimmedThread {
+            rows = try Row.fetchAll(db, sql: "SELECT id, data FROM scheduled_task WHERE thread_id = ?", arguments: [trimmedThread])
         } else {
-            let runnable = instances.values.filter { $0.state.isRunnable }
-            let realRunnable = runnable.filter { !$0.capabilities.isSynthetic }
-            let candidates = realRunnable.isEmpty ? runnable : realRunnable
-            guard let picked = candidates.sorted(by: { ($0.isDefault ? 0 : 1, $0.driver, $0.id.rawValue) < ($1.isDefault ? 0 : 1, $1.driver, $1.id.rawValue) }).first else {
-                throw DomainError(VPErrorCode.providerNotFound, [:])
-            }
-            chosenInstance = picked
+            rows = try Row.fetchAll(db, sql: "SELECT id, data FROM scheduled_task")
         }
-
-        let modelName: String? = if task.selection.instanceID == chosenInstance.id.rawValue && !task.selection.model.isEmpty {
-            task.selection.model
-        } else {
-            chosenInstance.preferences.defaultModel
-                ?? chosenInstance.models.first(where: \.isDefault)?.id
+        var removed: [String] = []
+        for row in rows {
+            let data: Data = row["data"]
+            let task = try VPScheduledTask(serializedBytes: data)
+            guard !task.memberID.isEmpty, task.memberID == trimmedMember else { continue }
+            let id: String = row["id"]
+            try db.execute(sql: "DELETE FROM scheduled_task WHERE id = ?", arguments: [id])
+            if db.changesCount > 0 { removed.append(id) }
         }
-        let options = task.selection.instanceID == chosenInstance.id.rawValue ? task.selection.options : [:]
-        let selection = ModelSelection(instance: chosenInstance.id, model: modelName, options: options)
-
-        let desiredMode = VPMap.mode(task.runtimeMode) ?? chosenInstance.preferences.defaultRuntimeMode ?? .autoAcceptEdits
-        let effectiveMode = chosenInstance.state.isRunnable
-            ? chosenInstance.capabilities.effectiveMode(desiredMode)
-            : desiredMode
-
-        return (projectID, workspaceMode, selection, effectiveMode)
+        return removed
     }
 
-    private func save(_ task: VPScheduledTask) throws {
+    static func deleteChatRules(threadID: String, in db: Database) throws -> [String] {
+        let trimmedThread = threadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedThread.isEmpty else { return [] }
+        guard try db.tableExists("scheduled_task") else { return [] }
+        let rows = try Row.fetchAll(db, sql: "SELECT id, data FROM scheduled_task WHERE thread_id = ?", arguments: [trimmedThread])
+        var removed: [String] = []
+        for row in rows {
+            let data: Data = row["data"]
+            let task = try VPScheduledTask(serializedBytes: data)
+            guard !task.memberID.isEmpty else { continue }
+            let id: String = row["id"]
+            try db.execute(sql: "DELETE FROM scheduled_task WHERE id = ?", arguments: [id])
+            if db.changesCount > 0 { removed.append(id) }
+        }
+        return removed
+    }
+
+    static func write(_ task: VPScheduledTask, into db: Database) throws {
         let data = try task.serializedData()
+        try db.execute(
+            sql: """
+                INSERT INTO scheduled_task (id, thread_id, project_id, status, next_run_at_ms, updated_at_ms, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    thread_id = excluded.thread_id,
+                    project_id = excluded.project_id,
+                    status = excluded.status,
+                    next_run_at_ms = excluded.next_run_at_ms,
+                    updated_at_ms = excluded.updated_at_ms,
+                    data = excluded.data
+                """,
+            arguments: [
+                task.id,
+                task.threadID,
+                task.projectID,
+                task.status.rawValue,
+                task.nextRunAtMs,
+                task.updatedAtMs,
+                data,
+            ]
+        )
+    }
+
+    func insert(_ task: VPScheduledTask, receipt: AtomicHostReceipt<VPScheduledTask>? = nil) throws {
         try pool.write { db in
+            try Self.write(task, into: db)
+            try receipt?.write(task, in: db)
+        }
+    }
+
+    @discardableResult
+    func save(_ task: VPScheduledTask, receipt: AtomicHostReceipt<VPScheduledTask>? = nil) throws -> Bool {
+        let data = try task.serializedData()
+        return try pool.write { db in
             try db.execute(
                 sql: """
-                    INSERT INTO scheduled_task (id, thread_id, project_id, status, next_run_at_ms, updated_at_ms, data)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        thread_id = excluded.thread_id,
-                        project_id = excluded.project_id,
-                        status = excluded.status,
-                        next_run_at_ms = excluded.next_run_at_ms,
-                        updated_at_ms = excluded.updated_at_ms,
-                        data = excluded.data
+                    UPDATE scheduled_task
+                    SET thread_id = ?,
+                        project_id = ?,
+                        status = ?,
+                        next_run_at_ms = ?,
+                        updated_at_ms = ?,
+                        data = ?
+                    WHERE id = ?
                     """,
                 arguments: [
-                    task.id,
                     task.threadID,
                     task.projectID,
                     task.status.rawValue,
                     task.nextRunAtMs,
                     task.updatedAtMs,
                     data,
+                    task.id,
                 ]
             )
+            let updated = db.changesCount > 0
+            if updated {
+                try receipt?.write(task, in: db)
+            }
+            return updated
         }
     }
 }

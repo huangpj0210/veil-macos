@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import VeilClientRuntime
+import VeilProtocol
 
 /// What the main area shows.
 enum Route: Hashable, Sendable, WindowNavigationRoute {
@@ -12,6 +13,9 @@ enum Route: Hashable, Sendable, WindowNavigationRoute {
     case agents
     case usage
     case library(AgentLibrarySection)
+    /// MA-50. Both destinations are gated by the host’s team.v1 capability.
+    case chats(chatID: String?)
+    case members
 
     var threadID: String? {
         if case let .thread(id) = self { id } else { nil }
@@ -24,8 +28,12 @@ enum Route: Hashable, Sendable, WindowNavigationRoute {
     var isConversation: Bool {
         switch self {
         case .newThread, .thread: true
-        case .board, .scheduled, .agents, .usage, .library: false
+        case .board, .scheduled, .agents, .usage, .library, .chats, .members: false
         }
+    }
+
+    var isChats: Bool {
+        if case .chats = self { true } else { false }
     }
 
     static func threadRoute(_ id: String) -> Route { .thread(id) }
@@ -91,6 +99,8 @@ typealias Inspector = InspectorTool
 /// preferences and persist locally (OPS-01).
 @MainActor @Observable
 final class WindowModel {
+    @ObservationIgnored let fileDrafts = FileEditDraftStore()
+
     /// Per-thread timeline disclosures and scroll position remembered across tab switches.
     struct ThreadViewMemory {
         var expandedTurns: Set<String> = []
@@ -110,6 +120,11 @@ final class WindowModel {
     var pendingPromptLink: PromptLink?
     var pendingBrowserURL: PendingBrowserURL?
     @ObservationIgnored var threadViewStates: [String: ThreadViewMemory] = [:]
+    var showingCommands = false
+    var showingWhatsNew = false
+    /// Return to the same conversation and profile when switching rail destinations.
+    var lastChatID: String?
+    var selectedMemberID: String?
     private var navigation = WindowNavigation<Route>()
     var splitThreadID: String? {
         get { navigation.splitThreadID }
@@ -126,8 +141,9 @@ final class WindowModel {
     var inspectorDecks: [String: InspectorTabDeck] = [:]
     private var rightPanes = ThreadRightPanes()
     @ObservationIgnored private var initialInspectorTabIDs: [String: UUID] = [:]
-    @ObservationIgnored private var handledBrowserPresentSeqs: [String: UInt64] = [:]
+    private var browserPresentation = BrowserPresentationTracker()
     /// The window this model belongs to; captured once the view is in it.
+    let surfaceWindows = SurfaceWindows()
     @ObservationIgnored weak var nsWindow: NSWindow?
 
     var sidebarVisible: Bool { didSet { defaults.set(sidebarVisible, forKey: Keys.sidebar) } }
@@ -180,10 +196,8 @@ final class WindowModel {
         }
     }
 
-    func consumeBrowserPresentSeq(_ seq: UInt64, for threadID: String) -> Bool {
-        guard seq > 0, handledBrowserPresentSeqs[threadID] != seq else { return false }
-        handledBrowserPresentSeqs[threadID] = seq
-        return true
+    func consumeBrowserPresentation(space: VPBrowserSpace?, hostStartedAtMs: Int64, for threadID: String) -> BrowserPresentationDecision {
+        browserPresentation.decide(for: threadID, space: space, hostStartedAtMs: hostStartedAtMs)
     }
 
     private func initialTabID(for threadID: String) -> UUID {
@@ -226,10 +240,13 @@ final class WindowModel {
         rightPanes.setPane(.tools, for: threadID)
     }
 
-    func presentBrowser(surfaceID: String?, for threadID: String) {
+    func presentBrowser(surfaceID: String?, pages: [String]? = nil, for threadID: String) {
         updateInspectorDeck(for: threadID) { deck in
             let replacing = deck.activeTab?.isNewTab == true ? deck.activeTab?.id : nil
             deck.requestBrowserFocus(surfaceID: surfaceID, replacingTabID: replacing)
+            if let pages, !pages.isEmpty {
+                deck.syncBrowserPages(surfaceIDs: pages, pendingOpenSurfaces: [], closingSurfaces: [])
+            }
         }
         rightPanes.setPane(.tools, for: threadID)
     }
@@ -237,6 +254,14 @@ final class WindowModel {
     func openBrowserURL(_ url: String, for threadID: String) {
         rightPanes.setPane(.tools, for: threadID)
         pendingBrowserURL = PendingBrowserURL(threadID: threadID, url: url)
+    }
+
+    func presentTerminal(_ id: String, for threadID: String) {
+        updateInspectorDeck(for: threadID) { deck in
+            let placeholder = deck.openTerminalPlaceholder()
+            _ = deck.completeTerminalOpen(inTabID: placeholder, terminalID: id)
+        }
+        rightPanes.setPane(.tools, for: threadID)
     }
 
     func presentTerminal(for threadID: String) {
@@ -259,12 +284,6 @@ final class WindowModel {
             rightPanes.collapseInspector(for: current)
             splitThreadID = fallbackThreadID
         }
-    }
-
-    func openSplit(_ id: String) {
-        guard let current = selectedThread, id != current else { return }
-        rightPanes.collapseInspector(for: current)
-        splitThreadID = id
     }
 
     func closeSplit() {
@@ -316,12 +335,13 @@ final class WindowModel {
     }
 
     private func discardThreadState(for ids: Set<String>) {
+        surfaceWindows.discard(ids)
         rightPanes.discard(ids)
+        browserPresentation.discard(ids)
         for id in ids {
             threadViewStates.removeValue(forKey: id)
             inspectorDecks.removeValue(forKey: id)
             initialInspectorTabIDs.removeValue(forKey: id)
-            handledBrowserPresentSeqs.removeValue(forKey: id)
         }
     }
 

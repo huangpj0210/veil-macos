@@ -111,6 +111,22 @@ import VeilProtocol
         #expect(model.nativeSubagents.map(\.id) == ["b"])
     }
 
+    @Test func livePreviewDoesNotJoinDiscontinuousText() {
+        var model = ThreadModel()
+        var preview = item("m1", 1, text: "prefix", status: .inProgress)
+        preview.textTruncated = true
+        model.apply(.with { $0.snapshot = .with { $0.items = [preview] } }, seq: 1)
+        let suffix = VPTextAppend.with { $0.itemID = "m1"; $0.text = "suffix" }
+        model.apply(.with { $0.delta = .with { $0.appends = [suffix] } }, seq: 2)
+        #expect(model.items["m1"] == preview)
+        var replacement = suffix
+        replacement.replace = true
+        replacement.text = "prefix-middle-suffix"
+        model.apply(.with { $0.delta = .with { $0.appends = [replacement] } }, seq: 3)
+        #expect(model.items["m1"]?.text == replacement.text)
+        #expect(model.items["m1"]?.textTruncated == false)
+    }
+
     @Test func queuedTurnsAndFullTextReplacementUpdateModel() {
         var model = ThreadModel()
         var truncated = item("m1", 1, text: "partial", status: .completed)
@@ -218,5 +234,41 @@ import VeilProtocol
         }, seq: 2)
         #expect(model.projects["prj_a"] == nil)
         #expect(!model.setup.hasProject_p)
+    }
+
+    @Test func threadModelAppliesBrowserSpaceFromSnapshotAndDeltas() {
+        var model = ThreadModel()
+        let initialSpace = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = true
+            $0.presentSeq = 1
+            $0.presentSurfaceID = "srf_1"
+            $0.pages = [.with { $0.surfaceID = "srf_1" }]
+        }
+        model.apply(.with {
+            $0.snapshot = .with {
+                $0.thread = .with { $0.id = "t1" }
+                $0.browserSpace = initialSpace
+            }
+        }, seq: 10)
+        #expect(model.browserSpace == initialSpace)
+
+        let textDeltaWithBrowser = VPThreadDelta.with {
+            $0.appends = [.with { $0.itemID = "i1"; $0.text = "hi" }]
+            $0.browserSpace = initialSpace
+        }
+        #expect(!model.isTextStream(textDeltaWithBrowser))
+
+        // Out-of-band seq == 0 live browserSpace delta must apply after snapshot.
+        let updatedSpace = VPBrowserSpace.with {
+            $0.threadID = "t1"
+            $0.presentRequested = false
+            $0.presentSeq = 2
+            $0.pages = [.with { $0.surfaceID = "srf_1" }]
+        }
+        model.apply(.with {
+            $0.delta = .with { $0.browserSpace = updatedSpace }
+        }, seq: 0)
+        #expect(model.browserSpace == updatedSpace)
     }
 }

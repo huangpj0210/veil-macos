@@ -140,20 +140,16 @@ public struct AskCardView: View {
             }
             if draft.writingNote { declineNoteBar }
             footerBar
-            #if os(macOS)
             if !compact && !menuBar {
                 Text("request.keyboard.hint", bundle: .module)
                     .font(.system(size: 11))
                     .foregroundStyle(VeilTheme.tertiaryText)
             }
-            #endif
         }
         .padding(compact ? 12 : 14)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
-        #if os(macOS)
         .onKeyPress { press in handleKeyPress(press) }
-        #endif
     }
 
     private var headerBar: some View {
@@ -393,7 +389,6 @@ public struct AskCardView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                #if os(macOS)
                 if !compact && index < 9 {
                     Text(verbatim: "\(index + 1)")
                         .font(.system(size: 11, design: .monospaced))
@@ -402,7 +397,6 @@ public struct AskCardView: View {
                         .padding(.vertical, 1)
                         .background(VeilTheme.rowSelected, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 }
-                #endif
             }
             .padding(.horizontal, 10)
             .padding(.vertical, compact ? 7 : 8)
@@ -431,7 +425,6 @@ public struct AskCardView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(VeilTheme.primaryText)
                     Spacer(minLength: 4)
-                    #if os(macOS)
                     if !compact && shortcutNumber <= 9 {
                         Text(verbatim: "\(shortcutNumber)")
                             .font(.system(size: 11, design: .monospaced))
@@ -440,7 +433,6 @@ public struct AskCardView: View {
                             .padding(.vertical, 1)
                             .background(VeilTheme.rowSelected, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
-                    #endif
                 }
                 .contentShape(Rectangle())
             }
@@ -734,7 +726,6 @@ public struct AskCardView: View {
         }
     }
 
-    #if os(macOS)
     private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
         if press.key == .escape {
             if draft.writingNote {
@@ -780,5 +771,4 @@ public struct AskCardView: View {
 
         return .ignored
     }
-    #endif
 }

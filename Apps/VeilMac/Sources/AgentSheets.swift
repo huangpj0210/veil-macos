@@ -6,7 +6,7 @@ import VeilUI
 
 /// What an agent card opens instead of growing.
 enum AgentSheet: String, Identifiable {
-    case output, details, diagnostics, environment, rename, apiKey
+    case output, details, diagnostics, environment, rename, apiKey, cloudAuth
     var id: String { rawValue }
 }
 
@@ -32,36 +32,103 @@ private struct AgentSheetHeader: View {
 /// out. Closing the sheet never touches the flow; only 取消 does. The login
 /// page opens in the browser.
 struct SetupOutputSheet: View {
-    @Environment(HostStore.self) private var host
     @Environment(\.dismiss) private var dismiss
     let provider: VPProviderInstance
     let setup: SetupStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            AgentSheetHeader(provider: provider, subtitle: setup.flow?.phaseText)
-            SetupTerminal(store: setup, height: 320)
+            SetupProgress(provider: provider, setup: setup)
             HStack {
-                if setup.isRunning, (provider.state == .loggingIn || setup.flow?.action == .login), let link = setup.link {
-                    Button("agents.continue_in_browser") { NSWorkspace.shared.open(link) }
-                }
                 Spacer()
-                if setup.isRunning {
-                    Button("setup.action.cancel", role: .destructive) { Task { await host.cancelSetup(instance: provider.id) } }
-                }
-                // While the flow runs this only closes the viewer, so it says
-                // so; once finished, 完成 reads naturally. Return closes as the
-                // default action, Esc through the zero-size twin (one shortcut
-                // per button is all SwiftUI wires up).
                 let closeKey: LocalizedStringKey = setup.isRunning ? "agents.close" : "agents.done"
-                Button(closeKey) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-                    .closeableByEscape { dismiss() }
+                Button(closeKey) { dismiss() }.closeableByEscape { dismiss() }
             }
         }
         .padding(22)
         .frame(width: 640)
+        .onChange(of: setup.flow?.phase) { old, phase in
+            if phase == .succeeded && (old == .verifying || old == .running) { dismiss() }
+        }
         .onExitCommand { dismiss() }
+    }
+}
+
+struct SetupBatchProgress: View {
+    @Environment(HostStore.self) private var host
+    @Environment(\.dismiss) private var dismiss
+    let providers: [VPProviderInstance]
+
+    var body: some View {
+        VStack(alignment: .trailing) {
+            ScrollView {
+                VStack(spacing: 16) {
+                    ForEach(providers, id: \.id) { provider in
+                        SetupProgress(provider: provider, setup: host.setupStore(for: provider.id))
+                        Divider()
+                    }
+                }.padding(4)
+            }
+            Button("agents.close") { dismiss() }.keyboardShortcut(.cancelAction)
+        }.padding(20).frame(width: 660, height: 500)
+    }
+}
+
+private struct SetupProgress: View {
+    @Environment(HostStore.self) private var host
+    let provider: VPProviderInstance
+    let setup: SetupStore
+    @State private var expanded = false
+    @State private var input = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                AgentSheetHeader(provider: provider, subtitle: setup.flow?.phaseText)
+                Spacer()
+                if setup.isRunning {
+                    ProgressView().controlSize(.small)
+                    Button("setup.action.cancel", role: .destructive) { Task { await host.cancelSetup(instance: provider.id) } }
+                }
+            }
+            if setup.isRunning, setup.link != nil {
+                Button("agents.continue_in_browser") { setup.openLogin() }
+            }
+            if let flow = setup.flow, flow.showsTerminalInput, !expanded,
+               flow.interaction == .confirm || flow.interaction == .line {
+                Text(verbatim: setup.lastLine ?? "").textSelection(.enabled)
+                HStack {
+                    if flow.interaction == .confirm {
+                        Button("setup.answer.no") { answer("n", flow) }
+                        Button("setup.answer.yes") { answer("y", flow) }
+                    } else {
+                        TextField(String(localized: "setup.terminal.input"), text: $input)
+                            .focused($editing).onSubmit { answer(input, flow) }
+                        Button("setup.terminal.send") { answer(input, flow) }
+                    }
+                }
+            }
+            DisclosureGroup("setup.output.show", isExpanded: $expanded) {
+                if expanded { SetupTerminal(store: setup, height: 260).padding(.top, 6) }
+            }
+        }
+        .onChange(of: setup.flow?.promptID, initial: true) {
+            input = ""
+            if setup.flow?.interaction == .terminal { expanded = true }
+            editing = setup.flow?.interaction == .line
+        }
+        .onChange(of: setup.flow?.step, initial: true) {
+            if setup.flow?.action == .configure { expanded = true }
+        }
+        .onChange(of: setup.flow?.phase, initial: true) {
+            if setup.flow?.phase == .failed { expanded = true }
+        }
+    }
+
+    private func answer(_ value: String, _ flow: VPSetupFlow) {
+        guard !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return }
+        Task { await host.sendSetupInput(instance: provider.id, text: value + "\r", promptID: flow.promptID) }
     }
 }
 
@@ -79,7 +146,17 @@ struct UpdateAllSheet: View {
         return Array(Set(rows.flatMap(\.plan.domains))).sorted()
     }
 
+    @State private var started = false
+
     var body: some View {
+        if started, let batch = rows {
+            SetupBatchProgress(providers: batch.map(\.provider))
+        } else {
+            confirmation
+        }
+    }
+
+    private var confirmation: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("agents.update_all.title").font(.title3.weight(.semibold))
             Text("agents.update_all.explain").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -95,7 +172,7 @@ struct UpdateAllSheet: View {
                                         AgentTile(row.provider.driver, size: 26)
                                         Text(verbatim: VeilLabels.driver(row.provider.driver)).font(.system(size: 13, weight: .medium))
                                         if !row.provider.availableVersion.isEmpty {
-                                            Text(verbatim: String(localized: "agents.version_arrow \(row.provider.version) \(row.provider.availableVersion)"))
+                                            Text(verbatim: String(localized: "agents.version_arrow \(row.provider.updateFromVersion) \(row.provider.availableVersion)"))
                                                 .font(.system(size: 12)).foregroundStyle(.secondary)
                                         } else {
                                             Text(verbatim: row.provider.version).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -150,7 +227,7 @@ struct UpdateAllSheet: View {
 
     private func start() {
         guard let rows else { return }
-        dismiss()
+        started = true
         Task {
             for row in rows { await host.startSetup(instance: row.provider.id, action: .update) }
         }
@@ -214,7 +291,7 @@ struct AgentDetailSheet: View {
                     }
                 }
                 Section {
-                    LabeledContent("agents.detail.version") { Text(verbatim: live.version) }
+                    LabeledContent("agents.detail.version") { Text(verbatim: live.updateFromVersion) }
                     if !live.availableVersion.isEmpty {
                         LabeledContent("agents.detail.available") { Text(verbatim: live.availableVersion) }
                     }

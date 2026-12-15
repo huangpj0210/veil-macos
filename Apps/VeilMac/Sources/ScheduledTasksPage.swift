@@ -19,6 +19,7 @@ struct ScheduledTasksPage: View {
     @State private var pausedExpanded = true
     @State private var completedExpanded = false
     @State private var deletingTask: VPScheduledTask?
+    @State private var showingTriggerSheet = false
     @AppStorage("scheduled.project_filter") private var projectFilter = ""
     @AppStorage("scheduled.dismiss_notify_banner") private var dismissedNotifyBanner = false
 
@@ -44,12 +45,20 @@ struct ScheduledTasksPage: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar {
-                GlobalPageTitle(image: Image(systemName: "calendar.badge.clock"), title: "scheduled.title")
+                GlobalPageTitle(image: Image("scheduleTitle"), title: "scheduled.title")
             } trailing: {
                 HStack(spacing: 8) {
                     if !host.shell.projects.isEmpty {
                         projectMenu
                     }
+                    Button {
+                        showingTriggerSheet = true
+                    } label: {
+                        Label("scheduled.trigger_event", systemImage: "bolt.horizontal")
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    .disabled(host.connection != .connected)
+                    .accessibilityIdentifier("scheduled.trigger_event")
                     Button {
                         openNewTask()
                     } label: {
@@ -103,6 +112,9 @@ struct ScheduledTasksPage: View {
             }
         } message: { task in
             Text("scheduled.delete.confirm_message \(task.name)")
+        }
+        .sheet(isPresented: $showingTriggerSheet) {
+            TriggerSheet(initialProjectID: projectFilter.isEmpty ? nil : projectFilter)
         }
     }
 
@@ -364,14 +376,10 @@ struct ScheduledTasksPage: View {
     private var emptyStateView: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(VeilTheme.accent.opacity(0.12))
-                        .frame(width: 56, height: 56)
-                    Image(systemName: "calendar.badge.clock")
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(VeilTheme.accent)
-                }
+                Image(decorative: "scheduleCalendar")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 80, height: 80)
                 Text("scheduled.empty.title")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(VeilTheme.primaryText)
@@ -401,28 +409,28 @@ struct ScheduledTasksPage: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                     starterTemplateCard(
-                        icon: "checkmark.shield",
+                        icon: "scheduleHealth",
                         titleKey: "scheduled.template.health.title",
                         descKey: "scheduled.template.health.desc",
                         promptKey: "scheduled.template.health.prompt",
                         rule: .with { $0.frequency = .daily; $0.hour = 9; $0.minute = 0 }
                     )
                     starterTemplateCard(
-                        icon: "doc.text.magnifyingglass",
+                        icon: "scheduleWeekly",
                         titleKey: "scheduled.template.weekly.title",
                         descKey: "scheduled.template.weekly.desc",
                         promptKey: "scheduled.template.weekly.prompt",
                         rule: .with { $0.frequency = .weekly; $0.weekdays = [5]; $0.hour = 17; $0.minute = 0 }
                     )
                     starterTemplateCard(
-                        icon: "wrench.and.screwdriver",
+                        icon: "scheduleTodo",
                         titleKey: "scheduled.template.todo.title",
                         descKey: "scheduled.template.todo.desc",
                         promptKey: "scheduled.template.todo.prompt",
                         rule: .with { $0.frequency = .weekly; $0.weekdays = [1]; $0.hour = 10; $0.minute = 0 }
                     )
                     starterTemplateCard(
-                        icon: "bell",
+                        icon: "scheduleOnce",
                         titleKey: "scheduled.template.once.title",
                         descKey: "scheduled.template.once.desc",
                         promptKey: "scheduled.template.once.prompt",
@@ -454,9 +462,10 @@ struct ScheduledTasksPage: View {
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Image(systemName: icon)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(VeilTheme.accent)
+                    Image(decorative: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 28, height: 28)
                     Text(verbatim: title)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(VeilTheme.primaryText)

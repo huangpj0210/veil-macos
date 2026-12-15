@@ -115,12 +115,12 @@ enum MCPCompatCatalog {
         return true
     }
 
-    static func isLoopbackHost(_ raw: String?) -> Bool {
+    static func isLoopbackHost(_ raw: String?, includeUnspecified: Bool = false) -> Bool {
         guard var host = raw?.lowercased(), !host.isEmpty else { return false }
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
-        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" {
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || (includeUnspecified && host == "0.0.0.0") {
             return true
         }
         let parts = host.split(separator: ".", omittingEmptySubsequences: false)

@@ -9,6 +9,10 @@ struct ThreadPage: View {
     @Environment(HostStore.self) private var host
     let store: ThreadStore
     let columns: WorkspaceColumns
+    /// The team's record of this thread when it is a team chat (MA-50).
+    var chat: VPTeamChat? = nil
+    /// Opens a task's thread beside the chat (MA-53).
+    var openTask: ((String) -> Void)? = nil
 
     var body: some View {
         let thread = store.thread ?? host.shell.threads[store.threadID]
@@ -17,15 +21,17 @@ struct ThreadPage: View {
             columns: columns,
             thread: thread,
             provider: thread.flatMap { host.shell.providers[$0.selection.instanceID] },
-            project: thread.flatMap { host.shell.projects[$0.projectID] }
+            project: thread.flatMap { host.shell.projects[$0.projectID] },
+            chat: chat.flatMap { ThreadChatConfig(chat: $0, team: host.team.model, turnMemberIDs: Array(Set(store.turns.values.compactMap(\.memberID)))) },
+            openTask: openTask
         )
         .equatable()
     }
 }
 
-private struct ThreadPageContent: View, Equatable {
-    @Environment(HostStore.self) private var host
-    @Environment(WindowModel.self) private var window
+struct ThreadPageContent: View, Equatable {
+    @Environment(HostStore.self) var host
+    @Environment(WindowModel.self) var window
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSecondarySplitPane) private var isSecondarySplitPane
     let store: ThreadStore
@@ -33,28 +39,35 @@ private struct ThreadPageContent: View, Equatable {
     let thread: VPThreadSummary?
     let provider: VPProviderInstance?
     let project: VPProject?
-    @State private var viewport = ConversationViewport()
-    @State private var showsScrollToBottom = false
-    @State private var scrollToBottomToken = 0
+    /// Set on the chats page: this thread is a chat between the user and members.
+    var chat: ThreadChatConfig? = nil
+    /// The chats page opens a task's thread beside the chat (MA-53).
+    var openTask: ((String) -> Void)? = nil
+    @State private var orchestration: VPOrchestratorState?
+    @State var viewport = ConversationViewport()
+    @State var showsScrollToBottom = false
+    @State var scrollToBottomToken = 0
     @State private var visibleMessages = VisibleMessages()
     @State private var requestHeight: CGFloat = 0
     @State private var composerHeight: CGFloat = 0
     @State private var dockedPlanHeight: CGFloat = 0
-    @State private var dockHeight: CGFloat = 0
+    @State private var expandedPlanID: String?
+    @State var dockHeight: CGFloat = 0
     @State private var expandedTurns: Set<String> = []
     @State private var expandedActivityGroups: Set<String> = []
     @State private var find = TimelineFindController()
     @State private var findObserverID: UUID?
-    @State private var rollbackTargetTurnID: String?
-    @State private var rollbackRestoreFiles = true
-    @State private var postRollbackAction: PostRollbackAction?
+    @State var preparingRollback = false
+    @State var rollbackTargetTurnID: String?
+    @State var rollbackRestoreFiles = true
+    @State var postRollbackAction: PostRollbackAction?
     @State private var focusDiffPath: String?
     @State private var focusDiffTurnID: String?
     @AppStorage(TimelineToolDensity.storageKey) private var toolDensityRaw = TimelineToolDensity.standard.rawValue
 
-    private enum PostRollbackAction {
-        case edit(text: String, threadRefs: [String])
-        case retry(text: String, attachments: [VPAttachment], threadRefs: [String], route: VPModelSelection?)
+    enum PostRollbackAction {
+        case edit(ComposerContents)
+        case retry(ComposerContents, memberID: String)
     }
 
     private var toolDensity: TimelineToolDensity {
@@ -63,12 +76,12 @@ private struct ThreadPageContent: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.columns == rhs.columns && lhs.thread == rhs.thread
-            && lhs.provider == rhs.provider && lhs.project == rhs.project
+            && lhs.provider == rhs.provider && lhs.project == rhs.project && lhs.chat == rhs.chat
     }
 
     private var running: Bool { store.activeTurn != nil }
-    private var canStop: Bool { running || store.hasQueuedTurns }
-    private var awaitingUser: Bool {
+    var canStop: Bool { running || store.hasQueuedTurns }
+    var awaitingUser: Bool {
         !store.openRequests.isEmpty || (thread.map { [.waitingApproval, .waitingAnswer, .waitingGate, .waitingHandback].contains($0.status) } ?? false)
     }
     private var planThreadStatus: VPThreadStatus? {
@@ -90,7 +103,7 @@ private struct ThreadPageContent: View, Equatable {
         if let activeTurn = store.activeTurn {
             return store.timeline.activeCompactionTurns.contains(activeTurn.id)
                 ? .compacting(startedAtMs: activeTurn.startedAtMs)
-                : .working(startedAtMs: activeTurn.startedAtMs)
+                : (chat == nil ? .working(startedAtMs: activeTurn.startedAtMs) : nil)
         }
         if thread?.status == .preparing {
             return .preparing
@@ -107,10 +120,13 @@ private struct ThreadPageContent: View, Equatable {
         guard !awaitingUser, let thread else { return nil }
         if let activeTurn = store.activeTurn {
             if store.timeline.activeCompactionTurns.contains(activeTurn.id)
-                || store.timeline.runningTurns.contains(activeTurn.id)
-                || store.timeline.liveTrailingActivityRowID != nil
+                || (chat == nil && (store.timeline.runningTurns.contains(activeTurn.id)
+                    || store.timeline.liveTrailingActivityRowID != nil))
                 || store.timeline.streamingReplyTurns.contains(activeTurn.id) {
                 return nil
+            }
+            if chat != nil, let activity = store.timeline.chatActivity(in: activeTurn.id) {
+                return activity.status
             }
             if thread.status == .starting {
                 let driver = activeTurn.driver.isEmpty ? thread.driver : activeTurn.driver
@@ -140,64 +156,69 @@ private struct ThreadPageContent: View, Equatable {
         let isGit = thread?.isGit(project: project) == true
         let reported = isGit ? [] : ReportedFileChange.collect(store.timeline.fileItems)
         let threadRightPane = window.rightPane(for: store.threadID)
-        let showsInspector = threadRightPane == .tools && thread != nil && window.splitThreadID == nil
+        let showsInspector = threadRightPane == .tools && thread != nil && window.splitThreadID == nil && chat == nil
         let hidesConversation = columns.hidesConversation && showsInspector
         HStack(alignment: .top, spacing: 0) {
             if !hidesConversation {
                 VStack(spacing: 0) {
-                    TopBar {
-                        HStack(spacing: 7) {
-                            Image(systemName: thread?.projectID.isEmpty == false ? "folder" : "bubble.left")
-                                .font(.system(size: 12))
-                                .foregroundStyle(VeilTheme.secondaryText)
-                            Text(verbatim: thread.map(VeilLabels.title) ?? "")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(VeilTheme.primaryText)
-                                .lineLimit(1)
-                                .help(Text(verbatim: thread.map(VeilLabels.title) ?? ""))
-                            if let thread, thread.status.isActive || thread.status.needsAttention {
-                                Text(verbatim: VeilLabels.status(thread.status))
+                    if chat == nil {
+                        TopBar {
+                            HStack(spacing: 7) {
+                                Image(systemName: thread?.projectID.isEmpty == false ? "folder" : "bubble.left")
                                     .font(.system(size: 12))
                                     .foregroundStyle(VeilTheme.secondaryText)
+                                Text(verbatim: thread.map(VeilLabels.title) ?? "")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(VeilTheme.primaryText)
+                                    .lineLimit(1)
+                                    .help(Text(verbatim: thread.map(VeilLabels.title) ?? ""))
+                                if let thread, thread.status.isActive || thread.status.needsAttention {
+                                    Text(verbatim: VeilLabels.status(thread.status))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(VeilTheme.secondaryText)
+                                        .fixedSize()
+                                }
+                                if let thread {
+                                    if host.isConnected {
+                                        OrchestrationMenu(thread: thread, config: orchestration)
+                                    }
+                                    Menu { ThreadActions(thread: thread) } label: {
+                                        Image(systemName: "ellipsis").font(.system(size: 13)).frame(width: 28, height: 26).contentShape(Rectangle())
+                                    }
+                                    .menuStyle(.button)
+                                    .buttonStyle(HoverHighlightStyle())
+                                    .menuIndicator(.hidden)
                                     .fixedSize()
-                            }
-                            if let thread {
-                                Menu { ThreadActions(thread: thread) } label: {
-                                    Image(systemName: "ellipsis").font(.system(size: 13)).frame(width: 28, height: 26).contentShape(Rectangle())
+                                    .foregroundStyle(VeilTheme.secondaryText)
+                                    .help(Text("topbar.actions"))
+                                    .accessibilityLabel(Text("topbar.actions"))
+                                    .disabled(host.connection != .connected)
+                                    .accessibilityIdentifier("thread.actions")
                                 }
-                                .menuStyle(.button)
-                                .buttonStyle(HoverHighlightStyle())
-                                .menuIndicator(.hidden)
-                                .fixedSize()
-                                .foregroundStyle(VeilTheme.secondaryText)
-                                .help(Text("topbar.actions"))
-                                .accessibilityLabel(Text("topbar.actions"))
-                                .accessibilityIdentifier("thread.actions")
+                            }
+                        } trailing: {
+                            if thread != nil {
+                                ChromeButton("rectangle.grid.1x2", help: "menu.toggle_overview", active: threadRightPane == .overview) {
+                                    toggle(.overview)
+                                }
+                                .accessibilityAddTraits(threadRightPane == .overview ? .isSelected : [])
+                                .accessibilityIdentifier("thread.overview")
+                                if !showsInspector {
+                                    ChromeButton("sidebar.right", help: "menu.toggle_panel", active: false) {
+                                        toggle(.tools)
+                                    }
+                                    .accessibilityIdentifier("thread.tools")
+                                }
                             }
                         }
-                    } trailing: {
-                        if thread != nil {
-                            ChromeButton("rectangle.grid.1x2", help: "menu.toggle_overview", active: threadRightPane == .overview) {
-                                toggle(.overview)
-                            }
-                            .accessibilityAddTraits(threadRightPane == .overview ? .isSelected : [])
-                            .accessibilityIdentifier("thread.overview")
-                            if !showsInspector {
-                                ChromeButton("sidebar.right", help: "menu.toggle_panel", active: false) {
-                                    toggle(.tools)
-                                }
-                                .accessibilityIdentifier("thread.tools")
-                            }
-                        }
+                        ScheduledTaskThreadBar(threadID: store.threadID)
                     }
-
-                    ScheduledTaskThreadBar(threadID: store.threadID)
 
                     GeometryReader { geometry in
                         let planLayout = FloatingPlanLayout(
                             conversationWidth: geometry.size.width,
                             conversationInset: columns.conversationInset,
-                            showsTurnScrubber: store.timeline.userMessages.count > 1
+                            showsTurnScrubber: chat == nil && store.timeline.userMessages.count > 1
                         )
                         let activePlan = store.failed == nil ? store.timeline.latestPlan : nil
                         let dockedPlan = planLayout.placement == .aboveComposer ? activePlan : nil
@@ -210,7 +231,7 @@ private struct ThreadPageContent: View, Equatable {
                                 }
                                 .padding(.bottom, dockHeight)
                             } else {
-                                timeline
+                                timeline(viewportHeight: geometry.size.height)
                             }
                             bottomDock(availableHeight: geometry.size.height, draft: draft, dockedPlan: dockedPlan)
                                 .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { dockHeight = $0 }
@@ -218,19 +239,21 @@ private struct ThreadPageContent: View, Equatable {
                         .frame(width: geometry.size.width, height: geometry.size.height)
                         .overlay(alignment: .topLeading) {
                             if let plan = activePlan, case let .leftGutter(leading, top, cardWidth) = planLayout.placement {
-                                FloatingPlanOverlay(
+                                PlanPanel(
                                     item: plan,
                                     threadStatus: planThreadStatus,
-                                    availableHeight: geometry.size.height,
-                                    leading: leading,
-                                    top: top,
-                                    cardWidth: cardWidth
+                                    placement: .floating,
+                                    maxHeight: max(160, geometry.size.height - top - FloatingPlanLayout.bottomInset),
+                                    expandedPlanID: $expandedPlanID
                                 )
+                                .frame(width: cardWidth)
+                                .padding(.top, top)
+                                .padding(.leading, leading)
                             }
                         }
                     }
                     .overlay(alignment: .topTrailing) {
-                        if threadRightPane == .overview, let thread {
+                        if threadRightPane == .overview, chat == nil, let thread {
                             RightPanel(thread: thread, items: store.timeline.sources, project: project)
                                 .frame(width: VeilTheme.Metrics.panelWidth)
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
@@ -247,6 +270,7 @@ private struct ThreadPageContent: View, Equatable {
                     settledEdits: settledEdits,
                     reportedChanges: reported,
                     nativeChildren: store.nativeSubagents,
+                    browserSpace: store.browserSpace,
                     isFullWidth: hidesConversation,
                     onToggleSidebar: { toggle(.tools) },
                     reviewComments: $draft.reviewComments,
@@ -272,6 +296,7 @@ private struct ThreadPageContent: View, Equatable {
         .onAppear {
             window.focusComposer()
             host.threadAppeared(store.threadID)
+            applyBrowserPresentation(store.browserSpace)
         }
         .onDisappear {
             saveViewState(for: store.threadID)
@@ -291,23 +316,35 @@ private struct ThreadPageContent: View, Equatable {
             find.close()
             viewport.visibleRowIDs.removeAll()
         }
-        .task(id: store.timelineRevision) {
-            if let space = await host.browserSpace(for: store.threadID),
-               window.consumeBrowserPresentSeq(space.presentSeq, for: store.threadID) {
-                if space.presentRequested {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        let targetSurface = space.presentSurfaceID.isEmpty ? nil : space.presentSurfaceID
-                        window.presentBrowser(surfaceID: targetSurface, for: store.threadID)
-                    }
-                } else if window.rightPane(for: store.threadID) == .tools, window.isShowingBrowser(for: store.threadID) {
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        window.setRightPane(nil, for: store.threadID)
-                    }
-                }
-            }
+        .onChange(of: store.browserSpace) { _, space in
+            applyBrowserPresentation(space)
         }
         .sheet(isPresented: Binding(get: { rollbackTargetTurnID != nil }, set: { if !$0 { rollbackTargetTurnID = nil; postRollbackAction = nil } })) {
             rollbackSheet
+        }
+    }
+
+    private func applyBrowserPresentation(_ space: VPBrowserSpace?) {
+        guard !isSecondarySplitPane else { return }
+        switch window.consumeBrowserPresentation(space: space, hostStartedAtMs: store.hostStartedAtMs, for: store.threadID) {
+        case .none:
+            break
+        case let .present(targetSurface, pageIDs):
+            if UserDefaults.standard.bool(forKey: BrowserPreferences.floatAgentPagesKey),
+               let targetSurface, let thread, let space, host.surfaceClient != nil {
+                window.surfaceWindows.browser(targetSurface, space: space, thread: thread, host: host, owner: window, requested: true)
+                return
+            }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                window.presentBrowser(surfaceID: targetSurface, pages: pageIDs, for: store.threadID)
+            }
+        case .hideIfShowingBrowser:
+            window.surfaceWindows.finishPresentation(store.threadID)
+            if window.rightPane(for: store.threadID) == .tools, window.isShowingBrowser(for: store.threadID) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    window.setRightPane(nil, for: store.threadID)
+                }
+            }
         }
     }
 
@@ -342,7 +379,7 @@ private struct ThreadPageContent: View, Equatable {
     }
 
     private func saveViewState(for threadID: String) {
-        let anchor = store.timeline.rows.first { viewport.visibleRowIDs.contains($0.id) }?.id ?? viewport.hiddenScrollAnchor
+        let anchor = viewport.pendingRestore ?? store.timeline.rows.first { viewport.visibleRowIDs.contains($0.id) }?.id ?? viewport.hiddenScrollAnchor
         window.threadViewStates[threadID] = WindowModel.ThreadViewMemory(
             expandedTurns: expandedTurns,
             expandedActivityGroups: expandedActivityGroups,
@@ -356,6 +393,7 @@ private struct ThreadPageContent: View, Equatable {
     }
 
     private func restoreViewState(for threadID: String, proxy: ScrollViewProxy) {
+        viewport.pendingRestore = nil
         if let saved = window.threadViewStates[threadID] {
             expandedTurns = saved.expandedTurns
             expandedActivityGroups = saved.expandedActivityGroups
@@ -363,7 +401,7 @@ private struct ThreadPageContent: View, Equatable {
             let shouldShow = viewport.scrollTracker.shouldShowJumpToBottom
             if showsScrollToBottom != shouldShow { showsScrollToBottom = shouldShow }
             if !saved.atBottom, let anchor = saved.anchorRowID {
-                DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
+                viewport.pendingRestore = anchor
             } else {
                 viewport.perform(viewport.requestScrollToBottom(animated: false), proxy: proxy, reduceMotion: reduceMotion)
             }
@@ -376,7 +414,33 @@ private struct ThreadPageContent: View, Equatable {
         }
     }
 
+    private func prepareHistory(proxy: ScrollViewProxy) async {
+        guard store.snapshotGeneration > 0 else { return }
+        let epoch = viewport.navigationEpoch
+        if let anchor = viewport.pendingRestore {
+            while !store.timeline.rows.contains(where: { $0.id == anchor }), store.hasMoreBefore {
+                guard !Task.isCancelled, viewport.navigationEpoch == epoch, await store.loadEarlier(quietly: true) else { return }
+            }
+            await Task.yield()
+            guard !Task.isCancelled, viewport.navigationEpoch == epoch, viewport.pendingRestore == anchor else { return }
+            viewport.pendingRestore = nil
+            proxy.scrollTo(anchor, anchor: .top)
+            return
+        }
+        // Render the small first snapshot before backfilling. Avoid moving
+        // history under a reader, or eagerly paging through large tool output.
+        guard viewport.atBottom, store.hasMoreBefore, store.model.order.count < 200 else { return }
+        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        while viewport.navigationEpoch == epoch, viewport.atBottom, !find.isOpen,
+              !Task.isCancelled, store.hasMoreBefore, store.model.order.count < 200 {
+            guard await store.loadEarlier(limit: min(80, 200 - store.model.order.count), quietly: true) else { return }
+            await Task.yield()
+        }
+    }
+
     private func revealMatchedRow(_ rowID: String, proxy: ScrollViewProxy) {
+        viewport.pendingRestore = nil
+        viewport.navigationEpoch &+= 1
         if let foldTurnID = store.timeline.foldTurnID(for: rowID) {
             expandedTurns.insert(foldTurnID)
         }
@@ -418,8 +482,8 @@ private struct ThreadPageContent: View, Equatable {
 
     // MARK: Timeline
 
-    private var timeline: some View {
-        let rows = store.timeline.rows
+    private func timeline(viewportHeight: CGFloat) -> some View {
+        let rowSpacing: CGFloat = chat == nil ? 18 : 14
         let activeTurn = store.activeTurn?.id
         let awaitingUser = awaitingUser
         let messages = store.timeline.userMessages
@@ -434,17 +498,22 @@ private struct ThreadPageContent: View, Equatable {
             return computed
         }
         let currentSelection = thread?.selection ?? VPModelSelection()
-        let canRetry = !canStop && host.connection == .connected
+        let canRetry = !canStop && canStartMessage
         let scheduleRevision = host.schedules.revision
+        let prompts = chatPrompts
+        let timeLeads = ThreadPageContent.timeLeads(store.timeline.rows, turns: store.turns, chat: chat) {
+            store.timeline.isRowHidden($0, expandedTurns: expandedTurns)
+        }
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: rowSpacing) {
                     if store.hasMoreBefore {
                         Button("conversation.load_earlier") {
                             viewport.scrollTracker.pauseFollowing()
                             let anchor = store.timeline.rows.first?.id
                             Task {
-                                await store.loadEarlier()
+                                let epoch = viewport.navigationEpoch
+                                guard await store.loadEarlier(), viewport.navigationEpoch == epoch else { return }
                                 if let anchor {
                                     DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
                                 }
@@ -455,7 +524,8 @@ private struct ThreadPageContent: View, Equatable {
                             .foregroundStyle(VeilTheme.secondaryText)
                             .frame(maxWidth: .infinity)
                     }
-                    ForEach(rows) { row in
+                    TimelineRowStack(store.timeline, expandedTurns: expandedTurns, spacing: rowSpacing) { row in
+                        if let gap = timeLeads[row.id] { ChatTimeSeparator(gap: gap) }
                         if store.timeline.workingAnchorRowID == row.id, let workingHeader {
                             WorkingHeaderRowView(workingHeader)
                                 .id("working-header")
@@ -464,6 +534,7 @@ private struct ThreadPageContent: View, Equatable {
                             TurnFoldRowView(
                                 fold,
                                 expanded: expandedTurns.contains(fold.turnID),
+                                chat: chat != nil,
                                 onOpenTurnDiff: isGit ? { openTurnDiff($0) } : nil
                             ) {
                                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
@@ -475,7 +546,11 @@ private struct ThreadPageContent: View, Equatable {
                             .equatable()
                             .id(fold.id)
                         }
-                        if !store.timeline.isRowHidden(row.id, expandedTurns: expandedTurns) {
+                        if let task = chat == nil ? nil : returnedTask(row) {
+                            // A task came back, a member was asked, a note was written (MA-53 … MA-55).
+                            chatLinkRow(task, open: openTask)
+                                .id(row.id)
+                        } else if !store.timeline.isRowHidden(row.id, expandedTurns: expandedTurns) {
                             let rowTurnActive = row.tracksTurnActive && !awaitingUser && !row.turnID.isEmpty && row.turnID == activeTurn
                             ConversationRow(
                                 store: store,
@@ -489,6 +564,7 @@ private struct ThreadPageContent: View, Equatable {
                                 isGit: isGit,
                                 canRollback: cachedCanRollback(row.turnID),
                                 canRetry: canRetry,
+                                chat: chatPresentation(for: row, prompts: prompts),
                                 scheduleRevision: row.isActivity ? scheduleRevision : 0,
                                 planThreadStatus: row.id == store.timeline.latestPlan?.id ? planThreadStatus : nil,
                                 onToggleActivityExpanded: { toggleActivityExpanded(row.id) },
@@ -503,8 +579,10 @@ private struct ThreadPageContent: View, Equatable {
                                 onRetryTurn: { turnID, route in requestRetryTurn(turnID, route: route) }
                             )
                             .equatable()
+                            .environment(\.veilChatActivity, chat != nil)
+                            .padding(.leading, chat != nil && row.isActivity ? 34 : 0)
                             .contextMenu {
-                                if let info = rowForkRollbackInfo(row) {
+                                if chat == nil, let info = rowForkRollbackInfo(row) {
                                     Button("thread.action.fork_from_here") {
                                         Task {
                                             if let newID = await host.forkThread(sourceThreadID: store.threadID, upToOrdinal: info.ordinal),
@@ -522,9 +600,18 @@ private struct ThreadPageContent: View, Equatable {
                                 }
                             }
                             .id(row.id)
-                            .onAppear {
-                                viewport.visibleRowIDs.insert(row.id)
-                                if row.isUserMessage { visibleMessages.insert(row.id) }
+                            // The measured end of the timeline stays mounted offscreen.
+                            .onGeometryChange(for: Bool.self) { geometry in
+                                guard let bounds = geometry.bounds(of: .scrollView) else { return false }
+                                return bounds.intersects(CGRect(origin: .zero, size: geometry.size))
+                            } action: { visible in
+                                if visible {
+                                    viewport.visibleRowIDs.insert(row.id)
+                                    if row.isUserMessage { visibleMessages.insert(row.id) }
+                                } else {
+                                    viewport.visibleRowIDs.remove(row.id)
+                                    if row.isUserMessage { visibleMessages.remove(row.id) }
+                                }
                             }
                             .onDisappear {
                                 viewport.visibleRowIDs.remove(row.id)
@@ -537,19 +624,41 @@ private struct ThreadPageContent: View, Equatable {
                             .id("working-header")
                     }
                     if let bottomLiveStatus {
-                        BottomLiveStatusView(bottomLiveStatus)
+                        if chat != nil, let activeTurn,
+                           let activity = store.timeline.chatActivity(in: activeTurn) {
+                            Button {
+                                revealMatchedRow(activity.rowID, proxy: proxy)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    BottomLiveStatusView(activity.status)
+                                    Image(systemName: "chevron.right").font(.caption2)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.leading, 34)
+                        } else {
+                            BottomLiveStatusView(bottomLiveStatus)
+                                .padding(.leading, chat == nil ? 0 : 34)
+                        }
                     }
                     ForEach(store.resolvedQuestions, id: \.id) { questionRequest in
                         ResolvedQuestionReceiptView(questionRequest)
+                    }
+                    if let thread, !thread.pipelineTemplate.isEmpty {
+                        PipelineResults(thread: thread).id(thread.id)
+                    }
+                    if !store.recentDecisions.isEmpty {
+                        DecisionReceiptsView(store.recentDecisions)
                     }
                     // The scroll target ends *after* the space under the floating
                     // controls. Together with row spacing this leaves a 24 pt gap.
                     Color.clear.frame(height: dockHeight + 6).id("bottom")
                 }
-                .frame(maxWidth: VeilTheme.Metrics.conversationMaxWidth)
-                .padding(.horizontal, columns.conversationInset)
-                .padding(.top, 20)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : 960)
+                .padding(.horizontal, chat == nil ? columns.conversationInset : 16)
+                .padding(.top, chat == nil ? 20 : 8)
+                .frame(maxWidth: .infinity, minHeight: chat == nil ? nil : viewportHeight, alignment: .bottom)
                 .onGeometryChange(for: ScrollViewportMetrics?.self) { geometry in
                     guard let visible = geometry.bounds(of: .scrollView) else { return nil }
                     return ScrollViewportMetrics.quantized(
@@ -561,7 +670,19 @@ private struct ThreadPageContent: View, Equatable {
                     viewport.syncMetrics(metrics, proxy: proxy, reduceMotion: reduceMotion, showsScrollToBottom: &showsScrollToBottom)
                 }
             }
+            .overlay(alignment: .top) {
+                if chat != nil {
+                    LinearGradient(colors: [VeilTheme.background, VeilTheme.background.opacity(0)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 14)
+                        .allowsHitTesting(false)
+                }
+            }
             .veilScrollInteractionObserver { interacting in
+                if interacting {
+                    viewport.pendingRestore = nil
+                    viewport.navigationEpoch &+= 1
+                }
                 viewport.syncScrollPhase(interacting: interacting, proxy: proxy, reduceMotion: reduceMotion, showsScrollToBottom: &showsScrollToBottom)
             }
             .environment(\.veilToolDensity, toolDensity)
@@ -570,11 +691,14 @@ private struct ThreadPageContent: View, Equatable {
             .environment(\.veilOpenBrowser, viewport.openBrowserAction)
             .scrollIndicators(.automatic)
             // Follow new output only when the reader is already at the bottom;
-            // agent activity never moves someone's reading position (§5.12).
+            // agent activity never moves someone's reading position (§5.10).
+            .task(id: store.snapshotGeneration) { await prepareHistory(proxy: proxy) }
             .onChange(of: store.timelineRevision) {
                 viewport.perform(viewport.handleContentSignal(), proxy: proxy, reduceMotion: reduceMotion)
             }
             .onChange(of: scrollToBottomToken) {
+                viewport.pendingRestore = nil
+                viewport.navigationEpoch &+= 1
                 if showsScrollToBottom { showsScrollToBottom = false }
                 viewport.perform(viewport.requestScrollToBottom(animated: false), proxy: proxy, reduceMotion: reduceMotion)
             }
@@ -618,7 +742,7 @@ private struct ThreadPageContent: View, Equatable {
                 }
             }
             .overlay(alignment: .leading) {
-                if messages.count > 1 {
+                if chat == nil, messages.count > 1 {
                     TurnScrubber(messages: messages, visibleMessages: visibleMessages) { id in
                         viewport.scrollTracker.pauseFollowing()
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .top) }
@@ -627,27 +751,7 @@ private struct ThreadPageContent: View, Equatable {
                     .padding(.bottom, dockHeight)
                 }
             }
-            .overlay(alignment: .bottom) {
-                if showsScrollToBottom {
-                    Button {
-                        showsScrollToBottom = false
-                        viewport.perform(viewport.requestScrollToBottom(animated: !reduceMotion), proxy: proxy, reduceMotion: reduceMotion)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(VeilTheme.primaryText)
-                            .frame(width: 30, height: 30)
-                            .background(VeilTheme.surfaceRaised, in: Circle())
-                            .overlay(Circle().strokeBorder(VeilTheme.border))
-                            .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.bottom, dockHeight + 12)
-                    .help(Text("conversation.scroll_to_bottom"))
-                    .accessibilityLabel(Text("conversation.scroll_to_bottom"))
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                }
-            }
+            .overlay(alignment: .bottom) { bottomOverlays(proxy: proxy, reduceMotion: reduceMotion) }
         }
     }
 
@@ -676,9 +780,28 @@ private struct ThreadPageContent: View, Equatable {
                     VStack(spacing: 12) {
                         if let errorThread {
                             let dismiss: (() -> Void)? = errorThread.status == .interrupted && errorThread.statusError.code == VPErrorCode.turnInterruptedByRestart
-                                ? { Task { await host.markReviewed(thread: store.threadID) } }
+                                ? { Task { await host.dismissRestartInterruption(thread: store.threadID) } }
                                 : nil
-                            StatusBanner(thread: errorThread, openAgents: { window.go(.agents) }, onDismiss: dismiss)
+                            let needsSetup = errorThread.statusError.recovery.contains(where: {
+                                if case .runSetup = $0.kind { true } else { false }
+                            })
+                            let lastTurn = store.turns.values.max(by: { $0.ordinal < $1.ordinal })
+                            let failedTurnID = lastTurn?.status == .failed ? lastTurn?.id : nil
+                            let canRetryFailed = errorThread.status == .failed
+                                && canStartMessage
+                                && !canStop
+                                && !preparingRollback
+                                && errorThread.restartTurnID.isEmpty
+                                && !needsSetup
+                                && failedTurnID.map { id in
+                                    !id.isEmpty && store.timeline.userMessages.contains(where: { $0.turnID == id })
+                                } == true
+                            let retryFailed: (() -> Void)? = if canRetryFailed, let failedTurnID {
+                                { requestRetryTurn(failedTurnID, route: nil, allowDirectResend: true) }
+                            } else {
+                                nil
+                            }
+                            StatusBanner(thread: errorThread, openAgents: { window.go(.agents) }, onRetry: retryFailed, onDismiss: dismiss)
                         }
                         RequestDockView(
                             threadID: store.threadID,
@@ -686,18 +809,23 @@ private struct ThreadPageContent: View, Equatable {
                             draftStore: host.requestDrafts,
                             respond: { id, decision in await host.respond(request: id, decision: decision) }
                         )
+                        .guide(.approval)
                         .environment(\.veilOpenBrowser, viewport.openBrowserAction)
                         .environment(\.veilBrowserVisible, window.rightPane(for: store.threadID) == .tools && window.splitThreadID == nil && window.isShowingBrowser(for: store.threadID))
                     }
                     .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { requestHeight = $0 }
                 }
+                .disabled(host.connection != .connected)
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: requestHeight > 0 ? min(maxRequestHeight, requestHeight) : maxRequestHeight)
+            }
+            if host.connection != .connected || draft.pending != nil || !draft.saved.isEmpty || draft.saveFailed {
+                ConversationDeliveryStatus(draft: draft, store: store, retry: submit)
             }
             if !store.queuedTurns.isEmpty {
                 QueuedTurnsStrip(
                     items: queuedDisplayItems,
-                    canSteer: running && provider?.capabilities.steer == true,
+                    canSteer: chat == nil && running && provider?.capabilities.steer == true,
                     onSteer: { turnID in
                         Task { _ = await host.cancelQueuedTurn(thread: store.threadID, turnID: turnID, steer: true) }
                     },
@@ -705,32 +833,44 @@ private struct ThreadPageContent: View, Equatable {
                         Task { _ = await host.cancelQueuedTurn(thread: store.threadID, turnID: turnID, steer: false) }
                     }
                 )
+                .disabled(host.connection != .connected)
             }
-            if let thread {
+            if let thread, !thread.pipelineTemplate.isEmpty {
+                PipelineControls(thread: thread)
+            } else if let thread, let parent = host.shell.threads[thread.parentThreadID], !parent.pipelineTemplate.isEmpty {
+                Button("pipeline.return") { window.go(.thread(parent.id)) }.padding()
+            } else if let thread {
                 VStack(spacing: 0) {
                     if let dockedPlan {
                         let maxPlanHeight = max(120, min(320, availableHeight - composerHeight - (hasRequestArea ? 200 : 120)))
-                        DockedPlanPanel(item: dockedPlan, threadStatus: planThreadStatus, maxExpandedHeight: maxPlanHeight)
-                            .padding(.horizontal, 20)
+                        PlanPanel(item: dockedPlan, threadStatus: planThreadStatus, placement: .docked,
+                                  maxHeight: maxPlanHeight, expandedPlanID: $expandedPlanID)
+                            .padding(.bottom, 10)
                             .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { dockedPlanHeight = $0 }
                     }
-                    ComposerCard(draft: $draft.text, attachments: $draft.attachments, threadRefs: $draft.threadRefs, route: $draft.route, reviewComments: $draft.reviewComments,
+                    ComposerCard(draft: $draft.text, attachments: $draft.attachments, threadRefs: $draft.threadRefs, roleID: $draft.roleID, roles: chat == nil ? OrchestrationRecommendations.selectable(orchestration) : [], route: $draft.route, reviewComments: $draft.reviewComments,
                                  browserPageRefs: $draft.browserPageRefs, browserAnnotations: $draft.browserAnnotations,
                                  workspace: thread.workspacePath.isEmpty ? nil : thread.workspacePath, fileThreadID: thread.id, projectID: thread.projectID.isEmpty ? nil : thread.projectID,
-                                 placeholder: String(localized: "composer.placeholder.agent \(provider.map(VeilLabels.instance) ?? VeilLabels.driver(thread.driver))"),
-                                 provider: provider, mode: thread.runtimeMode, selection: thread.selection, inThread: true, running: running, canStop: canStop,
-                                 enabled: host.connection == .connected && !draft.isSending, delivery: $draft.delivery,
+                                 chat: chat,
+                                 placeholder: chat?.placeholder ?? String(localized: "composer.placeholder.agent \(provider.map(VeilLabels.instance) ?? VeilLabels.driver(thread.driver))"),
+                                 provider: provider, mode: thread.runtimeMode, selection: thread.selection, inThread: true, running: running, canStop: canStop && host.connection == .connected,
+                                 enabled: canStartMessage, delivery: $draft.delivery,
                                  focusRequest: isSecondarySplitPane ? 0 : window.focusRequest,
                                  changeMode: { mode in Task { await host.setSelection(thread: thread.id, runtimeMode: mode) } },
                                  changeSelection: { selection in choose(selection, for: thread) },
                                  send: send, stop: stop) {
-                        if thread.hasContextUsage { ContextUsageButton(usage: thread.contextUsage) }
+                        if thread.hasContextUsage { ContextUsageButton(usage: thread.contextUsage, showsTitle: chat != nil) }
                     }
                         .opacity(activeQuestionOpen ? 0.65 : 1)
                         .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { composerHeight = $0 }
                         .zIndex(1)
                 }
             }
+        }
+        .task(id: "\(store.threadID)|\(host.isConnected)|\(host.orchestrationRevision)") {
+            guard thread?.parentThreadID.isEmpty != false else { orchestration = nil; return }
+            let result = await host.orchestration(thread: store.threadID)
+            if !Task.isCancelled { orchestration = result }
         }
         .onAppear {
             host.requestDrafts.reconcile(
@@ -746,8 +886,8 @@ private struct ThreadPageContent: View, Equatable {
                 resolvedQuestions: store.resolvedQuestions
             )
         }
-        .frame(maxWidth: VeilTheme.Metrics.conversationMaxWidth)
-        .padding(.bottom, 20)
+        .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : 960)
+        .padding(.bottom, chat == nil ? 20 : 12)
         .background {
             // Soften text as it passes under the top edge, including when a
             // request is open. Keep the gaps between controls free of text.
@@ -760,50 +900,8 @@ private struct ThreadPageContent: View, Equatable {
             .padding(.top, -24)
             .allowsHitTesting(false)
         }
-        .padding(.horizontal, columns.conversationInset)
+        .padding(.horizontal, chat == nil ? columns.conversationInset : 16)
         .frame(maxWidth: .infinity)
-    }
-
-    private func send() {
-        let draft = host.draft(for: store.threadID)
-        let userText = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let commentPrefix = ReviewCommentsFormatter.format(draft.reviewComments)
-        let browserPrefix = BrowserContextFormatter.format(pages: draft.browserPageRefs, annotations: draft.browserAnnotations)
-        let text = [commentPrefix, browserPrefix, userText].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let files = draft.attachments.compactMap(\.attachment)
-        guard !draft.isSending, !text.isEmpty || !files.isEmpty else { return }
-        draft.isSending = true
-        let refs = draft.threadRefs.map(\.id)
-        let routeOverride = draft.route
-        let mode: VPDelivery = running && provider?.capabilities.steer == true ? draft.delivery : .queue
-        scrollToBottomToken &+= 1
-        if showsScrollToBottom { showsScrollToBottom = false }
-        Task {
-            defer { draft.isSending = false }
-            guard await host.send(thread: store.threadID, text: text, delivery: mode, attachments: files, threadRefs: refs, route: routeOverride) else { return }
-            draft.clear()
-        }
-    }
-
-    private func stop() { Task { await host.interrupt(thread: store.threadID) } }
-
-    private func canRollbackTurn(_ turnID: String) -> Bool {
-        TurnRollbackPolicy.canRollback(
-            turnID: turnID,
-            threadID: store.threadID,
-            threadSelection: thread?.selection,
-            currentProvider: provider,
-            providers: host.shell.providers,
-            turns: store.turns,
-            sessionBoundaryTurnOrdinals: store.timeline.sessionBoundaryTurnOrdinals,
-            sessionBoundaryTurnIDs: store.timeline.sessionBoundaryTurnIDs,
-            isBusy: canStop
-        )
-    }
-
-    private func rowForkRollbackInfo(_ row: TimelinePresentation.Row) -> (ordinal: UInt64, turnID: String, canRollback: Bool)? {
-        guard let ordinal = row.messageOrdinal else { return nil }
-        return (ordinal, row.turnID, row.isUserMessage ? canRollbackTurn(row.turnID) : false)
     }
 
     private var queuedDisplayItems: [QueuedTurnDisplay] {
@@ -830,167 +928,34 @@ private struct ThreadPageContent: View, Equatable {
         }
     }
 
-    private func hasFileEditsAtOrAfter(turnID: String) -> Bool {
-        guard thread?.isGit(project: project) == true,
-              let targetTurn = store.turns[turnID],
-              (targetTurn.threadID.isEmpty || targetTurn.threadID == store.threadID) else {
-            return false
-        }
-        return store.turns.values.contains {
-            ($0.threadID.isEmpty || $0.threadID == store.threadID)
-                && $0.ordinal >= targetTurn.ordinal
-                && $0.hasChangeStats && $0.changeStats.files > 0
+    var canStartMessage: Bool {
+        host.connection == .connected && !preparingRollback && host.draft(for: store.threadID).pending == nil
+    }
+
+    private func send() {
+        guard canStartMessage else { return }
+        let draft = host.draft(for: store.threadID)
+        let mode: VPDelivery = draft.roleID.isEmpty && draft.route == nil && running && provider?.capabilities.steer == true ? draft.delivery : .queue
+        let memberID = chat?.mentionedMemberID(in: draft.text) ?? ""
+        if let message = draft.beginSend(threadID: store.threadID, delivery: mode, memberID: memberID) {
+            submit(message)
         }
     }
 
-    private func requestEditResend(_ item: VPItem) {
-        guard canRollbackTurn(item.turnID) else { return }
-        if item.textTruncated {
-            Task {
-                let text = await store.ensureFullText(itemID: item.id) ?? item.text
-                guard canRollbackTurn(item.turnID) else { return }
-                beginEditResend(turnID: item.turnID, text: text, threadRefs: item.threadRefs)
-            }
-            return
-        }
-        beginEditResend(turnID: item.turnID, text: item.text, threadRefs: item.threadRefs)
+    func submit(_ message: OutgoingMessage) {
+        let draft = host.draft(for: store.threadID)
+        scrollToBottomToken &+= 1
+        if showsScrollToBottom { showsScrollToBottom = false }
+        Task { await host.send(message, from: draft) }
     }
 
-    private func beginEditResend(turnID: String, text: String, threadRefs: [String]) {
-        let action = PostRollbackAction.edit(text: text, threadRefs: threadRefs)
-        if hasFileEditsAtOrAfter(turnID: turnID) {
-            postRollbackAction = action
-            rollbackRestoreFiles = true
-            rollbackTargetTurnID = turnID
-        } else {
-            Task {
-                if await host.rollbackThread(threadID: store.threadID, targetTurnID: turnID, restoreFiles: false) != nil {
-                    applyPostRollbackAction(action)
-                }
-            }
-        }
-    }
-
-    private func requestRetryTurn(_ turnID: String, route: VPModelSelection?) {
-        guard !canStop,
-              let userItem = store.timeline.userMessages.first(where: { $0.turnID == turnID }) else {
-            return
-        }
-        if userItem.textTruncated {
-            Task {
-                let text = await store.ensureFullText(itemID: userItem.id) ?? userItem.text
-                guard !canStop else { return }
-                var resolved = userItem
-                resolved.text = text
-                resolved.textTruncated = false
-                beginRetryTurn(turnID: turnID, userItem: resolved, route: route)
-            }
-            return
-        }
-        beginRetryTurn(turnID: turnID, userItem: userItem, route: route)
-    }
-
-    private func beginRetryTurn(turnID: String, userItem: VPItem, route: VPModelSelection?) {
-        if canRollbackTurn(turnID) {
-            let action = PostRollbackAction.retry(
-                text: userItem.text,
-                attachments: userItem.attachments,
-                threadRefs: userItem.threadRefs,
-                route: route
-            )
-            if hasFileEditsAtOrAfter(turnID: turnID) {
-                postRollbackAction = action
-                rollbackRestoreFiles = true
-                rollbackTargetTurnID = turnID
-            } else {
-                Task {
-                    if await host.rollbackThread(threadID: store.threadID, targetTurnID: turnID, restoreFiles: false) != nil {
-                        applyPostRollbackAction(action)
-                    }
-                }
-            }
-        } else if let route {
-            applyPostRollbackAction(.retry(
-                text: userItem.text,
-                attachments: userItem.attachments,
-                threadRefs: userItem.threadRefs,
-                route: route
-            ))
-        }
-    }
-
-    private func applyPostRollbackAction(_ action: PostRollbackAction) {
-        switch action {
-        case let .edit(text, threadRefs):
-            let draft = host.draft(for: store.threadID)
-            draft.text = text
-            draft.threadRefs = threadRefs.map { refID in
-                DraftThreadRef(id: refID, title: host.shell.threads[refID]?.title ?? VeilLabels.string("timeline.thread_ref"))
-            }
-            window.focusComposer()
-        case let .retry(text, attachments, threadRefs, route):
-            let draft = host.draft(for: store.threadID)
-            guard !draft.isSending else { return }
-            draft.isSending = true
-            scrollToBottomToken &+= 1
-            if showsScrollToBottom { showsScrollToBottom = false }
-            Task {
-                defer { draft.isSending = false }
-                _ = await host.send(
-                    thread: store.threadID,
-                    text: text,
-                    delivery: .queue,
-                    attachments: attachments,
-                    threadRefs: threadRefs,
-                    route: route
-                )
-            }
-        }
-    }
-
-    private var rollbackSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("thread.rollback.title").font(.system(size: 15, weight: .semibold))
-            Text("thread.rollback.message").font(.system(size: 13)).foregroundStyle(VeilTheme.secondaryText)
-            if thread?.isGit(project: project) == true {
-                Toggle("thread.rollback.restore_files", isOn: $rollbackRestoreFiles)
-                    .font(.system(size: 13))
-            }
-            HStack {
-                Spacer()
-                Button("action.cancel") {
-                    postRollbackAction = nil
-                    rollbackTargetTurnID = nil
-                }
-                .buttonStyle(SecondaryCapsuleStyle())
-                Button("thread.rollback.confirm", role: .destructive) {
-                    guard let turnID = rollbackTargetTurnID else { return }
-                    let restore = rollbackRestoreFiles && (thread?.isGit(project: project) == true)
-                    let followUp = postRollbackAction
-                    postRollbackAction = nil
-                    rollbackTargetTurnID = nil
-                    Task {
-                        if await host.rollbackThread(threadID: store.threadID, targetTurnID: turnID, restoreFiles: restore) != nil,
-                           let followUp {
-                            applyPostRollbackAction(followUp)
-                        }
-                    }
-                }
-                .buttonStyle(DestructiveCapsuleStyle())
-            }
-        }
-        .padding(20)
-        .frame(width: 380)
-    }
+    private func stop() { Task { await host.interrupt(thread: store.threadID) } }
 
     /// Another agent takes the thread over from the next message (MA-21); a
     /// permission mode it lacks changes with it, as the picker said (MA-25).
     private func choose(_ selection: VPModelSelection, for thread: VPThreadSummary) {
-        let modes = host.shell.providers[selection.instanceID]?.capabilities.permissionModes ?? []
-        var runtimeMode: VPRuntimeMode?
-        if selection.instanceID != thread.selection.instanceID, !modes.isEmpty, !modes.contains(thread.runtimeMode) {
-            let fallback = host.shell.providers[selection.instanceID]?.capabilities.modeSupport.fallbackMode(for: thread.runtimeMode) ?? .supervised
-            runtimeMode = modes.contains(fallback) ? fallback : .supervised
+        let runtimeMode = host.shell.providers[selection.instanceID].flatMap {
+            ModelPickerSwitchDiff.modeChange(from: thread.selection.instanceID, to: $0, mode: thread.runtimeMode, inThread: true)
         }
         Task { await host.setSelection(thread: thread.id, selection: selection, runtimeMode: runtimeMode) }
     }

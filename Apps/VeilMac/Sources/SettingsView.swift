@@ -152,6 +152,11 @@ struct SettingsView: View {
                   let firstMatch = SettingsCategory.allCases.first(where: { $0.matches(trimmed) }) else { return }
             selectedCategory = firstMatch
         }
+        .onReceive(NotificationCenter.default.publisher(for: .veilSelectSettingsCategory)) { note in
+            if let raw = note.object as? String, let category = SettingsCategory(rawValue: raw) {
+                selectedCategory = category
+            }
+        }
     }
 
     private var sidebar: some View {
@@ -326,13 +331,13 @@ struct SettingsView: View {
                         SettingsShortcutsSection()
                     case .projects:
                         SettingsProjectsSection(
-                            settings: hostSettings,
+                            settings: hostSettings, save: saveHostSettings,
                             hostConnected: hostConnected,
                             loading: loadingHostSettings,
                             retry: { host.retryNow() }
                         )
                     case .host:
-                        SettingsHostSection()
+                        SettingsHostSection(settings: hostSettings, save: saveHostSettings)
                     }
                 }
                 .padding(.horizontal, 28)

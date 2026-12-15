@@ -74,13 +74,14 @@ private final class StubSession: ProviderSession, @unchecked Sendable {
         }
 
         let captured = OSAllocatedUnfairLock<(mcp: McpEndpoint?, closes: Int)>(initialState: (nil, 0))
+        let turnEvents = OSAllocatedUnfairLock<AsyncStream<SessionEvent>.Continuation?>(initialState: nil)
         let driver = StubDriver(kind: "stubreap") { request in
             captured.withLock { $0.mcp = request.mcp }
             return StubSession(onTurn: { _, continuation in
+                turnEvents.withLock { $0 = continuation }
                 continuation.yield(SessionEvent(.sessionReady(nativeSessionID: "nat-reap")))
                 continuation.yield(SessionEvent(.turnStarted(nativeTurnID: "turn-1")))
                 continuation.yield(SessionEvent(.textDelta(nativeItemID: "m1", kind: .assistantMessage, text: "done")))
-                continuation.yield(SessionEvent(.turnCompleted(.completed)))
             }, onClose: {
                 captured.withLock { $0.closes += 1 }
             })
@@ -117,12 +118,12 @@ private final class StubSession: ProviderSession, @unchecked Sendable {
             $0.initialMessage = .with { $0.text = "Hello"; $0.clientMessageID = "c-1" }
         })
         let sub = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID })
-        _ = try await follow(sub.items, into: ThreadModel(), apply: { model, item in
+        let apply: @Sendable (inout ThreadModel, VPClient.StreamItem) throws -> Void = { model, item in
             model.apply(try VPThreadUpdate(serializedBytes: item.payload), seq: item.seq)
-        }, until: { model in
-            model.activeTurn == nil && model.turns.values.contains { $0.status == .completed }
+        }
+        let active = try await follow(sub.items, into: ThreadModel(), apply: apply, until: { model in
+            model.activeTurn != nil && model.timeline.contains { $0.kind == .assistantMessage }
         })
-        client.cancel(stream: sub.sid)
 
         let mcp = try #require(captured.withLock { $0.mcp })
         func postToolsList() async throws -> Int {
@@ -137,7 +138,15 @@ private final class StubSession: ProviderSession, @unchecked Sendable {
             return (resp as? HTTPURLResponse)?.statusCode ?? 0
         }
 
+        // Keep the session active while establishing the positive control.
+        // Once idle, the reaper can legitimately win a race with the HTTP call.
         #expect(try await postToolsList() == 200)
+        let events = try #require(turnEvents.withLock { $0 })
+        events.yield(SessionEvent(.turnCompleted(.completed)))
+        _ = try await follow(sub.items, into: active, apply: apply, until: { model in
+            model.activeTurn == nil && model.turns.values.contains { $0.status == .completed }
+        })
+        client.cancel(stream: sub.sid)
 
         let deadline = ContinuousClock.now + .seconds(4)
         while captured.withLock({ $0.closes }) == 0 && ContinuousClock.now < deadline {
@@ -285,8 +294,7 @@ private final class StubSession: ProviderSession, @unchecked Sendable {
 
         let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
         defer { client.close() }
-        let hello = try await client.handshake(kind: .cli, appVersion: "test")
-        #expect(hello.scope == .full)
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
         let providers: VPProviderListResponse = try await client.call(.providerList)
         let inst = try #require(providers.providers.first { $0.driver == "stubpeer" }).id
 
@@ -456,11 +464,102 @@ private final class StubSession: ProviderSession, @unchecked Sendable {
                 $0.limit = 100
             })
             #expect(!page.items.isEmpty)
+            let turnIDs = Set(page.items.map(\.turnID).filter { !$0.isEmpty })
+            #expect(Set(page.turns.map(\.id)) == turnIDs)
+            #expect(page.turns.allSatisfy { $0.status == .completed && $0.selection.instanceID == inst })
             collected.insert(contentsOf: page.items, at: 0)
             cursorOrdinal = page.items.first!.ordinal
             hasMore = page.hasMoreBefore_p
         }
         #expect(collected.count == 81)
         #expect(zip(collected, collected.dropFirst()).allSatisfy { $0.ordinal < $1.ordinal })
+    }
+
+    @Test func gatewayCancelsOutstandingReadOnlyCalls() async throws {
+        let fixture = Fixture()
+        let host = try await fixture.start()
+        defer { Task { await host.shutdown() } }
+        let client = try await fixture.client()
+        defer { client.close() }
+
+        let wide = "\(fixture.directory)/wide"
+        try FileManager.default.createDirectory(atPath: wide, withIntermediateDirectories: true)
+        for index in 0..<10_001 {
+            try FileManager.default.createDirectory(atPath: "\(wide)/d\(String(format: "%05d", index))", withIntermediateDirectories: false)
+        }
+        let project: VPProjectAddResponse = try await client.call(.projectAdd, VPProjectAddRequest.with { $0.path = wide })
+        let providers: VPProviderListResponse = try await client.call(.providerList)
+        let replay = try #require(providers.providers.first { $0.driver == "replay" })
+        let created: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
+            $0.projectID = project.projectID
+            $0.workspaceMode = .main
+            $0.selection = .with { $0.instanceID = replay.id }
+            $0.runtimeMode = .fullAccess
+        })
+
+        let raw = try UnixSocketConnector.connect(path: fixture.socket)
+        defer { raw.close() }
+        let frames = OSAllocatedUnfairLock(initialState: [VPFrame]())
+        let collector = Task.detached {
+            do {
+                for try await frame in raw.inbound {
+                    frames.withLock { $0.append(frame) }
+                }
+            } catch {}
+        }
+        defer { collector.cancel() }
+        raw.send(.with {
+            $0.hello = .with {
+                $0.version = VPProtocol.current
+                $0.schemaFingerprint = VPProtocol.schemaFingerprint
+                $0.kind = .cli
+                $0.appVersion = "test"
+            }
+        })
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ContinuousClock.now < deadline {
+            let sawHello = frames.withLock { frames in
+                frames.contains { frame in
+                    if case .hello(_)? = frame.kind { return true }
+                    return false
+                }
+            }
+            if sawHello { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(frames.withLock { frames in frames.contains { if case .hello(_)? = $0.kind { return true }; return false } })
+        frames.withLock { $0.removeAll() }
+
+        let payload = try VPFileFindRequest.with {
+            $0.threadID = created.threadID
+            $0.query = ""
+            $0.limit = 1
+        }.serializedData()
+        raw.send(.with {
+            $0.request = .with {
+                $0.id = 77
+                $0.op = VPOperation.fileFind.rawValue
+                $0.payload = payload
+            }
+        })
+        // Frames are handled sequentially per connection, so the cancel is
+        // guaranteed to be processed right after the request registered its
+        // slot — long before a 10k-entry scan can finish. Sleeping here would
+        // only open a flake window in which a fast scan completes first.
+        raw.send(.with {
+            $0.cancel = .with {
+                $0.id = 77
+                $0.isStream = false
+            }
+        })
+        try await Task.sleep(for: .milliseconds(1500))
+
+        let sawResponse = frames.withLock { frames in
+            frames.contains { frame in
+                if case let .response(response)? = frame.kind { return response.id == 77 }
+                return false
+            }
+        }
+        #expect(!sawResponse)
     }
 }

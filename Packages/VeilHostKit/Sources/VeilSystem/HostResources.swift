@@ -134,7 +134,7 @@ public actor KeepAwakeController {
 
     public var isHoldingAssertion: Bool { assertionID != nil }
 
-    public func setActive(_ active: Bool) {
+    public func setActive(_ active: Bool, allowGrace: Bool = true) {
         guard !stopped else { return }
         self.active = active
         if active {
@@ -143,6 +143,9 @@ public actor KeepAwakeController {
             if assertionID == nil {
                 assertionID = backend.acquire(reason: reason)
             }
+        } else if !allowGrace {
+            releaseTask?.cancel()
+            releaseNow()
         } else if assertionID != nil, releaseTask == nil {
             releaseTask = Task { [weak self, grace] in
                 try? await Task.sleep(for: grace)

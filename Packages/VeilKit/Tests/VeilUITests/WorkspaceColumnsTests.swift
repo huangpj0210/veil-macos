@@ -1,6 +1,4 @@
-#if canImport(AppKit)
 import AppKit
-#endif
 import Foundation
 import SwiftUI
 import Testing
@@ -74,7 +72,6 @@ import Testing
         #expect(veryNarrow.placement == .aboveComposer)
     }
 
-    #if canImport(AppKit)
     @MainActor
     @Test func cappedHeightLayoutShrinksToIntrinsicContentAndCapsOverflow() {
         final class Box {
@@ -174,7 +171,6 @@ import Testing
         #expect(abs(box.topLeftFrame.width - 260) <= 1)
         #expect(box.topLeftFrame.height < 220)
     }
-    #endif
 
     @Test func fullWidthInspectorHidesConversationAndFillsRemainingSpace() {
         let withSidebar = WorkspaceColumns(width: 1320, sidebar: 264, inspector: .fullWidth)

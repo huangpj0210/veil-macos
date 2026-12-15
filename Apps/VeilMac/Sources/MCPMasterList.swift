@@ -7,46 +7,15 @@ struct MCPMasterList: View {
     @Environment(HostStore.self) private var host
     @Binding var search: String
     @Binding var filter: MCPFilter
-    @Binding var selection: MCPSelection
-    let builtinGroups: [VPBuiltinMcpGroup]
-    let servers: [VPMcpServer]
-    let policyForGroup: (VPBuiltinMcpGroup) -> VPBuiltinMcpPolicy
+    @Binding var selection: MCPListItem.ID
+    let items: [MCPListItem]
+    let counts: [MCPFilter: Int]
     let onAddServer: () -> Void
 
     @State private var showTrustDetail = false
 
     private var library: AgentLibraryModel { host.agentLibrary }
     private var catalog: VPAgentLibrary { library.catalog }
-    private var allServers: [VPMcpServer] { catalog.servers }
-
-    private var totalItemCount: Int {
-        (catalog.hasBuiltinMcp ? VPBuiltinMcpGroup.allCases.count : 0) + allServers.count
-    }
-
-    private var enabledItemCount: Int {
-        let builtinEnabled = catalog.hasBuiltinMcp
-            ? VPBuiltinMcpGroup.allCases.filter { policyForGroup($0).isActiveAnywhere }.count
-            : 0
-        return builtinEnabled + allServers.filter(\.isActiveAnywhere).count
-    }
-
-    private var errorItemCount: Int {
-        let builtinDown = (catalog.hasBuiltinMcp && !catalog.builtinMcp.available) ? 1 : 0
-        let serverErrs = allServers.filter { isFailure($0.id) }.count
-        return builtinDown + serverErrs
-    }
-
-    private var builtinCount: Int {
-        catalog.hasBuiltinMcp ? VPBuiltinMcpGroup.allCases.count : 0
-    }
-
-    private var stdioCount: Int {
-        builtinCount + allServers.filter { $0.isCompat || !$0.isRemote }.count
-    }
-
-    private var httpCount: Int {
-        builtinCount + allServers.filter { $0.isCompat || $0.isRemote }.count
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -73,14 +42,10 @@ struct MCPMasterList: View {
                 .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        filterPill(.all, count: totalItemCount)
-                        filterPill(.enabled, count: enabledItemCount)
-                        filterPill(.error, count: errorItemCount, alert: errorItemCount > 0)
-                        filterPill(.builtin, count: builtinCount)
-                        filterPill(.stdio, count: stdioCount)
-                        filterPill(.http, count: httpCount)
+                FlowWrap(spacing: 4) {
+                    ForEach(MCPFilter.allCases) { category in
+                        let count = counts[category, default: 0]
+                        filterPill(category, count: count, alert: category == .error && count > 0)
                     }
                 }
             }
@@ -89,14 +54,15 @@ struct MCPMasterList: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    if builtinGroups.isEmpty && servers.isEmpty {
+                    if items.isEmpty {
                         emptyStateCard
                     } else {
-                        ForEach(builtinGroups) { group in
-                            builtinRow(group)
-                        }
-                        ForEach(servers, id: \.id) { server in
-                            serverRow(server)
+                        ForEach(items) { item in
+                            switch item {
+                            case .builtin(let group, let policy): builtinRow(group, policy: policy)
+                            case .pending(let entry): pendingRow(entry)
+                            case .server(let server, let entry): serverRow(server, entry: entry)
+                            }
                         }
                     }
                 }
@@ -143,9 +109,8 @@ struct MCPMasterList: View {
         .buttonStyle(.plain)
     }
 
-    private func builtinRow(_ group: VPBuiltinMcpGroup) -> some View {
+    private func builtinRow(_ group: VPBuiltinMcpGroup, policy: VPBuiltinMcpPolicy) -> some View {
         let builtin = catalog.builtinMcp
-        let policy = policyForGroup(group)
         let tools = VPBuiltinMcpGroup.tools(in: group, from: builtin.tools)
         let selected = selection == .builtin(group)
         let isTesting = library.testing.contains(builtin.name)
@@ -176,9 +141,9 @@ struct MCPMasterList: View {
             selection = .builtin(group)
         } label: {
             masterRowBody(
-                icon: group.iconName,
+                icon: group.artwork,
                 highlighted: true,
-                name: group.localizedTitle,
+                name: String(localized: group.title),
                 tag: "mcp.transport.builtin_tag",
                 isTesting: isTesting,
                 dotTint: dotTint,
@@ -192,10 +157,36 @@ struct MCPMasterList: View {
             )
         }
         .buttonStyle(.plain)
+        .help(Text(group.summary))
         .accessibilityIdentifier("mcp.builtin.\(group.rawValue)")
     }
 
-    private func serverRow(_ server: VPMcpServer) -> some View {
+    private func pendingRow(_ entry: VPMcpCatalogEntry) -> some View {
+        Button {
+            selection = .pending(entry.compatID)
+        } label: {
+            masterRowBody(
+                icon: VPMcpServer.integrationArtwork(entry.compatID),
+                highlighted: true,
+                name: String(localized: entry.title),
+                tag: "mcp.transport.compat_tag",
+                isTesting: false,
+                dotTint: VeilTheme.tertiaryText,
+                scopeText: String(localized: "mcp.status.pending"),
+                scopeTint: VeilTheme.secondaryText,
+                hasSecrets: false,
+                trailingText: String(localized: "mcp.catalog.variables"),
+                trailingTint: VeilTheme.link,
+                selected: selection == .pending(entry.compatID),
+                dimmed: false
+            )
+        }
+        .buttonStyle(.plain)
+        .help(Text(entry.summary))
+        .accessibilityIdentifier("mcp.integration.\(entry.compatID)")
+    }
+
+    private func serverRow(_ server: VPMcpServer, entry: VPMcpCatalogEntry?) -> some View {
         let selected = selection == .server(server.id)
         let isTesting = library.testing.contains(server.id)
         let compatEnvs = catalog.environments.filter { server.supports($0) }
@@ -250,9 +241,9 @@ struct MCPMasterList: View {
             selection = .server(server.id)
         } label: {
             masterRowBody(
-                icon: server.isCompat ? "bolt.shield" : (server.isRemote ? "cloud" : "terminal"),
+                icon: server.artwork,
                 highlighted: server.isCompat,
-                name: server.name,
+                name: server.displayName(entry: entry),
                 tag: server.isCompat ? "mcp.transport.compat_tag" : (server.isRemote ? "mcp.transport.http_tag" : "mcp.transport.stdio_tag"),
                 isTesting: isTesting,
                 dotTint: dotTint,
@@ -269,7 +260,7 @@ struct MCPMasterList: View {
     }
 
     private func masterRowBody(
-        icon: String,
+        icon: ImageResource,
         highlighted: Bool,
         name: String,
         tag: LocalizedStringKey,
@@ -284,11 +275,7 @@ struct MCPMasterList: View {
         dimmed: Bool
     ) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(highlighted ? VeilTheme.accent : VeilTheme.secondaryText)
-                .frame(width: 32, height: 32)
-                .background(highlighted ? VeilTheme.accent.opacity(0.12) : VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            MCPIcon(artwork: icon, size: 32)
 
             VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
@@ -298,7 +285,7 @@ struct MCPMasterList: View {
                         .lineLimit(1)
                     Text(tag)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(highlighted ? VeilTheme.accent : VeilTheme.secondaryText)
+                        .foregroundStyle(highlighted ? VeilTheme.link : VeilTheme.secondaryText)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(highlighted ? VeilTheme.accent.opacity(0.12) : VeilTheme.surface, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -343,7 +330,7 @@ struct MCPMasterList: View {
 
     private var emptyStateCard: some View {
         VStack(spacing: 8) {
-            Text(totalItemCount == 0 ? "library.mcp.empty" : "mcp.filter.empty")
+            Text(counts[.all, default: 0] == 0 ? "library.mcp.empty" : "mcp.filter.empty")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(VeilTheme.primaryText)
             if filter != .all || !search.isEmpty {

@@ -36,6 +36,17 @@ private func makeProvider(_ id: String, driver: String, displayName: String = ""
 }
 
 @Suite struct AgentsDirectoryTests {
+    @Test func signedOutBundleAppearsInUpdateFilter() {
+        var agent = makeProvider("pin_z", driver: "zcode", state: .notLoggedIn)
+        agent.version = "0.18.4"
+        agent.installedAppVersion = "4.2.0"
+        agent.availableVersion = "4.2.1"
+        let group = AgentEngineGroup(driver: agent.driver, accounts: [agent])
+        #expect(AgentsDirectory.filtered([group], by: .updatable) == [group])
+        #expect(group.primary.updateFromVersion == "4.2.0")
+        #expect(!group.isAutoUpdatable)
+    }
+
     @Test func groupsOrderRunnableUnsupportedReplayAndDefaultAccountFirst() {
         let replay = makeProvider("pin_replay", driver: "replay", isSynthetic: true)
         let future = makeProvider("pin_future", driver: "future", state: .unsupported)

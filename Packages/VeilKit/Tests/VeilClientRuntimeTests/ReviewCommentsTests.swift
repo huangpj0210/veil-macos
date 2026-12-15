@@ -27,6 +27,13 @@ import Testing
         )
         #expect(page.chipLabel == "p1 · Home")
         #expect(annotation.chipLabel == "p1 · css=button.save")
+        var located = annotation
+        located.sourceLocation = "src/Save.vue:8:7"
+        #expect(located.chipLabel == "p1 · src/Save.vue:8:7")
+        let message = BrowserContextFormatter.format(pages: [], annotations: [located])
+        #expect(message.contains("Source: `src/Save.vue:8:7`"))
+        #expect(message.contains("Selector: `css=button.save`"))
+        #expect(!BrowserContextFormatter.format(pages: [], annotations: [annotation]).contains("Source:"))
         let empty = BrowserContextFormatter.format(pages: [], annotations: [])
         #expect(empty.isEmpty)
 

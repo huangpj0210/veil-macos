@@ -42,6 +42,7 @@ struct DecisionContext {
     var scheduleAfterSettlement = false
     /// Threads whose sidebar row changed meaningfully (not just streamed text).
     var bumped: Set<ThreadID> = []
+    var radarProjects: Set<ProjectID> = []
 
     init(state: EngineState, envelope: CommandEnvelope) {
         self.state = state
@@ -59,6 +60,10 @@ struct DecisionContext {
     }
 
     mutating func put(_ record: ThreadRecord, bump: Bool = true) {
+        if let project = record.projectID, let prior = state.threads[record.id],
+           prior.lifecycle != record.lifecycle || prior.checkpointPaths != record.checkpointPaths {
+            radarProjects.insert(project)
+        }
         state.threads[record.id] = record
         touch(.thread(record.id))
         if bump { bumped.insert(record.id) }
@@ -134,21 +139,92 @@ struct DecisionContext {
         case let .deleteProject(id):
             try deleteProject(id: id)
         case let .createThread(spec):
+            guard spec.delegation == nil else { throw DomainError(VPErrorCode.notAuthorized) }
             try createThread(spec)
+        case let .resumeAfterRestart(id, turn, context):
+            try resumeAfterRestart(id, turn, context: context)
+        case let .summaryReady(id, turn, title, summary):
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            if var row = state.threads[id], row.lastTurnID == turn, row.lifecycle == .active, row.activeTurnID == nil {
+                if row.suggestTitle == true, let title = title.flatMap(Self.cleanTitle) {
+                    row.title = title
+                    row.suggestTitle = false
+                }
+                row.completionSummary = summary.map { String($0.prefix(240)) }
+                put(row, bump: false)
+            }
+        case let .integrationResult(id, step, conflicts):
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            let ok = step == "done"
+            var item = newItem(thread: id, turn: nil, kind: .notice, status: ok ? .completed : .failed)
+            item.notice = NoticeRecord(code: ok ? "integration.done" : "integration.stopped",
+                                       args: ["step": step, "files": String(conflicts.joined(separator: ", ").prefix(1024))])
+            put(item)
+        case let .startPipeline(source, run):
+            try startPipeline(source: source, run: run)
+        case let .pipelineTerminal(id, attempt, terminal):
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            if var root = state.threads[id], root.pipeline?.commandAttempt == attempt, root.pipeline?.status == .running {
+                root.pipeline?.terminalID = terminal
+                put(root)
+            }
+        case let .pipelineVerified(id, attempt, code):
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            finishPipelineCommand(id, attempt: attempt, code: code)
+        case let .stageReport(child, session, report):
+            try stageReport(child: child, session: session, report: report)
+        case let .delegate(spec, depth, fanout):
+            guard let job = spec.delegation, case .agent(job.parent) = envelope.origin,
+                  spec.selection == job.role.selection, spec.projectID == state.threads[job.parent]?.projectID,
+                  spec.workMode == .direct, spec.runtimeMode == job.role.ceiling,
+                  spec.initialMessage != nil, spec.workspaceMode == (job.role.isolated ? .worktree : .main),
+                  spec.forkedFromThreadID == nil, spec.orchestrationPrompt == nil,
+                  spec.initialRoute == nil, spec.initialMessage?.role == nil else { throw DomainError(VPErrorCode.notAuthorized) }
+            try checkDelegation(job, depth: depth, fanout: fanout)
+            try createThread(spec)
+        case let .configureOrchestration(id, mode, primary, prompt):
+            var record = try thread(id)
+            try requireOrdinaryThread(record)
+            guard record.delegation == nil, record.activeTurnID == nil, record.queuedTurnIDs.isEmpty,
+                  !hasPendingChildren(id) else {
+                throw DomainError(VPErrorCode.threadBusy)
+            }
+            if let primary {
+                try selectableInstance(primary.instance)
+                record.selection = primary
+            }
+            record.workMode = mode
+            record.orchestrationPrompt = prompt
+            put(record)
+        case let .chat(command):
+            try handle(command)
         case let .sendMessage(threadID, message, delivery, route):
+            guard state.threads[threadID]?.delegation?.managed != true else { throw DomainError(VPErrorCode.threadCannotRun) }
+            if let prompt = message.orchestrationPrompt, var row = state.threads[threadID],
+               row.workMode == .orchestrated, row.orchestrationPrompt != prompt {
+                row.orchestrationPrompt = prompt
+                put(row)
+            }
             let sent = try send(threadID, message, delivery: delivery, route: route)
             result = .sent(turn: sent.turn, item: sent.item, queued: sent.queued)
         case let .interruptTurn(threadID):
+            cancelPipeline(threadID)
+            cancelDelegation(threadID)
+            stopChildren(of: threadID)
             try interrupt(threadID)
         case let .cancelQueuedTurn(threadID, turnID, steer):
             try cancelQueuedTurn(threadID, turnID: turnID, steer: steer)
-        case let .respondToRequest(requestID, decision, signatureVerified):
-            try respond(requestID, decision, signatureVerified: signatureVerified)
+        case let .respondToRequest(requestID, decision):
+            try respond(requestID, decision)
         case let .setLifecycle(threadID, lifecycle, pinned):
             var thread = try thread(threadID)
             if let lifecycle { thread.lifecycle = lifecycle }
             if lifecycle == .done || lifecycle == .archived {
-                thread.unreviewedTurnID = nil
+                cancelPipeline(threadID)
+                cancelDelegation(threadID)
+                thread.pipeline = state.threads[threadID]?.pipeline
+                thread.delegation = state.threads[threadID]?.delegation
+                stopChildren(of: threadID)
                 finishBrowserForHost(threadID)
                 // Cancel open requests and queued turns on archived/done threads so they cannot
                 // invisibly hold concurrency slots or stay stuck in waitingRequest.
@@ -156,12 +232,12 @@ struct DecisionContext {
                     request.status = .cancelled
                     request.cancelReason = lifecycle == .archived ? "thread_archived" : "thread_done"
                     put(request)
+                    resolvedBrowserRequest(request, RequestDecision(kind: .cancel))
                 }
                 if thread.activeTurnID != nil {
                     try? interrupt(threadID)
                     thread = state.threads[threadID] ?? thread
                     if let lifecycle { thread.lifecycle = lifecycle }
-                    thread.unreviewedTurnID = nil
                 }
                 for turnID in thread.queuedTurnIDs {
                     guard var queued = state.turns[turnID] else { continue }
@@ -185,24 +261,35 @@ struct DecisionContext {
                 thread.queuedTurnIDs = []
             }
             if let pinned { thread.pinned = pinned }
+            if lifecycle == .active || lifecycle == .later { try restoreReleasedWorktree(&thread) }
             put(thread)
             settleInactiveThread(threadID)
         case let .promoteScratch(threadID, name, git, defaults):
             try promote(threadID, name: name, git: git, defaults: defaults)
-        case let .markReviewed(threadID):
-            var thread = try thread(threadID)
-            var clearedInterrupted = false
-            if let lastID = thread.lastTurnID, var last = state.turns[lastID],
-               last.status == .interrupted, last.error?.code == VPErrorCode.turnInterruptedByRestart {
-                last.error = nil
-                put(last)
-                clearedInterrupted = true
-            }
-            guard thread.unreviewedTurnID != nil || clearedInterrupted else { return }
-            thread.unreviewedTurnID = nil
+        case let .setResumeAfterReset(threadID, enabled):
+            try setResumeAfterReset(threadID, enabled: enabled)
+        case let .dismissRestartInterruption(threadID):
+            let thread = try thread(threadID)
+            guard let lastID = thread.lastTurnID, var last = state.turns[lastID],
+                  last.status == .interrupted, last.error?.code == VPErrorCode.turnInterruptedByRestart else { return }
+            last.error = nil
+            put(last)
             put(thread)
         case let .setSelection(threadID, selection, runtimeMode, workMode):
             var thread = try thread(threadID)
+            if thread.delegation != nil {
+                guard selection == nil || selection == thread.selection, runtimeMode == nil || runtimeMode == thread.runtimeMode,
+                      workMode == nil || workMode == .direct else { throw DomainError(VPErrorCode.notAuthorized) }
+            }
+            // A chat follows its lead's selection; each member has its own ceiling.
+            if runtimeMode != nil && runtimeMode != thread.runtimeMode || workMode != nil && workMode != .direct {
+                try requireOrdinaryThread(thread)
+            }
+            guard thread.activeTurnID.flatMap({ state.turns[$0]?.role }) == nil || runtimeMode == nil || runtimeMode == thread.runtimeMode
+            else { throw DomainError(VPErrorCode.threadBusy) }
+            if let runtimeMode, runtimeMode < thread.runtimeMode, hasPendingChildren(threadID) {
+                throw DomainError(VPErrorCode.threadBusy)
+            }
             let previousMode = thread.runtimeMode
             if let selection {
                 try selectableInstance(selection.instance)
@@ -238,14 +325,12 @@ struct DecisionContext {
                     .sorted { $0.id < $1.id }
                 for var request in openRequests {
                     guard let sessionID = request.sessionID else { continue }
-                    let reqMode = state.sessions[sessionID]
-                        .flatMap { state.instances[$0.instanceID]?.capabilities.effectiveMode(thread.runtimeMode) }
-                        ?? effectiveMode
+                    let reqMode = approvalMode(request, parent: thread.runtimeMode)
                     let eligible = (reqMode == .fullAccess && request.autoApproveAfterGuardrails)
                         || (reqMode != .supervised && request.builtinVeilMCP)
                     guard eligible, let decision = autoApprovalDecision(for: request) else { continue }
                     request.status = .resolved
-                    request.resolution = Resolution(decision: decision, deviceID: envelope.origin.deviceID, resolvedAt: now)
+                    request.resolution = Resolution(decision: decision, resolvedAt: now, delivery: .pending)
                     put(request)
                     resolvedBrowserRequest(request, decision)
                     enqueue(.deliverDecision(sessionID: sessionID, requestID: request.id, nativeRequestID: request.nativeID,
@@ -324,16 +409,24 @@ struct DecisionContext {
             try createInstance(driver: driver, displayName: displayName)
         case let .updateInstance(id, displayName, isDefault, preferences):
             try updateInstance(id: id, displayName: displayName, isDefault: isDefault, preferences: preferences)
-        case let .setInstanceAuthMode(id, authMode):
+        case let .setInstanceAuthMode(id, authMode, cloudProvider):
             guard var record = state.instances[id] else { throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue]) }
-            if record.authMode != authMode {
+            let nextCloud = authMode == .cloudProvider ? cloudProvider : nil
+            if record.authMode != authMode || record.cloudProvider != nextCloud {
                 record.authMode = authMode
+                record.cloudProvider = nextCloud
                 state.instances[id] = record
                 touch(.instance(id))
             }
             result = .instance(id)
         case let .deleteInstance(id):
             try deleteInstance(id: id)
+        case .checkDelegationBudgets:
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            for id in state.threads.keys.sorted() { checkDelegationBudget(id) }
+        case .triggerDueResetResumes:
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            triggerDueResetResumes()
         case let .reapIdleSessions(activeCutoff, parkedCutoff):
             for id in state.liveSessions.sorted() {
                 guard let session = state.sessions[id], let thread = state.threads[session.threadID] else {
@@ -344,23 +437,47 @@ struct DecisionContext {
                 guard thread.activeTurnID == nil, thread.settlingTurnID == nil, thread.queuedTurnIDs.isEmpty else { continue }
                 guard !state.requests.values.contains(where: { $0.threadID == thread.id && $0.status == .open }) else { continue }
                 guard !state.items.values.contains(where: { $0.threadID == thread.id && $0.status == .inProgress }) else { continue }
-                let cutoff = session.status == .parked ? parkedCutoff : activeCutoff
+                // In a team chat every member's session is one the chat returns to.
+                let cutoff = session.status == .parked && session.memberID == nil ? parkedCutoff : activeCutoff
                 let lastActive = state.sessionLastActivity[id] ?? session.createdAt
                 if lastActive <= cutoff {
                     markDisconnected(session)
                     enqueue(.closeSession(sessionID: id), lane: session.threadID)
                 }
             }
+        case let .evaluateIdleCompactions(idleThreshold):
+            guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
+            evaluateIdleCompactions(idleThreshold: idleThreshold)
+        case let .beginWorktreeCleanup(id, workspace, path, head):
+            try beginWorktreeCleanup(id, expected: workspace, path: path, head: head)
+        case let .finishWorktreeCleanup(id, removed):
+            try finishWorktreeCleanup(id, removed: removed)
         case let .workspacePrepared(threadID, outcome):
-            try workspacePrepared(threadID, outcome)
+            let shared = state.threads[threadID]?.releasedWorktree.map { sharingWorktree($0) } ?? [threadID]
+            for id in shared { try workspacePrepared(id, outcome) }
         case let .worktreeRecoveryPreserved(threadID, ref):
             if let ref, state.threads[threadID] != nil {
                 var item = newItem(thread: threadID, turn: nil, kind: .notice, status: .completed)
                 item.notice = NoticeRecord(code: "workspace.recovery_saved", args: ["ref": ref])
                 put(item)
             }
-        case let .checkpointCaptured(threadID, turnID, phase, ref, stats, turnStats, branch, head):
-            try checkpointCaptured(threadID, turnID, phase: phase, ref: ref, stats: stats, turnStats: turnStats, branch: branch, head: head)
+        case let .workspaceAccessFailed(threadID, turnID, error):
+            guard envelope.origin == .system else { throw DomainError(VPErrorCode.notAuthorized) }
+            guard var turn = state.turns[turnID], turn.threadID == threadID, turn.status == .starting else { return }
+            // No input reached the agent, so there is no provider turn to roll back
+            // and no post-turn checkpoint to capture.
+            turn.startedAt = nil
+            put(turn)
+            complete(turnID, .failed(error), startFailed: true)
+        case let .workspaceCheckpointFailed(threadID, turnID, error):
+            guard envelope.origin == .system else { throw DomainError(VPErrorCode.notAuthorized) }
+            guard state.turns[turnID]?.threadID == threadID, state.threads[threadID]?.settlingTurnID == turnID else { return }
+            try checkpointCaptured(threadID, turnID, phase: .after, ref: nil, stats: nil, turnStats: nil)
+            var item = newItem(thread: threadID, turn: turnID, kind: .error, status: .failed)
+            item.error = error
+            put(item)
+        case let .checkpointCaptured(threadID, turnID, phase, ref, stats, turnStats, branch, head, paths):
+            try checkpointCaptured(threadID, turnID, phase: phase, ref: ref, stats: stats, turnStats: turnStats, branch: branch, head: head, paths: paths)
         case let .updateLiveChangeStats(threadID, turnID, stats):
             updateLiveChangeStats(threadID, turnID, stats: stats)
         case let .attributeChangedPaths(threadID, turnID, paths):
@@ -368,25 +485,41 @@ struct DecisionContext {
         case let .handoffDelivered(itemID, manifest, text):
             guard var item = state.items[itemID], item.kind == .agentSwitch else { return }
             item.notice?.args.merge(manifest) { $1 }
-            replaceText(&item, text)
+            // A member's catch-up repeats the chat itself, which hides the row (MA-51): keep only what it carried.
+            if state.threads[item.threadID]?.chat == nil { replaceText(&item, text) }
             item.status = .completed
             item.updatedAt = now
             put(item)
-        case let .turnStartFailed(turnID, error, sessionIsLive):
+        case let .turnStartFailed(turnID, error, sessionIsLive, restartInput):
             guard let turn = state.turns[turnID], !turn.status.isTerminal else { return }
+            var error = error
             if let id = turn.sessionID, let session = state.sessions[id] {
                 if sessionIsLive {
                     state.liveSessions.insert(id)
                     state.sessionLastActivity[id] = now
+                } else if let restartInput {
+                    // The stored native session could not be resumed, and
+                    // would not be the next time either.
+                    forgetLostSession(session)
+                    // Nothing of this turn reached the agent, so it starts
+                    // once more, on a fresh session.
+                    if restartAfterLostSession(turn, input: restartInput) { return }
+                    // Sending again opens a fresh session with the thread's
+                    // context. A fresh session has nothing to compact.
+                    if !turn.compaction, !error.recovery.contains(.retry) { error.recovery.append(.retry) }
                 } else {
                     markDisconnected(session)
                 }
             }
             complete(turnID, .failed(error), startFailed: true)
+        case let .decisionDelivered(requestID, delivery):
+            recordDelivery(requestID, delivery)
         case .effectCompleted:
             break
         case let .browser(command):
             try handle(command)
+        case let .recordMobileControl(threadID, previous, outcome):
+            subagentOps.append(.mobileControl(MobileControlAuditRecord(threadID: threadID, previous: previous, outcome: outcome)))
         case let .openHostRequest(threadID, nativeID, kind, command, cwd, reason, paths):
             var thread = try thread(threadID)
             let risk = RiskClassifier.classify(kind: kind, command: command, paths: paths, workspace: thread.workspace.path)
@@ -493,12 +626,41 @@ struct DecisionContext {
             record.isDefault = true
         }
         if var prefs = preferences {
+            if let window = prefs.compactWindow {
+                guard record.capabilities.nativeCompactWindow == true, (100_000...1_000_000).contains(window) else {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "compact_window"])
+                }
+            }
             prefs.defaultModel = try Self.cleanPreferenceValue(prefs.defaultModel, field: "default_model")
             prefs.defaultEffort = try Self.cleanPreferenceValue(prefs.defaultEffort, field: "default_effort")
             prefs.defaultServiceTier = try Self.cleanPreferenceValue(prefs.defaultServiceTier, field: "default_service_tier")
             if let mode = prefs.defaultRuntimeMode, !record.capabilities.permissionModes.isEmpty,
                !record.capabilities.permissionModes.contains(mode) {
                 throw DomainError(VPErrorCode.invalidArgument, ["field": "default_runtime_mode"])
+            }
+            if let fallbackID = prefs.fallbackInstanceID {
+                guard let target = state.instances[fallbackID], target.driver != record.driver,
+                      !target.capabilities.isSynthetic, target.state != .unsupported else {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "fallback_instance_id"])
+                }
+            }
+            if let rawMode = prefs.idleCompactionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawMode.isEmpty {
+                guard ["ask", "auto", "never"].contains(rawMode) else {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "idle_compaction_mode"])
+                }
+                if rawMode == "auto" && record.capabilities.reportsCacheExpiry != true {
+                    prefs.idleCompactionMode = "ask"
+                } else {
+                    prefs.idleCompactionMode = rawMode
+                }
+            } else {
+                prefs.idleCompactionMode = nil
+            }
+            if let threshold = prefs.autoSwitchAfterFailures {
+                guard threshold == 0 || (1...10).contains(threshold) else {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "auto_switch_after_failures"])
+                }
+                prefs.autoSwitchAfterFailures = threshold == 0 ? nil : threshold
             }
             record.preferences = prefs
         }
@@ -515,9 +677,23 @@ struct DecisionContext {
         let siblings = state.instances.values
             .filter { $0.driver == record.driver && $0.id != id }
             .sorted { ($0.isDefault ? 0 : 1, $0.createdAt ?? .distantPast, $0.id) < ($1.isDefault ? 0 : 1, $1.createdAt ?? .distantPast, $1.id) }
-        guard let fallback = siblings.first else {
-            throw DomainError(VPErrorCode.providerCannotDeleteLast, ["driver": record.driver])
+        let fallback: InstanceRecord
+        if let sibling = siblings.first {
+            fallback = sibling
+        } else {
+            // Keep the driver discoverable without reusing the deleted account's environment.
+            let freshID: InstanceID = mint.next()
+            fallback = InstanceRecord(id: freshID, driver: record.driver, authMode: .vendorCLI,
+                                      state: .checking, capabilities: Capabilities(), models: [],
+                                      isDefault: true, createdAt: now)
+            state.instances[freshID] = fallback
+            touch(.instance(freshID))
         }
+        try removeInstance(id, fallback: fallback)
+        result = .instance(fallback.id)
+    }
+
+    mutating func removeInstance(_ id: InstanceID, fallback: InstanceRecord) throws {
         let inUse = state.threads.values.contains { thread in
             if let active = thread.activeTurnID, state.turns[active]?.selection.instance == id { return true }
             if let settling = thread.settlingTurnID, state.turns[settling]?.selection.instance == id { return true }
@@ -526,7 +702,7 @@ struct DecisionContext {
         if inUse {
             throw DomainError(VPErrorCode.providerInstanceInUse, ["instance": id.rawValue])
         }
-        if record.isDefault {
+        if state.instances[id]?.isDefault == true {
             var promoted = fallback
             promoted.isDefault = true
             state.instances[promoted.id] = promoted
@@ -552,7 +728,6 @@ struct DecisionContext {
         }
         state.instances[id] = nil
         touch(.instanceDeleted(id))
-        result = .instance(fallback.id)
     }
 
     // MARK: Projects and threads
@@ -606,7 +781,11 @@ struct DecisionContext {
             if thread.activeTurnID != nil || thread.settlingTurnID != nil || !thread.queuedTurnIDs.isEmpty {
                 return true
             }
+            if let pipeline = thread.pipeline, pipeline.status == .running || pipeline.commandAttempt != nil {
+                return true
+            }
             if case .preparing = thread.workspace { return true }
+            if let owner = thread.releasedWorktree?.owner, state.cleaningWorktrees.contains(owner) { return true }
             return false
         } || state.turns.values.contains { turn in
             !turn.status.isTerminal && state.threads[turn.threadID]?.projectID == id
@@ -615,20 +794,25 @@ struct DecisionContext {
             throw DomainError(VPErrorCode.projectInUse, ["project": id.rawValue])
         }
         for var thread in projectThreads {
-            thread.projectID = nil
-            thread.pinned = false
             if thread.lifecycle != .archived {
+                cancelPipeline(thread.id, bump: false)
+                cancelDelegation(thread.id, bump: false)
+                thread = state.threads[thread.id] ?? thread
+                thread.projectID = nil
+                thread.pinned = false
                 thread.lifecycle = .archived
-                thread.unreviewedTurnID = nil
                 finishBrowserForHost(thread.id)
                 for var request in state.requests.values.filter({ $0.threadID == thread.id && $0.status == .open }).sorted(by: { $0.id < $1.id }) {
                     request.status = .cancelled
                     request.cancelReason = "project_deleted"
                     put(request)
+                    resolvedBrowserRequest(request, RequestDecision(kind: .cancel))
                 }
                 put(thread, bump: false)
                 settleInactiveThread(thread.id)
             } else {
+                thread.projectID = nil
+                thread.pinned = false
                 put(thread, bump: false)
             }
         }
@@ -650,25 +834,45 @@ struct DecisionContext {
         let mode: WorkspaceMode
         let workspace: WorkspaceState
         var preparation: PrepareWorkspaceEffect?
-        switch (project, spec.workspaceMode) {
-        case (nil, _):
-            mode = .scratch
-            workspace = .preparing
-            preparation = PrepareWorkspaceEffect(threadID: threadID, mode: .scratch, projectRoot: nil,
-                                                 path: (config.scratchRoot as NSString).appendingPathComponent("\(slug)-\(short)"), branch: nil)
-        case let (project?, .worktree):
-            guard project.git?.isRepository == true else {
-                throw DomainError(VPErrorCode.workspaceNotGitRepo, ["path": project.rootPath])
-            }
-            mode = .worktree
-            workspace = .preparing
-            let directory = ((config.worktreesRoot as NSString).appendingPathComponent(Slug.make(project.name, fallback: "project")) as NSString)
-                .appendingPathComponent("\(slug)-\(short)")
-            preparation = PrepareWorkspaceEffect(threadID: threadID, mode: .worktree, projectRoot: project.rootPath, path: directory,
-                                                 branch: "veil/\(slug)-\(short)")
-        case let (project?, _):
+        if let job = spec.delegation, !job.role.isolated {
+            let parent = try thread(job.parent)
+            guard parent.workspace.isReady else { throw DomainError(VPErrorCode.threadWorkspaceNotReady) }
             mode = .main
-            workspace = .ready(path: project.rootPath, branch: project.git?.currentBranch, isGit: project.git?.isRepository ?? false)
+            workspace = parent.workspace
+        } else {
+            switch (project, spec.workspaceMode) {
+            case (nil, _):
+                mode = .scratch
+                workspace = .preparing
+                preparation = PrepareWorkspaceEffect(threadID: threadID, mode: .scratch, projectRoot: nil,
+                                                     path: (config.scratchRoot as NSString).appendingPathComponent("\(slug)-\(short)"), branch: nil)
+            case let (project?, .worktree):
+                guard project.git?.isRepository == true else {
+                    throw DomainError(VPErrorCode.workspaceNotGitRepo, ["path": project.rootPath])
+                }
+                if let base = spec.baseBranch, !base.isEmpty {
+                    guard !base.hasPrefix("-"), !base.contains(".."),
+                          !base.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+                        throw DomainError(VPErrorCode.invalidArgument, ["field": "base_branch"])
+                    }
+                }
+                mode = .worktree
+                workspace = .preparing
+                let directory = ((config.worktreesRoot as NSString).appendingPathComponent(Slug.make(project.name, fallback: "project")) as NSString)
+                    .appendingPathComponent("\(slug)-\(short)")
+                preparation = PrepareWorkspaceEffect(threadID: threadID, mode: .worktree, projectRoot: project.rootPath, path: directory,
+                                                     branch: "veil/\(slug)-\(short)",
+                                                     baseBranch: spec.baseBranch?.isEmpty == true ? nil : spec.baseBranch)
+            case let (project?, _):
+                mode = .main
+                workspace = .ready(path: project.rootPath, branch: project.git?.currentBranch, isGit: project.git?.isRepository ?? false)
+            }
+        }
+        if let job = spec.delegation, job.role.isolated {
+            guard mode == .worktree, let path = state.threads[job.parent]?.workspace.path else {
+                throw DomainError(VPErrorCode.workspaceNotGitRepo)
+            }
+            preparation?.parentPath = path
         }
 
         var forkedUpToOrdinal = spec.forkedUpToOrdinal
@@ -682,19 +886,38 @@ struct DecisionContext {
             nextItemOrdinal = cutoff < UInt64.max ? cutoff + 1 : UInt64.max
         }
 
-        let record = ThreadRecord(id: threadID, projectID: project?.id, title: title, lifecycle: .active, pinned: false, workMode: spec.workMode,
+        if let parent = spec.sideChatParent {
+            guard spec.delegation == nil, mode == .scratch, project == nil,
+                  state.threads[parent] != nil else { throw DomainError(VPErrorCode.invalidArgument) }
+        }
+        var record = ThreadRecord(id: threadID, projectID: project?.id, title: title, suggestTitle: spec.title == nil,
+                                  lifecycle: .active, pinned: false, workMode: spec.workMode,
                                   workspaceMode: mode, workspace: workspace, selection: spec.selection, runtimeMode: spec.runtimeMode,
-                                  parentThreadID: nil, forkedFromThreadID: spec.forkedFromThreadID, forkedUpToOrdinal: forkedUpToOrdinal,
+                                  parentThreadID: spec.delegation?.parent ?? spec.sideChatParent, delegation: spec.delegation, orchestrationPrompt: spec.orchestrationPrompt,
+                                  forkedFromThreadID: spec.forkedFromThreadID, forkedUpToOrdinal: forkedUpToOrdinal,
                                   createdAt: now, updatedAt: now, nextItemOrdinal: nextItemOrdinal)
+        record.chat = try chatBinding(for: spec)
+        if !spec.importedHistory.isEmpty {
+            guard envelope.origin == .local, spec.initialMessage == nil, spec.forkedFromThreadID == nil,
+                  spec.delegation == nil else { throw DomainError(VPErrorCode.invalidArgument) }
+            record.importedThroughOrdinal = UInt64(spec.importedHistory.count)
+        }
         put(record)
+        for message in spec.importedHistory {
+            var item = newItem(thread: threadID, turn: nil, kind: message.speaker == .user ? .userMessage : .assistantMessage,
+                               status: .completed)
+            replaceText(&item, message.text)
+            put(item)
+        }
         if let preparation { enqueue(.prepareWorkspace(preparation), lane: threadID) }
         var turnID: TurnID?
-        if let message = spec.initialMessage { turnID = try send(threadID, message, delivery: .queue, route: nil).turn }
+        if let message = spec.initialMessage { turnID = try send(threadID, message, delivery: .queue, route: spec.initialRoute).turn }
         result = .thread(threadID, turn: turnID)
     }
 
     mutating func promote(_ threadID: ThreadID, name: String, git: GitInfo, defaults: ProjectDefaults? = nil) throws {
         var thread = try thread(threadID)
+        try requireOrdinaryThread(thread)
         guard thread.workspaceMode == .scratch, thread.projectID == nil, case let .ready(path, _, _) = thread.workspace else {
             throw DomainError(VPErrorCode.invalidArgument, ["field": "thread_id"])
         }

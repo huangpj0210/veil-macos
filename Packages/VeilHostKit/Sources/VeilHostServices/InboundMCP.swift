@@ -141,7 +141,7 @@ enum InboundMCPToolCatalog {
 actor InboundMCPService {
     static let settingKey = "mcp.inbound.v1"
     static let tokenEntry = "bearer"
-    static let discoveryRelativePath = "run/inbound-mcp.json"
+    static let discoveryRelativePath = DataDirectory.inboundMCPDiscovery
 
     private let store: EngineStore
     private let processor: CommandProcessor
@@ -427,7 +427,7 @@ actor InboundMCPService {
             group = nil
         }
         let limit = max(1, min(arguments["limit"]?.int ?? 30, 100))
-        let threads = try store.threads(group: group, projectID: projectID, limit: limit, offset: 0)
+        let threads = try store.threads(group: group, projectID: projectID, limit: limit)
         return okResult([
             "ok": true,
             "threads": .array(threads.map(Self.encodeThread)),
@@ -623,7 +623,7 @@ actor InboundMCPService {
             }
         }
         let decision = RequestDecision(kind: kind, optionID: optionID, feedback: feedback, answers: answers)
-        _ = try await processor.submit(.respondToRequest(requestID: requestID, decision: decision, signatureVerified: false), origin: .local)
+        _ = try await processor.submit(.respondToRequest(requestID: requestID, decision: decision), origin: .local)
         return okResult(["ok": true, "request_id": JSON(requestID.rawValue)])
     }
 

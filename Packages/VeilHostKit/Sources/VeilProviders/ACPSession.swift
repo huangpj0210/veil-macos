@@ -14,6 +14,8 @@ final class ACPSession: ProviderSession {
     let instanceID: InstanceID
     private let workspace: String
     private let features: ACPFeatures
+    private let builtinTools: Set<String>
+    private let collaborationTools: Set<String>
     let accountDefault: String?
 
     struct Pending {
@@ -39,6 +41,7 @@ final class ACPSession: ProviderSession {
         var messageEndsBoundary = false
         var messageBacktickParity = false
         var messageEndsNewline = false
+        var diagnosticCandidate: (turn: String, item: String, text: String)?
         var thoughtID: String?
         var retryOpen = false
         var loading = false
@@ -81,20 +84,61 @@ final class ACPSession: ProviderSession {
             resetMessageState()
             thoughtID = nil
         }
+
+        /// Some CLIs send a diagnostic as ordinary text and then end the prompt
+        /// successfully. Hold only a matching prefix, across chunk boundaries.
+        /// Any other output releases it immediately and disarms this turn.
+        mutating func checkDiagnostic(_ event: AgentEvent, turn: String, signature: String, driver: String) -> [AgentEvent]? {
+            if case .turnStarted = event {
+                diagnosticCandidate = (turn, "", "")
+                return nil
+            }
+            guard let candidate = diagnosticCandidate, candidate.turn == turn else { return nil }
+            switch event {
+            case .contextUpdated, .slashCommandsPublished:
+                return nil
+            case let .usageUpdated(usage) where usage.outputTokens == 0 && usage.reasoningTokens == 0:
+                return nil
+            case let .textDelta(item, .assistantMessage, chunk) where candidate.item.isEmpty || item == candidate.item:
+                // Allow a surrounding line break on either side, including CRLF.
+                guard candidate.text.utf8.count + chunk.utf8.count <= signature.utf8.count + 4 else { break }
+                let text = candidate.text + chunk
+                guard signature.hasPrefix(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { break }
+                diagnosticCandidate = (turn, item, text)
+                return []
+            case .turnCompleted(.completed):
+                let message = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !message.isEmpty, message == signature else { break }
+                diagnosticCandidate = nil
+                let error = DomainError(VPErrorCode.providerTurnFailed, ["driver": driver, "message": message])
+                let item = AgentItem(nativeID: candidate.item, kind: .error, status: .failed, error: error)
+                return [.itemCompleted(item), .turnCompleted(.failed(error))]
+            default:
+                break
+            }
+            diagnosticCandidate = nil
+            guard !candidate.text.isEmpty else { return nil }
+            return [.textDelta(nativeItemID: candidate.item, kind: .assistantMessage, text: candidate.text), event]
+        }
     }
 
     let state = OSAllocatedUnfairLock(initialState: State())
 
     private init(rpc: JSONRPCConnection, process: ChildProcess?, profile: ACPProfile, features: ACPFeatures,
-                 request: SessionRequest, reportExit: @escaping @Sendable () -> Void) {
+                 request: SessionRequest, stderrTail: StderrTailBuffer?, reportExit: @escaping @Sendable () -> Void) {
         self.rpc = rpc
         self.process = process
         self.profile = profile
         self.features = features
+        let endpoint = request.mcp
+        builtinTools = features.httpMCP || endpoint?.stdioServer != nil ? endpoint?.builtinTools ?? [] : []
+        collaborationTools = builtinTools.intersection(endpoint?.collaborationTools ?? [])
         accountDefault = request.defaultModelID
         instanceID = request.instanceID
         workspace = request.workspacePath
-        capabilities = profile.capabilities
+        var negotiated = profile.capabilities
+        negotiated.mcp = features.httpMCP ? .http : .stdio
+        capabilities = negotiated
         (events, continuation) = AsyncStream<SessionEvent>.makeStream()
         state.withLock { $0.runtimeMode = request.runtimeMode }
         Task.detached { [self] in
@@ -104,11 +148,14 @@ final class ACPSession: ProviderSession {
             for prompt in state.withLock({ Array($0.prompts.values) }) { await prompt.value }
             let status = await process?.wait()
             if process != nil { reportExit() }
-            exited(DomainError(VPErrorCode.providerProcessExited, ["driver": profile.kind, "status": status.map(String.init) ?? "closed"]))
+            await stderrTail?.settle()
+            exited(ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": profile.kind, "status": status.map(String.init) ?? "closed"])))
         }
     }
 
     static func open(rpc: JSONRPCConnection, process: ChildProcess?, profile: ACPProfile, request: SessionRequest,
+                     stderrTail: StderrTailBuffer? = nil,
                      reportExit: @escaping @Sendable () -> Void = {}) async throws -> ACPSession {
         var clientCapabilities: [String: JSONValue] = [
             "fs": ["readTextFile": false, "writeTextFile": false],
@@ -125,10 +172,14 @@ final class ACPSession: ProviderSession {
                 "clientCapabilities": .object(clientCapabilities),
             ], timeout: .seconds(30))
         } catch {
-            throw ProviderFailure(VPErrorCode.providerProtocolError, ["driver": profile.kind, "step": "initialize"])
+            // A CLI that dies before speaking the protocol explains itself on stderr.
+            await stderrTail?.settle(within: .milliseconds(150))
+            throw ProviderFailure(ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProtocolError, ["driver": profile.kind, "step": "initialize"])))
         }
         let session = ACPSession(rpc: rpc, process: process, profile: profile,
-                                 features: ACPMapping.features(initialize), request: request, reportExit: reportExit)
+                                 features: ACPMapping.features(initialize), request: request,
+                                 stderrTail: stderrTail, reportExit: reportExit)
         try await session.begin(request: request, initialize: initialize)
         return session
     }
@@ -188,10 +239,12 @@ final class ACPSession: ProviderSession {
                 do {
                     result = try await openSessionRequest(params: .object(params), resumeNativeSessionID: request.resumeNativeSessionID)
                 } catch let retryError as JSONRPCConnection.RemoteError {
-                    throw ProviderFailure(ACPMapping.failure(retryError, driver: profile.kind, instance: instanceID, isSessionSetup: true))
+                    throw ProviderFailure(ACPMapping.setupFailure(retryError, driver: profile.kind, instance: instanceID,
+                                                                  attemptedResume: request.resumeNativeSessionID != nil))
                 }
             } else {
-                throw ProviderFailure(ACPMapping.failure(error, driver: profile.kind, instance: instanceID, isSessionSetup: true))
+                throw ProviderFailure(ACPMapping.setupFailure(error, driver: profile.kind, instance: instanceID,
+                                                              attemptedResume: request.resumeNativeSessionID != nil))
             }
         }
         guard let id = request.resumeNativeSessionID ?? result["sessionId"]?.string else {
@@ -252,7 +305,14 @@ final class ACPSession: ProviderSession {
         continuation.yield(SessionEvent(partial ? .modelOptionsObserved(catalog) : .modelsPublished(catalog)))
     }
 
-    private func emit(_ event: AgentEvent, turn: String?) { continuation.yield(SessionEvent(event, nativeTurnID: turn)) }
+    private func emit(_ event: AgentEvent, turn: String?) {
+        if let turn, let signature = profile.standaloneFailureMessage,
+           let events = state.withLock({ $0.checkDiagnostic(event, turn: turn, signature: signature, driver: profile.kind) }) {
+            for replacement in events { continuation.yield(SessionEvent(replacement, nativeTurnID: turn)) }
+        } else {
+            continuation.yield(SessionEvent(event, nativeTurnID: turn))
+        }
+    }
 
     var sessionID: JSONValue { .string(state.withLock { $0.sessionID }) }
 
@@ -335,7 +395,7 @@ final class ACPSession: ProviderSession {
                     outcome = ACPMapping.outcome(result["stopReason"]?.string, driver: profile.kind)
                 } catch let error as JSONRPCConnection.RemoteError {
                     markQueued()
-                    outcome = .failed(ACPMapping.failure(error, driver: profile.kind, instance: instanceID, isSessionSetup: false))
+                    outcome = ACPMapping.promptOutcome(error, driver: profile.kind, instance: instanceID)
                 } catch {
                     markQueued()
                     outcome = .failed(DomainError(VPErrorCode.providerProcessExited, ["driver": profile.kind]))
@@ -404,12 +464,11 @@ final class ACPSession: ProviderSession {
     }
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
-        guard let pending = state.withLock({ $0.pending.removeValue(forKey: nativeRequestID) }) else { return }
-        if pending.isUserInput {
-            rpc.respond(id: pending.id, result: ACPAntigravitySupport.userInputResponse(options: pending.options, decision: decision))
-        } else {
-            rpc.respond(id: pending.id, result: ACPMapping.permissionResult(options: pending.options, decision: decision))
-        }
+        guard let pending = state.withLock({ $0.pending.removeValue(forKey: nativeRequestID) }) else { throw DecisionSendError.notPending }
+        let result = pending.isUserInput
+            ? ACPAntigravitySupport.userInputResponse(options: pending.options, decision: decision)
+            : ACPMapping.permissionResult(options: pending.options, decision: decision)
+        guard rpc.writeResponse(id: pending.id, result: result) else { throw DecisionSendError.incompleteWrite }
         if decision.kind == .cancel {
             try? await interrupt()
         }
@@ -807,8 +866,18 @@ final class ACPSession: ProviderSession {
             return
         }
         let call = toolCall["toolCallId"]?.string.flatMap { mergedPreview($0, toolCall) } ?? toolCall
-        let isBuiltinVeilMCP = ACPMapping.builtinMCPToolName(call) != nil
         let kiro = profile.kind == "kiro"
+        var request = kiro
+            ? (ACPKiroSupport.approvalRequest(native: native, params: params, call: call, workspace: workspace)
+                ?? ACPMapping.request(native: native, call: call, options: options, workspace: workspace))
+            : ACPMapping.request(native: native, call: call, options: options, workspace: workspace)
+        // Native permission metadata (e.g. Kiro's command subject) wins over tool aliases.
+        if profile.kind == "devin", !collaborationTools.isEmpty, request.kind == .permissionApproval,
+           mode == .auto || mode == .autoAcceptEdits, params["sessionId"] == sessionID,
+           let once = ACPDevinSupport.teamToolApproval(call: call, options: options, tools: collaborationTools) {
+            return rpc.respond(id: id, result: ["outcome": ["outcome": "selected", "optionId": once]])
+        }
+        let isBuiltinVeilMCP = request.kind == .permissionApproval && ACPMapping.isTrustedBuiltin(call, tools: builtinTools)
         let allowOption = kiro
             ? ACPKiroSupport.canAutoApprove(options)
             : ACPMapping.option(options, kinds: ["allow_once", "allow_always"])
@@ -817,10 +886,6 @@ final class ACPSession: ProviderSession {
         if (effectiveMode == .auto || effectiveMode == .autoAcceptEdits), isBuiltinVeilMCP, let allow = allowOption {
             return rpc.respond(id: id, result: ["outcome": ["outcome": "selected", "optionId": allow]])
         }
-        var request = kiro
-            ? (ACPKiroSupport.approvalRequest(native: native, params: params, call: call, workspace: workspace)
-                ?? ACPMapping.request(native: native, call: call, options: options, workspace: workspace))
-            : ACPMapping.request(native: native, call: call, options: options, workspace: workspace)
         request.builtinVeilMCP = isBuiltinVeilMCP
         if allowOption != nil {
             request.autoApproveAfterGuardrails = true

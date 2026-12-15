@@ -1,4 +1,3 @@
-#if os(macOS)
 import AppKit
 import CoreGraphics
 import CoreText
@@ -339,4 +338,3 @@ final class TerminalGlyphAtlas {
         return hash
     }
 }
-#endif

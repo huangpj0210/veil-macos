@@ -85,6 +85,16 @@ import Testing
         #expect(tracker.isFollowing)
     }
 
+    @Test func layoutSettlingFromBeyondTheOldBottomIsNotAnUpwardScroll() {
+        var tracker = AutoScrollTracker()
+        _ = tracker.handleMetrics(metrics(content: 1370, viewport: 938, minY: 432), now: 1)
+        // A lazy stack can report the old offset for a frame after a height correction.
+        _ = tracker.handleMetrics(metrics(content: 1370, viewport: 938, minY: 997), now: 1.1)
+        let resized = metrics(content: 1887, viewport: 938, minY: 432)
+        #expect(tracker.handleMetrics(resized, now: 1.2) == .scrollToBottom(animated: false))
+        #expect(tracker.isFollowing)
+    }
+
     @Test func gentleUpwardScrollWithinThresholdStaysDisengagedUntilDownwardScroll() {
         var tracker = AutoScrollTracker(following: true)
         _ = tracker.handleMetrics(metrics(content: 1000, viewport: 400, minY: 600), now: 1.0)
@@ -101,6 +111,40 @@ import Testing
         // User scrolls back down toward bottom -> re-engages.
         #expect(tracker.handleMetrics(metrics(content: 1000, viewport: 400, minY: 598), now: 1.20) == .none)
         #expect(tracker.isFollowing)
+    }
+
+    @Test func smallWheelStepsDoNotSnapBackBetweenScrollPhases() {
+        var tracker = AutoScrollTracker()
+        _ = tracker.handleMetrics(metrics(content: 1601, viewport: 938, minY: 663), now: 0)
+        // A mouse can deliver a complete interaction for each few-point step.
+        for step in 1...10 {
+            let now = Double(step)
+            _ = tracker.handleScrollPhase(interacting: true, now: now)
+            let position = metrics(content: 1601, viewport: 938, minY: 663 - 3 * CGFloat(step))
+            #expect(tracker.handleMetrics(position, now: now + 0.01) == .none)
+            #expect(tracker.handleScrollPhase(interacting: false, now: now + 0.02) == .none)
+            #expect(!tracker.isFollowing)
+        }
+        #expect(tracker.shouldShowJumpToBottom)
+        #expect(tracker.handleContentSignal(now: 11) == .none)
+    }
+
+    @Test func preciseTrackpadScrollCanLeaveAndReturnToBottom() {
+        var tracker = AutoScrollTracker()
+        _ = tracker.handleMetrics(metrics(content: 1000, viewport: 400, minY: 600), now: 0)
+        _ = tracker.handleScrollPhase(interacting: true, now: 1)
+        for offset in 1...30 {
+            _ = tracker.handleMetrics(metrics(content: 1000, viewport: 400, minY: CGFloat(600 - offset)), now: 1.1)
+        }
+        #expect(tracker.handleScrollPhase(interacting: false, now: 1.2) == .none)
+        #expect(!tracker.isFollowing)
+        _ = tracker.handleScrollPhase(interacting: true, now: 2)
+        for offset in (0..<30).reversed() {
+            _ = tracker.handleMetrics(metrics(content: 1000, viewport: 400, minY: CGFloat(600 - offset)), now: 2.1)
+        }
+        #expect(tracker.handleScrollPhase(interacting: false, now: 2.2) == .none)
+        #expect(tracker.isFollowing)
+        #expect(tracker.handleMetrics(metrics(content: 1050, viewport: 400, minY: 600), now: 3) == .scrollToBottom(animated: false))
     }
 
     @Test func activeUserInteractionSuppressesProgrammaticScrollUntilIdle() {

@@ -5,6 +5,13 @@ import VeilEngine
 enum ACPAntigravitySupport {
     private static let warningLimit = 512
 
+    /// Exact diagnostic observed on agy 1.5.28. Neither a sign-out nor an
+    /// exhausted quota can be inferred from a rejected product license.
+    static let licenseWarning = "⚠ You do not have a valid license of this product. "
+        + "Please contact your administrator to request a license. If you are not an enterprise user "
+        + "and believe you are receiving this message as an error, please try using the latest version "
+        + "and logging in again. (#3501)"
+
     /// Native Antigravity user-input questions arrive over `session/request_permission`
     /// with `interaction_` toolCallIds; their options are question answers, not approvals.
     static func isUserInputRequest(_ params: JSONValue) -> Bool {

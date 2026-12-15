@@ -155,7 +155,7 @@ make app     # 通过 XcodeGen 生成 Veil.xcodeproj 并构建 Veil.app
 make run-host
 # 在另一个终端执行：
 eval "$(make cli-dev)"
-Apps/VeilCLI/.build/debug/veil status
+.build/debug/veil status
 ```
 
 ### `veil` 命令行速览
@@ -183,12 +183,13 @@ veil doctor                                   # 运行宿主与本机环境诊�
 
 ---
 
-## 后续规划（Roadmap）
+## 编排与设备
 
-已在[`docs/`](./docs/README.md)完成设计、将在后续里程碑逐步落地：
+在工作流设置中配置主模型和角色预设。打开 Git 线程的协作菜单或流水线检查器，可运行带人工关卡的模板。审阅隔离工作树中的变更后再决定是否应用到父工作区。
 
-- **角色化多智能体编排与流水线**（[需求文档 §4.7](./docs/01-requirements.md)）：支持为主模型及探索、编码、评审、验证等角色分配不同模型，并内置带人工关卡的流水线模板。
-- **移动端实时画面接入**：在 Mac 检查器面板中原生显示并操作 iOS 模拟器/真机（`veil-devicebridge`）及 Android 模拟器/真机（`adb` + `scrcpy-server`）。
+设备面板提供基于 Xcode 和 Android SDK 的低帧率预览。智能体只能使用由 Veil 启动、用户明确交给当前线程的模拟器。实时视频、iOS 手势输入和真机智能体控制仍待完成。
+
+[查看配置示例、验收方法与剩余工作](./docs/04-orchestration.md)
 
 ---
 

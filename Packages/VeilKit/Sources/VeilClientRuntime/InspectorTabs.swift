@@ -17,7 +17,7 @@ public enum InspectorTool: String, CaseIterable, Identifiable, Sendable, Hashabl
 public enum InspectorTabContent: Hashable, Sendable {
     case newTab
     case tool(InspectorTool)
-    case browserOpening(url: String)
+    case browserOpening(url: String, incognito: Bool = false)
     case browser(surfaceID: String)
     case browserUnavailable
     case terminalOpening
@@ -81,15 +81,20 @@ public struct InspectorTab: Identifiable, Hashable, Sendable {
     }
 
     public var openingURL: String? {
-        if case let .browserOpening(url) = content { return url }
+        if case let .browserOpening(url, _) = content { return url }
         return nil
+    }
+
+    public var isOpeningIncognito: Bool {
+        if case let .browserOpening(_, incognito) = content { return incognito }
+        return false
     }
 
     public var accessibilityKey: String {
         switch content {
         case .newTab: "newTab:\(id.uuidString)"
         case let .tool(tool): "tool:\(tool.rawValue)"
-        case let .browserOpening(url): "browserOpening:\(url)"
+        case let .browserOpening(url, _): "browserOpening:\(url)"
         case let .browser(surfaceID): "browser:\(surfaceID)"
         case .browserUnavailable: "browserUnavailable:\(id.uuidString)"
         case .terminalOpening: "terminalOpening:\(id.uuidString)"
@@ -184,11 +189,11 @@ public struct InspectorTabDeck: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func beginBrowserOpen(inTabID tabID: UUID, url: String) -> Bool {
+    public mutating func beginBrowserOpen(inTabID tabID: UUID, url: String, incognito: Bool = false) -> Bool {
         guard let index = tabs.firstIndex(where: { $0.id == tabID && $0.isNewTab }) else {
             return false
         }
-        tabs[index].content = .browserOpening(url: url)
+        tabs[index].content = .browserOpening(url: url, incognito: incognito)
         activeTabID = tabID
         pendingBrowserFocus = false
         pendingBrowserSurfaceID = nil

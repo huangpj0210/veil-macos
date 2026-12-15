@@ -3,6 +3,29 @@ import VeilProtocol
 @testable import VeilClientRuntime
 
 @Suite struct AttentionOverlayTests {
+    @Test func forwardedBudgetDecisionShowsOnlyTheChatAndDoesNotAnnounceCompletion() {
+        var shell = ShellModel()
+        shell.threads["group"] = .with { $0.id = "group"; $0.chatKind = .group }
+        shell.threads["child"] = .with {
+            $0.id = "child"
+            $0.parentThreadID = "group"
+            $0.status = .running
+        }
+        let before = shell
+        shell.threads["group"]?.pendingRequests = 1
+        shell.threads["group"]?.status = .waitingApproval
+        shell.threads["child"]?.weakAttention = true
+        shell.threads["child"]?.status = .waitingApproval
+        shell.threads["child"]?.turnCompletedAtMs = 123
+        let plan = AttentionOverlayPlan.build(shell: shell, activeThreadID: nil)
+        #expect(plan.needsAttention.map(\.threadID) == ["group"])
+        #expect(plan.recentFinished.isEmpty)
+        #expect(AttentionRules.finishedTurns(from: before, to: shell).isEmpty)
+        #expect(AttentionOverlayPlan.build(shell: shell, activeThreadID: "group").isEmpty)
+        shell.threads["child"]?.status = .idle
+        #expect(AttentionRules.finishedTurns(from: before, to: shell).map(\.id) == ["child"])
+    }
+
     @Test func buildExcludesActiveAndDismissedThreadsAndPrioritizesNeedsAttention() {
         var shell = ShellModel()
         shell.projects["prj_1"] = .with {

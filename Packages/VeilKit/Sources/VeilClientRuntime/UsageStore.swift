@@ -147,6 +147,7 @@ public struct UsageRecord: Equatable, Sendable {
     public var response: VPProviderUsageResponse?
     public var failure: UsageFailure?
     public var loading: Bool
+    var samples = QuotaSamples()
 
     public init(
         authMode: VPAuthMode,
@@ -181,6 +182,15 @@ public final class UsageStore {
 
     public var isAnyLoading: Bool {
         loadingCount > 0
+    }
+
+    /// A cached response is only meaningful for the same ready instance and
+    /// authentication mode that produced it, even before the next sync arrives.
+    public func record(for provider: VPProviderInstance) -> UsageRecord? {
+        guard provider.canQueryUsage, let record = records[provider.id], record.authMode == provider.authMode else {
+            return nil
+        }
+        return record
     }
 
     @ObservationIgnored public let refreshInterval: TimeInterval
@@ -285,6 +295,7 @@ public final class UsageStore {
         tasks[instanceID]?.cancel()
 
         let existing = records[instanceID]
+        let clearExisting = clearExisting || existing?.authMode != authMode
         let previousResponse = clearExisting ? nil : existing?.response
         let previousFetchedAt = clearExisting ? nil : existing?.fetchedAt
         let previousFailure: UsageFailure? = (!clearExisting && existing?.failure == .notLoggedIn) ? .notLoggedIn : nil
@@ -296,19 +307,19 @@ public final class UsageStore {
             loading: true
         )
 
+        if !clearExisting, let existing { records[instanceID]?.samples = existing.samples }
+
         tasks[instanceID] = Task { [weak self] in
             do {
                 let value = try await fetcher(instanceID)
                 guard !Task.isCancelled, let self else { return }
                 let finishedAt = self.now()
                 let stamp = finishedAt.timeIntervalSince(startedAt) >= self.refreshInterval ? finishedAt : startedAt
-                self.records[instanceID] = UsageRecord(
-                    authMode: authMode,
-                    fetchedAt: stamp,
-                    response: value,
-                    failure: nil,
-                    loading: false
-                )
+                var updated = UsageRecord(authMode: authMode, fetchedAt: stamp, response: value, failure: nil, loading: false)
+                let observed = value.checkedAtMs > 0 ? Date(timeIntervalSince1970: Double(value.checkedAtMs) / 1000) : finishedAt
+                if !clearExisting, let existing { updated.samples = existing.samples }
+                updated.samples.observe(value.account, replacing: previousResponse?.account, at: observed)
+                self.records[instanceID] = updated
                 self.tasks.removeValue(forKey: instanceID)
                 self.reschedule(at: finishedAt)
             } catch {

@@ -17,6 +17,8 @@ struct ThreadCommand: AsyncParsableCommand {
         @Option(name: .long, help: ArgumentHelp(L("cli.thread.start.agent"))) var agent: String?
         @Option(name: .long, help: ArgumentHelp(L("cli.thread.start.model"))) var model: String?
         @Option(name: .long, help: ArgumentHelp(L("cli.thread.start.effort"))) var effort: String?
+        @Flag(name: .long, help: ArgumentHelp(L("cli.thread.orchestrated"))) var orchestrated = false
+        @Option(name: .long, help: ArgumentHelp(L("cli.thread.role"))) var role: String?
         @Flag(name: .long, help: ArgumentHelp(L("cli.thread.start.worktree"))) var worktree = false
         @Option(name: .long, help: ArgumentHelp(L("cli.thread.start.mode"))) var mode: RuntimeModeOption = .autoAcceptEdits
         @Flag(name: .long, help: ArgumentHelp(L("cli.option.follow"))) var follow = false
@@ -28,7 +30,7 @@ struct ThreadCommand: AsyncParsableCommand {
             try await VeilCLI.run {
                 let client = try await connect(options)
                 let providers: VPProviderListResponse = try await client.call(.providerList)
-                let instance = try pickInstance(providers.providers, driver: agent)
+                if orchestrated && (agent != nil || model != nil || effort != nil) { throw ValidationError(L("cli.thread.orchestrated_conflict")) }
                 var projectID = ""
                 if !scratch {
                     if let project, TypeIDShape.looksLikeID(project, prefix: "prj") {
@@ -37,10 +39,21 @@ struct ThreadCommand: AsyncParsableCommand {
                         projectID = try await addProject(client, path: project ?? ".").projectID
                     }
                 }
+                let instance: VPProviderInstance
+                if orchestrated {
+                    let config: VPOrchestratorState = try await client.call(.orchestratorGet, VPOrchestratorScope.with {
+                        $0.projectID = projectID
+                    })
+                    guard let primary = providers.providers.first(where: { $0.id == config.effective.primary.instanceID }) else {
+                        throw ValidationError(L("cli.thread.orchestrated_missing"))
+                    }
+                    instance = primary
+                } else { instance = try pickInstance(providers.providers, driver: agent) }
                 let created: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
                     $0.projectID = projectID
                     $0.workspaceMode = scratch ? .scratch : (worktree ? .worktree : .main)
-                    $0.workMode = .direct
+                    $0.workMode = orchestrated ? .orchestrated : .direct
+                    $0.roleID = role ?? ""
                     $0.runtimeMode = mode.wire
                     $0.selection = .with {
                         $0.instanceID = instance.id
@@ -71,6 +84,7 @@ struct ThreadCommand: AsyncParsableCommand {
     struct Send: AsyncParsableCommand {
         static var configuration: CommandConfiguration { CommandConfiguration(abstract: L("cli.thread.send.abstract")) }
         @OptionGroup var options: GlobalOptions
+        @Option(name: .long, help: ArgumentHelp(L("cli.thread.role"))) var role: String?
         @Flag(name: .long, help: ArgumentHelp(L("cli.thread.send.steer"))) var steer = false
         @Flag(name: .long, help: ArgumentHelp(L("cli.option.follow"))) var follow = false
         @Argument(help: ArgumentHelp(L("cli.thread.id"))) var thread: String
@@ -81,8 +95,10 @@ struct ThreadCommand: AsyncParsableCommand {
             guard !text.isEmpty else { throw ValidationError(L("cli.thread.message_empty")) }
             try await VeilCLI.run {
                 let client = try await connect(options)
+                if steer && role != nil { throw ValidationError(L("cli.thread.role_steer_conflict")) }
                 let sent: VPTurnSendResponse = try await client.call(.turnSend, VPTurnSendRequest.with {
                     $0.threadID = thread
+                    $0.roleID = role ?? ""
                     $0.delivery = steer ? .steer : .queue
                     $0.message = .with {
                         $0.text = text
@@ -151,7 +167,7 @@ struct ThreadCommand: AsyncParsableCommand {
                     threads = Array(shell.threads.values)
                 }
                 if options.json {
-                    print(try VPThreadListResponse.with { $0.threads = threads }.jsonString())
+                    Swift.print(try VPThreadListResponse.with { $0.threads = threads }.jsonString())
                     client.close()
                     return
                 }
@@ -182,8 +198,8 @@ struct ThreadCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
-                let reply: VPEmpty = try await client.call(.turnInterrupt, VPTurnInterruptRequest.with { $0.threadID = thread })
-                try emit(reply, options) { print(L("cli.thread.stopping")) }
+                try await client.interrupt(thread: thread)
+                try emit(VPEmpty(), options) { print(L("cli.thread.stopping")) }
                 client.close()
             }
         }
@@ -197,11 +213,8 @@ struct ThreadCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
-                let reply: VPEmpty = try await client.call(.threadSetLifecycle, VPThreadSetLifecycleRequest.with {
-                    $0.threadID = thread
-                    $0.lifecycle = .archived
-                })
-                try emit(reply, options) { print(L("cli.thread.archived")) }
+                try await client.setLifecycle(thread: thread, .archived)
+                try emit(VPEmpty(), options) { print(L("cli.thread.archived")) }
                 client.close()
             }
         }

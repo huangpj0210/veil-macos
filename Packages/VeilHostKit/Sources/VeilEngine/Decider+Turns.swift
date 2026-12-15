@@ -7,6 +7,12 @@ extension DecisionContext {
     mutating func send(_ threadID: ThreadID, _ message: MessageInput, delivery: Delivery, route: ModelSelection?) throws -> (turn: TurnID, item: ItemID, queued: Bool) {
         var thread = try thread(threadID)
         var message = message
+        if thread.pipeline != nil { throw DomainError(VPErrorCode.threadCannotRun) }
+        if thread.delegation != nil, (route != nil || message.role != nil) {
+            throw DomainError(VPErrorCode.notAuthorized)
+        }
+        if thread.delegation?.limitRequest != nil { throw DomainError(VPErrorCode.threadBusy) }
+        if (message.role != nil || route != nil), delivery == .steer { throw DomainError(VPErrorCode.turnSteerUnsupported) }
         var seen: Set<ThreadID> = []
         message.threadRefs = message.threadRefs.filter { $0 != threadID && seen.insert($0).inserted }
         for ref in message.threadRefs where state.threads[ref] == nil {
@@ -33,7 +39,14 @@ extension DecisionContext {
             return (activeID, item.id, false)
         }
 
-        var selection = route ?? thread.selection
+        // In a team chat every turn belongs to a member (MA-50).
+        let speaker = try speaker(in: thread, for: message, route: route)
+        let routed = route != nil || speaker != nil
+        let role = speaker ?? thread.delegation?.role
+        var selection = role?.selection ?? route ?? thread.selection
+        if let role, let instance = state.instances[selection.instance] {
+            _ = try role.allowedMode(on: instance, parent: thread.runtimeMode)
+        }
         try selectableInstance(selection.instance)
         if let instance = state.instances[selection.instance] { Self.bindDefault(&selection, on: instance) }
         // THR-13: a bare `/compact` is a maintenance turn against the agent's own
@@ -51,6 +64,7 @@ extension DecisionContext {
             let binding = Self.binding(selection, on: instance)
             let hasContent = state.sessions.values.contains { session in
                 Self.matches(session, thread: thread.id, instance: instance, binding: binding)
+                    && (role?.member.map { Self.owns(session, $0) } ?? true)
                     && session.nativeSessionID != nil
                     && (session.id == thread.activeSessionID || state.liveSessions.contains(session.id) || instance.capabilities.resume)
                     && (session.lastSyncedTurnOrdinal > 0
@@ -59,10 +73,12 @@ extension DecisionContext {
             }
             guard hasContent else { throw DomainError(VPErrorCode.turnNothingToCompact, [:]) }
         }
-        if thread.lifecycle != .active || thread.unreviewedTurnID != nil {
-            // A follow-up message means the user has seen where things stand.
+        if thread.releasedWorktree != nil {
+            try restoreReleasedWorktree(&thread)
+            put(thread)
+        }
+        if thread.lifecycle != .active {
             thread.lifecycle = .active
-            thread.unreviewedTurnID = nil
             put(thread)
         }
         let turnID: TurnID = mint.next()
@@ -75,7 +91,7 @@ extension DecisionContext {
             guard let to = targetInstance, thread.nextTurnOrdinal > 1,
                   thread.activeTurnID == nil, thread.settlingTurnID == nil, thread.queuedTurnIDs.isEmpty,
                   !compaction, !slashCommand else { return false }
-            let seen = existingSession(for: thread, instance: to, selection: selection)?.lastSyncedTurnOrdinal ?? 0
+            let seen = thread.seenTurns(existingSession(for: thread, instance: to, selection: selection, role: role, routed: routed))
             return seen < thread.nextTurnOrdinal - 1
         }()
         var switchItemID: ItemID?
@@ -125,19 +141,29 @@ extension DecisionContext {
             put(recovery)
             switchItemID = recovery.id
         }
-        var item = newItem(thread: threadID, turn: turnID, kind: .userMessage, status: .completed)
+        // Clients show who a member's turn belongs to from the turn itself.
+        if let role, role.member == nil {
+            var marker = newItem(thread: threadID, turn: turnID, kind: .notice, status: .completed)
+            let label = state.instances[selection.instance]?.displayName ?? state.instances[selection.instance]?.driver ?? ""
+            marker.notice = NoticeRecord(code: role.fallback ? "role.fallback" : "role.selected",
+                                         args: ["role": role.id, "agent": label, "model": selection.model ?? ""])
+            put(marker)
+        }
+        var item = newItem(thread: threadID, turn: turnID, kind: message.notice == nil ? .userMessage : .notice, status: .completed)
+        item.notice = message.notice
         item.clientMessageID = message.clientMessageID
         item.attachments = message.attachments.isEmpty ? nil : message.attachments
         item.threadRefs = message.threadRefs.isEmpty ? nil : message.threadRefs
-        replaceText(&item, message.text)
+        if message.notice == nil { replaceText(&item, message.text) }
         put(item)
 
         thread = state.threads[threadID]!
         var turn = TurnRecord(id: turnID, threadID: threadID, ordinal: thread.nextTurnOrdinal, status: .queued, selection: selection,
-                              isRouted: route != nil, inputItemIDs: [item.id], queuedAt: now,
+                              isRouted: routed, role: role, inputItemIDs: [item.id], queuedAt: now,
                               pendingInput: [TurnInput(itemID: item.id, text: message.text, attachments: message.attachments, threadRefs: message.threadRefs)])
         turn.handoffItemID = switchItemID
         turn.compaction = compaction
+        turn.cause = message.cause
         thread.nextTurnOrdinal += 1
         thread.queuedTurnIDs.append(turnID)
         put(thread)
@@ -226,6 +252,7 @@ extension DecisionContext {
         for (threadID, turn) in candidates {
             guard state.activeTurnCount < config.globalConcurrency else { break }
             if let projectID = state.threads[threadID]?.projectID, state.activeTurnCount(projectID: projectID) >= config.perProjectConcurrency { continue }
+            guard roleSlotAvailable(turn) else { continue }
             start(threadID, turn.id)
         }
     }
@@ -250,12 +277,23 @@ extension DecisionContext {
             return
         }
 
+        let effectiveMode: RuntimeMode
+        do {
+            effectiveMode = try instance.executionMode(thread.runtimeMode, role: turn.role)
+        } catch {
+            block(&turn, DomainError(VPErrorCode.providerUnsupportedMode, ["driver": instance.driver]))
+            return
+        }
         // A queued turn may predate the first catalog published after login.
         Self.bindDefault(&turn.selection, on: instance)
-        let session = sessionFor(thread: thread, instance: instance, selection: turn.selection, routed: turn.isRouted)
+        let session = sessionFor(thread: thread, instance: instance, selection: turn.selection, routed: turn.isRouted, role: turn.role)
         let previousTurn = thread.lastTurnID.flatMap { state.turns[$0] }
         let previousDriver = previousTurn.flatMap { $0.sessionID.flatMap { state.sessions[$0]?.driver } ?? $0.driver }
         let previousInstance = previousTurn.flatMap { state.instances[$0.selection.instance] }
+        if let previousTurn, previousTurn.status == .failed, !previousTurn.isRouted, !turn.isRouted,
+           previousTurn.selection.instance == turn.selection.instance {
+            turn.priorFailures = min(previousTurn.priorFailures ?? 0, Int.max - 2) + 1
+        }
         if !turn.isRouted {
             thread.lastUnroutedSelection = turn.selection
             if let previousID = thread.activeSessionID, previousID != session.id, var previous = state.sessions[previousID], previous.status == .active {
@@ -275,7 +313,11 @@ extension DecisionContext {
         thread.queuedTurnIDs.removeFirst()
         thread.activeTurnID = turnID
         thread.lastTurnID = turnID
+        thread.completionSummary = nil
+        thread.limitResetAt = nil
+        thread.resumeAfterResetAt = nil
         thread.lastRunDriver = instance.driver
+        thread.lastMemberID = turn.role?.member?.id
         if thread.workspaceMode == .main, isGit {
             if thread.attributedPaths == nil { thread.attributedPaths = [] }
             if turn.attributedPaths == nil { turn.attributedPaths = [] }
@@ -290,7 +332,7 @@ extension DecisionContext {
         // failed open, a cold replacement or a one-off route can all leave a
         // gap without changing the selected agent. Decide at dequeue time.
         var handoff: HandoffSpec?
-        let seen = session.lastSyncedTurnOrdinal
+        let seen = thread.seenTurns(session)
         let forkContextSynced = state.sessions.values.contains { $0.threadID == threadID && $0.lastSyncedTurnOrdinal > 0 }
         if let sourceID = thread.forkedFromThreadID, !forkContextSynced {
             if turn.compaction || Self.isSlashCommand(input.first?.text ?? "") {
@@ -312,7 +354,7 @@ extension DecisionContext {
                                       fromDriver: marker.notice?.args["from"] ?? sourceDriver, toDriver: instance.driver,
                                       resumed: false, sourceThreadID: sourceID)
             }
-        } else if turn.ordinal > 1 && seen < turn.ordinal - 1 {
+        } else if (turn.ordinal > 1 && seen < turn.ordinal - 1) || (seen == 0 && thread.importedThroughOrdinal != nil) {
             if turn.compaction || Self.isSlashCommand(input.first?.text ?? "") {
                 turn.handoffDeferred = true
             } else {
@@ -329,9 +371,9 @@ extension DecisionContext {
                     marker = recovery
                     turn.handoffItemID = marker.id
                 }
-                handoff = HandoffSpec(itemID: marker.id, afterOrdinal: session.lastSyncedOrdinal, beforeOrdinal: thread.nextItemOrdinal,
+                handoff = HandoffSpec(itemID: marker.id, afterOrdinal: thread.seenItems(session), beforeOrdinal: thread.nextItemOrdinal,
                                       fromDriver: marker.notice?.args["from"] ?? instance.driver, toDriver: instance.driver,
-                                      resumed: seen > 0, afterTurnOrdinal: seen)
+                                      resumed: session.lastSyncedTurnOrdinal > 0, afterTurnOrdinal: seen)
             }
         }
         put(turn)
@@ -339,8 +381,18 @@ extension DecisionContext {
         if turn.compaction {
             // The timeline row of the compaction itself; it settles with the turn
             // like every in-progress item does (§8.7).
+            let beforeTokens = session.context?.usage.usedTokens
+            let windowTokens = session.context?.usage.windowTokens
+            if let beforeTokens {
+                turn.compactionBeforeTokens = beforeTokens
+                turn.compactionWindowTokens = windowTokens
+                put(turn)
+            }
+            var args: [String: String] = [:]
+            if let beforeTokens { args["before"] = String(beforeTokens) }
+            if let windowTokens { args["window"] = String(windowTokens) }
             var marker = newItem(thread: threadID, turn: turnID, kind: .notice, status: .inProgress)
-            marker.notice = NoticeRecord(code: "compaction", args: [:])
+            marker.notice = NoticeRecord(code: "compaction", args: args)
             put(marker)
         }
         if isGit {
@@ -351,17 +403,22 @@ extension DecisionContext {
         // WS-01: a shared checkout is everybody's workspace, so the session
         // hears the branch rule directly where the agent has a channel for it.
         // I18N-08: also include the host reply language preference when configured.
+        // A member's own instructions are read by the host when it opens the session (MA-50).
         let instructionParts: [String] = [
             thread.workspaceMode == .main && isGit ? BranchGuard.instructions : nil,
             config.replyLanguage.systemInstruction,
-        ].compactMap { $0 }
+            turn.role?.instructions ?? (thread.workMode == .orchestrated && !turn.isRouted ? thread.orchestrationPrompt : nil),
+        ].compactMap { $0 }.filter { !$0.isEmpty }
         let instructions = instructionParts.isEmpty ? nil : instructionParts.joined(separator: "\n\n")
         if state.liveSessions.contains(session.id) { state.sessionLastActivity[session.id] = now }
-        enqueue(.startTurn(StartTurnEffect(threadID: threadID, turnID: turnID, sessionID: session.id, instanceID: instance.id, driver: instance.driver,
-                                           selection: turn.selection, runtimeMode: instance.capabilities.effectiveMode(thread.runtimeMode),
+        var launch = StartTurnEffect(threadID: threadID, turnID: turnID, sessionID: session.id, instanceID: instance.id, driver: instance.driver,
+                                           selection: turn.selection, runtimeMode: effectiveMode,
                                            workspacePath: path, resumeNativeSessionID: session.nativeSessionID, input: input, handoff: handoff,
-                                           systemInstructions: instructions, compaction: turn.compaction, projectID: thread.projectID)),
-                lane: threadID)
+                                           systemInstructions: instructions, compaction: turn.compaction, projectID: thread.projectID)
+        launch.readOnlyRole = turn.role?.readOnly
+        launch.member = turn.role?.member
+        launch.stageReport = thread.delegation?.managed == true && thread.delegation?.returned == false
+        enqueue(.startTurn(launch), lane: threadID)
     }
 
     mutating func block(_ turn: inout TurnRecord, _ error: DomainError) {
@@ -373,6 +430,8 @@ extension DecisionContext {
     mutating func recordRollback(threadID: ThreadID, targetTurnID: TurnID, restoredCheckpoint: String?,
                                  safetyCheckpoint: String?, rolledBackTurns: Int = 0) throws {
         var thread = try thread(threadID)
+        // Each member has a session of its own; one rollback cannot rewind them all.
+        try requireOrdinaryThread(thread)
         guard thread.activeTurnID == nil, thread.settlingTurnID == nil, thread.queuedTurnIDs.isEmpty else {
             throw DomainError(VPErrorCode.threadBusy, ["thread": threadID.rawValue])
         }
@@ -406,9 +465,10 @@ extension DecisionContext {
         }
         if let restoredCheckpoint {
             thread.lastCheckpoint = restoredCheckpoint
+            thread.checkpointPaths = nil
+            thread.overlapScanPartial = nil
             thread.changeStats = ChangeStats()
         }
-        thread.unreviewedTurnID = nil
         put(thread)
         let count = max(1, rolledBackTurns > 0 ? rolledBackTurns : affectedCount)
         var notice = newItem(thread: threadID, turn: nil, kind: .notice, status: .completed)
@@ -432,10 +492,13 @@ extension DecisionContext {
             && (instance.capabilities.resume || session.environmentRevision == instance.environmentRevision)
     }
 
-    func existingSession(for thread: ThreadRecord, instance: InstanceRecord, selection: ModelSelection) -> SessionRecord? {
+    func existingSession(for thread: ThreadRecord, instance: InstanceRecord, selection: ModelSelection, role: RoleAssignment? = nil, routed: Bool = false) -> SessionRecord? {
         let binding = Self.binding(selection, on: instance)
         func matches(_ session: SessionRecord) -> Bool {
-            Self.matches(session, thread: thread.id, instance: instance, binding: binding)
+            guard Self.matches(session, thread: thread.id, instance: instance, binding: binding) else { return false }
+            if let member = role?.member { return Self.owns(session, member) }
+            return session.memberID == nil && session.roleBinding == role
+                && session.orchestrationPrompt == (thread.workMode == .orchestrated && !routed ? thread.orchestrationPrompt : nil)
         }
         if let id = thread.activeSessionID, let current = state.sessions[id], matches(current),
            current.status == .active || state.liveSessions.contains(id) || (instance.capabilities.resume && current.nativeSessionID != nil) {
@@ -448,20 +511,27 @@ extension DecisionContext {
 
     /// MA-20/22/23: model, effort and runtime mode belong to the turn. A
     /// one-off route borrows a session without taking the default's place.
-    mutating func sessionFor(thread: ThreadRecord, instance: InstanceRecord, selection: ModelSelection, routed: Bool) -> SessionRecord {
-        if var existing = existingSession(for: thread, instance: instance, selection: selection) {
+    mutating func sessionFor(thread: ThreadRecord, instance: InstanceRecord, selection: ModelSelection, routed: Bool, role: RoleAssignment? = nil) -> SessionRecord {
+        if var existing = existingSession(for: thread, instance: instance, selection: selection, role: role, routed: routed) {
             let target: SessionStatus = existing.id == thread.activeSessionID ? .active : (routed ? .parked : .active)
-            if existing.status != target {
+            // A member's session keeps the member's current ceiling for its approvals.
+            let rebound = role?.member != nil && existing.roleBinding != role
+            if existing.status != target || rebound {
                 existing.status = target
+                if rebound { existing.roleBinding = role }
                 put(existing)
             }
             return existing
         }
         let binding = Self.binding(selection, on: instance)
         let target: SessionStatus = routed ? .parked : .active
-        let session = SessionRecord(id: mint.next(), threadID: thread.id, instanceID: instance.id, driver: instance.driver, nativeSessionID: nil,
+        var session = SessionRecord(roleBinding: role, orchestrationPrompt: thread.workMode == .orchestrated && !routed ? thread.orchestrationPrompt : nil,
+                                    id: mint.next(), threadID: thread.id, instanceID: instance.id, driver: instance.driver, nativeSessionID: nil,
                                     boundModelID: binding?.modelID, boundEffort: binding?.effort, status: target, lastSyncedOrdinal: 0,
                                     lastSyncedTurnOrdinal: 0, environmentRevision: instance.environmentRevision, createdAt: now)
+        session.memberID = role?.member?.id
+        session.memberRevision = role?.member?.revision
+        if let member = role?.member { retireSessions(before: member, in: thread.id) }
         put(session)
         return session
     }
@@ -519,7 +589,7 @@ extension DecisionContext {
         }
         var steerTarget: (activeID: TurnID, sessionID: SessionID)?
         if steer {
-            guard !turn.compaction, !turn.pendingInput.isEmpty else {
+            guard !turn.compaction, !turn.isRouted, !turn.pendingInput.isEmpty else {
                 throw DomainError(VPErrorCode.invalidArgument, ["field": "turn_id"])
             }
             guard let activeID = thread.activeTurnID,
@@ -602,6 +672,7 @@ extension DecisionContext {
             turn.limitResetAt = resetAt
             turn.error = DomainError(VPErrorCode.providerRateLimited)
             itemStatus = .interrupted
+            thread.limitResetAt = resetAt
         }
         turn.completedAt = now
         turn.pendingInput = []
@@ -618,6 +689,7 @@ extension DecisionContext {
             request.status = .cancelled
             request.cancelReason = requestCancelReason
             put(request)
+            resolvedBrowserRequest(request, RequestDecision(kind: .cancel))
         }
         if case .failed = outcome { wake(&thread) }
         if case .limited = outcome { wake(&thread) }
@@ -626,9 +698,20 @@ extension DecisionContext {
         // An ACP agent can report the new size during /compact or afterwards.
         // A successful command alone tells us nothing about the new token count.
         if turn.compaction, turn.status == .completed, let id = turn.sessionID,
-           var session = state.sessions[id], let context = session.context, context.turnOrdinal < turn.ordinal {
-            session.context = nil
-            put(session)
+           var session = state.sessions[id], let context = session.context {
+            if context.turnOrdinal == turn.ordinal,
+               var marker = state.items.values.first(where: { $0.turnID == turnID && $0.kind == .notice && $0.notice?.code == "compaction" }) {
+                var args = marker.notice?.args ?? [:]
+                if let before = turn.compactionBeforeTokens, args["before"] == nil { args["before"] = String(before) }
+                args["after"] = String(context.usage.usedTokens)
+                if let window = context.usage.windowTokens ?? turn.compactionWindowTokens { args["window"] = String(window) }
+                marker.notice = NoticeRecord(code: "compaction", args: args)
+                marker.updatedAt = now
+                put(marker)
+            } else if context.turnOrdinal < turn.ordinal {
+                session.context = nil
+                put(session)
+            }
         }
         // Scheduling a turn (startedAt) or opening a session does not mean
         // the provider accepted its input. Never consume a failed handoff.
@@ -641,6 +724,11 @@ extension DecisionContext {
         if let sessionID = turn.sessionID, state.liveSessions.contains(sessionID) {
             state.sessionLastActivity[sessionID] = now
         }
+        if config.summaryEffects, turn.status == .completed, !turn.compaction, thread.delegation == nil,
+           thread.queuedTurnIDs.isEmpty, state.instances[turn.selection.instance]?.capabilities.isSynthetic == false {
+            outbox.append(OutboxEntry(id: mint.next(), lane: "utility", effect: .summarize(thread.id, turn.id),
+                                      bootID: state.bootID, createdAt: now))
+        }
         if case let .ready(path, _, true) = thread.workspace, turn.startedAt != nil {
             thread.settlingTurnID = turnID
             let driver = turn.sessionID.flatMap { state.sessions[$0]?.driver } ?? state.instances[turn.selection.instance]?.driver
@@ -652,6 +740,7 @@ extension DecisionContext {
                                                                driver: driver, model: model, promptItemID: turn.inputItemIDs.first)),
                     lane: thread.id)
         }
+        evaluateSwitchPolicy(thread: &thread, completedTurn: turn)
         put(thread)
         if thread.settlingTurnID == nil {
             settleInactiveThread(thread.id)
@@ -683,6 +772,7 @@ extension DecisionContext {
         var thread = try thread(threadID)
         switch outcome {
         case let .success(prepared):
+            thread.releasedWorktree = nil
             thread.workspace = .ready(path: prepared.path, branch: prepared.branch, isGit: prepared.isGit)
             if let base = prepared.baseCheckpoint {
                 thread.baseCheckpoint = thread.baseCheckpoint ?? base
@@ -714,7 +804,7 @@ extension DecisionContext {
     }
 
     mutating func checkpointCaptured(_ threadID: ThreadID, _ turnID: TurnID, phase: CheckpointPhase, ref: String?, stats: ChangeStats?,
-                                     turnStats: ChangeStats?, branch: String? = nil, head: String? = nil) throws {
+                                     turnStats: ChangeStats?, branch: String? = nil, head: String? = nil, paths: [String]? = nil) throws {
         var thread = try thread(threadID)
         // WS-01's detective layer: the branch of a shared checkout is read back
         // with every checkpoint. A drift the approval interception could not
@@ -737,7 +827,6 @@ extension DecisionContext {
             case .after:
                 turn.checkpointAfter = ref
                 turn.changeStats = turnStats
-                if (turnStats?.files ?? 0) > 0, thread.lastTurnID == turnID { thread.unreviewedTurnID = turnID }
             }
             put(turn)
         }
@@ -746,6 +835,15 @@ extension DecisionContext {
             if thread.baseCheckpoint == nil { thread.baseCheckpoint = ref }
         }
         if let stats { thread.changeStats = stats }
+        if phase == .after, let paths {
+            var bytes = 0
+            let bounded = paths.prefix(2048).prefix { path in
+                bytes += path.utf8.count
+                return bytes <= 65_536
+            }
+            thread.checkpointPaths = Array(bounded)
+            thread.overlapScanPartial = bounded.count < paths.count
+        }
         if phase == .after, thread.settlingTurnID == turnID { thread.settlingTurnID = nil }
         put(thread)
         if thread.settlingTurnID == nil {

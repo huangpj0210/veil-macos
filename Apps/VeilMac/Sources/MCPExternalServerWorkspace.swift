@@ -6,6 +6,7 @@ import VeilUI
 struct MCPExternalServerWorkspace: View {
     @Environment(HostStore.self) var host
     let server: VPMcpServer
+    let entry: VPMcpCatalogEntry?
     @Binding var activeTab: MCPInspectorTab
     let onEdit: (VPMcpServer) -> Void
     let onRemove: (VPMcpServer) -> Void
@@ -78,71 +79,85 @@ struct MCPExternalServerWorkspace: View {
         }
     }
 
+    private var serverIdentity: some View {
+        HStack(alignment: .top, spacing: 14) {
+            MCPIcon(artwork: server.artwork, size: 44)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(verbatim: server.displayName(entry: entry))
+                        .font(.system(size: 17, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(VeilTheme.primaryText)
+                    mcpBadge(
+                        server.isCompat ? "mcp.transport.compat_full" : (server.isRemote ? "mcp.transport.http_full" : "library.stdio"),
+                        tint: server.isCompat ? VeilTheme.accent : VeilTheme.secondaryText
+                    )
+                    statusBadge
+                    if !server.enabled {
+                        mcpBadge("mcp.status.disabled", tint: VeilTheme.warning)
+                    }
+                }
+                Group {
+                    if server.enabled {
+                        Text("mcp.hero.active_summary \(enabledCompatibleCount) \(compatibleEnvs.count)")
+                    } else if !server.projectOverrides.isEmpty {
+                        Text("mcp.hero.project_only_summary")
+                    } else {
+                        Text("mcp.hero.disabled_summary")
+                    }
+                }
+                .font(.system(size: 12.5))
+                .foregroundStyle(VeilTheme.secondaryText)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var serverControls: some View {
+        HStack(spacing: 8) {
+            Toggle("library.enabled", isOn: Binding(
+                get: { server.enabled },
+                set: { value in updateServer { $0.enabled = value } }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(library.saving || host.connection != .connected)
+
+            if library.testing.contains(server.id) {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("library.test") {
+                    Task { await library.test(host, id: server.id) }
+                }
+                .buttonStyle(SecondaryCapsuleStyle())
+                .disabled(host.connection != .connected)
+            }
+
+            Button { onEdit(server) } label: {
+                Text(entry == nil ? "library.edit" : "mcp.catalog.variables")
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+            .disabled(library.saving || host.connection != .connected)
+
+            Button("library.remove", role: .destructive) { onRemove(server) }
+                .buttonStyle(SecondaryCapsuleStyle())
+                .disabled(library.saving || host.connection != .connected)
+        }
+        .fixedSize()
+    }
+
     private var heroHeader: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: server.isCompat ? "bolt.shield" : (server.isRemote ? "cloud" : "terminal"))
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(server.isCompat ? VeilTheme.accent : VeilTheme.primaryText)
-                    .frame(width: 44, height: 44)
-                    .background(server.isCompat ? VeilTheme.accent.opacity(0.12) : VeilTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(server.isCompat ? VeilTheme.accent.opacity(0.28) : VeilTheme.border))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(verbatim: server.name)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(VeilTheme.primaryText)
-                        mcpBadge(
-                            server.isCompat ? "mcp.transport.compat_full" : (server.isRemote ? "mcp.transport.http_full" : "library.stdio"),
-                            tint: server.isCompat ? VeilTheme.accent : VeilTheme.secondaryText
-                        )
-                        statusBadge
-                        if !server.enabled {
-                            mcpBadge("mcp.status.disabled", tint: VeilTheme.warning)
-                        }
-                    }
-                    Group {
-                        if server.enabled {
-                            Text("mcp.hero.active_summary \(enabledCompatibleCount) \(compatibleEnvs.count)")
-                        } else if !server.projectOverrides.isEmpty {
-                            Text("mcp.hero.project_only_summary")
-                        } else {
-                            Text("mcp.hero.disabled_summary")
-                        }
-                    }
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    serverIdentity
+                    serverControls
                 }
-
-                Spacer(minLength: 10)
-
-                HStack(spacing: 8) {
-                    Toggle("library.enabled", isOn: Binding(
-                        get: { server.enabled },
-                        set: { value in updateServer { $0.enabled = value } }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(library.saving || host.connection != .connected)
-
-                    if library.testing.contains(server.id) {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button("library.test") {
-                            Task { await library.test(host, id: server.id) }
-                        }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                        .disabled(host.connection != .connected)
-                    }
-
-                    Button("library.edit") { onEdit(server) }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                        .disabled(library.saving || host.connection != .connected)
-
-                    Button("library.remove", role: .destructive) { onRemove(server) }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                        .disabled(library.saving || host.connection != .connected)
+                VStack(alignment: .leading, spacing: 12) {
+                    serverIdentity
+                    serverControls
                 }
             }
 

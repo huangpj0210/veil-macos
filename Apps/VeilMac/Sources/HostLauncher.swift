@@ -4,8 +4,8 @@ import os
 import ServiceManagement
 import VeilTransport
 
-/// Registers `veild` as a login item (HOST-01, §3.1). Only ever registers on an
-/// explicit user action; the user can turn it off in System Settings. In Debug
+/// Registers `veild` as a login item (HOST-01, §3.1). Only a user action can
+/// opt in. An installed app can refresh an already enabled login item. In Debug
 /// builds without an active login item, tracks the in-session development host
 /// so quitting Veil.app never leaves orphaned processes in the app's coalition.
 enum HostLauncher {
@@ -33,54 +33,69 @@ enum HostLauncher {
         return parent == "/Applications" || parent == userApplications
     }
 
-    private static func isHostReachable(at socket: String) -> Bool {
-        guard let connection = try? UnixSocketConnector.connect(path: socket) else { return false }
-        connection.close()
-        return true
+    /// A permission or resource error in the client is insufficient evidence
+    /// to unregister a live service, which would interrupt all of its work.
+    static func isHostAbsent(at socket: String) -> Bool {
+        do {
+            let connection = try UnixSocketConnector.connect(path: socket)
+            connection.close()
+            return false
+        } catch TransportError.system("connect", let code) {
+            return code == ENOENT || code == ECONNREFUSED
+        } catch {
+            return false
+        }
     }
 
-    static func prepareOnLaunch() {
-        guard isStandardEnvironment else { return }
+    @MainActor private static var preparation: Task<Void, Never>?
+
+    @MainActor static func prepareOnLaunch() {
+        guard isStandardEnvironment, preparation == nil else { return }
         let socket = LocalEndpoint.socketPath()
-        let agent = SMAppService.agent(plistName: plistName)
-        if agent.status == .enabled {
-            if isHostReachable(at: socket) { return }
-            Task.detached {
-                // Allow a concurrently booting launchd login item to bind its socket first.
-                for _ in 0..<6 {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if isHostReachable(at: socket) { return }
-                }
-                guard SMAppService.agent(plistName: plistName).status == .enabled,
-                      !isHostReachable(at: socket) else { return }
-                if isInstalledInApplications {
-                    // Updating an installed bundle changes its cdhash and leaves an
-                    // already-enabled login item failing in launchd (EX_CONFIG 78).
-                    do {
-                        let service = SMAppService.agent(plistName: plistName)
-                        try await service.unregister()
-                        try service.register()
-                        for _ in 0..<8 {
-                            try? await Task.sleep(for: .milliseconds(250))
-                            if isHostReachable(at: socket) { return }
-                        }
-                    } catch {
-                        log.error("enabled login item repair failed: \(error)")
-                    }
-                }
+        let enabled = status == .enabled
+        preparation = Task.detached {
+            guard enabled else {
                 #if DEBUG
-                if !isHostReachable(at: socket) {
-                    launchDevelopmentHostIfNeeded()
-                }
+                if !Task.isCancelled, status != .enabled { launchDevelopmentHostIfNeeded() }
                 #endif
+                return
             }
-            return
+            // Never race launchd for this socket with a temporary child. Its
+            // connection would mask a failed login item until the app quits.
+            guard isInstalledInApplications else { return }
+            do {
+                try await recoverLoginItem(
+                    enabled: { status == .enabled },
+                    absent: { isHostAbsent(at: socket) },
+                    refresh: {
+                        try await SMAppService.agent(plistName: plistName).unregister()
+                        try SMAppService.agent(plistName: plistName).register()
+                    }
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                log.error("enabled login item repair failed: \(error)")
+            }
         }
-        #if DEBUG
-        Task.detached {
-            launchDevelopmentHostIfNeeded()
+    }
+
+    /// Replacing a signed app can leave launchd unable to spawn its agent.
+    /// Registration may succeed while the new job still fails to start.
+    /// Allow a normal startup first, then at most one delayed retry.
+    static func recoverLoginItem(
+        enabled: () -> Bool, absent: () -> Bool, refresh: () async throws -> Void,
+        wait: () async throws -> Void = { try await Task.sleep(for: .milliseconds(250)) }
+    ) async throws {
+        for ticks in [6, 40] {
+            for _ in 0..<ticks {
+                guard absent() else { return }
+                try await wait()
+            }
+            try Task.checkCancellation()
+            guard enabled(), absent() else { return }
+            try await refresh()
         }
-        #endif
     }
 
     /// Marks the app as terminating and returns true if an owned in-coalition
@@ -225,7 +240,11 @@ enum HostLauncher {
     }
     #endif
 
-    static func register() async throws {
+    @MainActor static func register() async throws {
+        // A manual request supersedes a pending retry. Let any in-flight
+        // unregister/register finish before reading the service status.
+        preparation?.cancel()
+        await preparation?.value
         let agent = SMAppService.agent(plistName: plistName)
         if agent.status == .requiresApproval { return }
         let socket = LocalEndpoint.socketPath()
@@ -236,12 +255,8 @@ enum HostLauncher {
         }
         #endif
         if agent.status == .enabled {
-            // HOST-01. A replaced executable can leave an enabled login item
-            // pinned to its previous signature. Only repair it on a user click
-            // and only when the default host has no socket. A development
-            // connection must never restart the user's regular service.
-            guard onDefaultSocket else { return }
-            if isHostReachable(at: socket) { return }
+            // A development connection must never restart the regular service.
+            guard onDefaultSocket, isHostAbsent(at: socket) else { return }
             try await agent.unregister()
         }
         try agent.register()

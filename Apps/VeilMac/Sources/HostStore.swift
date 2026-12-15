@@ -16,14 +16,19 @@ final class HostStore {
     enum Connection: Equatable { case connecting, connected, unreachable }
 
     private(set) var connection: Connection = .connecting
-    private(set) var shell = ShellModel()
+    let shell = ShellStore()
     let agentLibrary = AgentLibraryModel()
     let usage = UsageStore()
     let schedules = ScheduledTasksStore()
+    let team = TeamStore()
     private(set) var hostName = ""
     private(set) var hostVersion = ""
     private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
     var presentedError: VPVeilError?
+    var pendingLifecycleUndo: UndoableLifecycleChange?
+    var lifecycleRevision = 0
+    var droppedURLsByThread: [String: [URL]] = [:]
+    @ObservationIgnored private var undoDismissTask: Task<Void, Never>?
     /// Opens a main window when none is open; registered by an always-present view.
     @ObservationIgnored var openMainWindow: (() -> Void)?
     @ObservationIgnored let notifier = AttentionNotifier()
@@ -31,10 +36,24 @@ final class HostStore {
     @ObservationIgnored private var stoppedAt: [String: Date] = [:]
 
     @ObservationIgnored private var client: VPClient?
-    @ObservationIgnored private var hostStartedAtMs: Int64 = 0
+    @ObservationIgnored private var shellHost: VPHostInfo?
     @ObservationIgnored private var loop: Task<Void, Never>?
     /// The live connection for surfaces (browser viewer); nil while disconnected.
     var surfaceClient: VPClient? { connection == .connected ? client : nil }
+    /// Host and app share one VP schema (§11.4), so every host feature is
+    /// available exactly while connected.
+    var isConnected: Bool { connection == .connected }
+
+    var orchestrationRevision = 0
+
+    func orchestration(thread: String? = nil, project: String? = nil) async -> VPOrchestratorState? {
+        guard isConnected else { return nil }
+        return await call(.orchestratorGet, VPOrchestratorScope.with {
+            $0.threadID = thread ?? ""
+            $0.projectID = project ?? ""
+        })
+    }
+
     @ObservationIgnored private var threads: [String: ThreadStore] = [:]
     @ObservationIgnored private var accessCounter: UInt64 = 0
     @ObservationIgnored private var lastAccessed: [String: UInt64] = [:]
@@ -57,7 +76,10 @@ final class HostStore {
         loop = Task { await run() }
     }
 
+    func flushDrafts() async { await drafts.flush() }
+
     func stop() {
+        drafts.attach(nil)
         loop?.cancel()
         loop = nil
         backoffTask?.cancel()
@@ -67,6 +89,7 @@ final class HostStore {
         agentLibrary.detach()
         usage.detach()
         schedules.detach()
+        team.detach()
         for store in threads.values { store.detach() }
         for store in setups.values { store.detach() }
         client?.close()
@@ -144,15 +167,17 @@ final class HostStore {
     private func run() async {
         var delay = Duration.milliseconds(250)
         while !Task.isCancelled {
-            if let client = try? await connect() {
+            if let (client, info) = try? await connect() {
                 delay = .milliseconds(250)
-                await follow(client)
+                await follow(client, info: info)
             }
             guard !Task.isCancelled else { break }
+            drafts.attach(nil)
             connection = .unreachable
             agentLibrary.detach()
             usage.detach()
             schedules.detach()
+            team.detach()
             for store in threads.values { store.detach() }
             for store in setups.values { store.detach() }
             await withCheckedContinuation { continuation in
@@ -171,7 +196,7 @@ final class HostStore {
         }
     }
 
-    private func connect() async throws -> VPClient {
+    private func connect() async throws -> (VPClient, VPHostInfo) {
         if connection != .connected { connection = .connecting }
         let client = VPClient(transport: try UnixSocketConnector.connect(path: socketPath))
         do {
@@ -179,25 +204,25 @@ final class HostStore {
             let info: VPHostInfo = try await client.call(.hostInfo)
             hostName = info.hostName
             hostVersion = info.appVersion
-            hostStartedAtMs = info.startedAtMs
             self.client = client
-            return client
+            return (client, info)
         } catch {
             client.close()
             throw error
         }
     }
 
-    private func follow(_ client: VPClient) async {
-        let stream = client.subscribe(.shellSubscribe, resume: shell.cursor)
+    private func follow(_ client: VPClient, info: VPHostInfo) async {
+        let canResume = shellHost?.hostID == info.hostID && shellHost?.startedAtMs == info.startedAtMs
+        let stream = client.subscribe(.shellSubscribe, resume: canResume ? shell.cursor : 0)
         do {
             for try await item in stream.items {
                 let update = try VPShellUpdate(serializedBytes: item.payload)
-                let before = shell
+                let before = shell.model
                 shell.apply(update, seq: item.seq)
                 let providersChanged: Bool
                 if case let .delta(delta) = update.kind {
-                    let deactivated = ThreadDismissal.deactivatedThreads(from: before, applying: update, to: shell)
+                    let deactivated = ThreadDismissal.deactivatedThreads(from: before, applying: update, to: shell.model)
                     if !delta.removedProjectIds.isEmpty {
                         var closedByProjects: Set<String> = []
                         for projectID in delta.removedProjectIds {
@@ -216,20 +241,23 @@ final class HostStore {
                     for id in delta.removedProviderIds {
                         setups.removeValue(forKey: id)?.detach()
                     }
-                    notifier.shellChanged(from: before, to: shell, live: before.hasSnapshot)
+                    notifier.shellChanged(from: before, to: shell.model, live: before.hasSnapshot)
                 } else {
                     providersChanged = true
-                    notifier.shellChanged(from: shell, to: shell, live: false)
+                    notifier.shellChanged(from: shell.model, to: shell.model, live: false)
                 }
                 for id in Array(threads.keys) where shell.threads[id] == nil && (visibleThreads[id] ?? 0) <= 0 {
                     threads.removeValue(forKey: id)?.detach()
                 }
                 let justConnected = connection != .connected
                 if justConnected {
+                    shellHost = info
                     connection = .connected
                     notifier.hostConnected()
+                    drafts.attach(client)
                     schedules.attach(client)
-                    for store in threads.values { store.attach(client, hostStartedAtMs: hostStartedAtMs) }
+                    team.attach(client)
+                    for store in threads.values { store.attach(client, hostStartedAtMs: info.startedAtMs) }
                     for store in setups.values { store.attach(client) }
                 }
                 if justConnected || providersChanged {
@@ -248,9 +276,10 @@ final class HostStore {
         if let existing = threads[id] { return existing }
         let store = ThreadStore(threadID: id, thread: shell.threads[id])
         store.onChange = { [weak self] model in self?.notifier.threadChanged(model) }
+        store.onError = { [weak self] in self?.presentedError = $0 }
         store.onDeactivate = { id in WindowRegistry.closeThreads([id]) }
         threads[id] = store
-        if let client, connection == .connected { store.attach(client, hostStartedAtMs: hostStartedAtMs) }
+        if let client, let shellHost, connection == .connected { store.attach(client, hostStartedAtMs: shellHost.startedAtMs) }
         evictIdleThreadStores(preserving: id)
         return store
     }
@@ -288,14 +317,15 @@ final class HostStore {
 
     // MARK: Intents
 
+    /// Runs a client intent; a failure becomes the window's alert and yields nil.
     @discardableResult
-    func call<Response: Message>(_ op: VPOperation, _ request: some Message, as _: Response.Type = Response.self) async -> Response? {
+    func perform<T>(_ body: (VPClient) async throws -> T) async -> T? {
         guard let client else {
             presentedError = VPVeilError(code: VPErrorCode.connectionHostUnreachable)
             return nil
         }
         do {
-            return try await client.call(op, request)
+            return try await body(client)
         } catch let error as VPRemoteError {
             presentedError = error.error
         } catch VPClient.Failure.frameTooLarge {
@@ -306,8 +336,14 @@ final class HostStore {
         return nil
     }
 
+    @discardableResult
+    func call<Request, Response>(_ op: VPOp<Request, Response>, _ request: Request, commandID: String? = nil,
+                                 as _: Response.Type = Response.self) async -> Response? {
+        await perform { try await $0.call(op, request, commandID: commandID) }
+    }
+
     /// A call whose failure the caller shows in place instead of as an alert.
-    func request<Response: Message>(_ op: VPOperation, _ request: some Message, as _: Response.Type = Response.self) async throws -> Response {
+    func request<Request, Response>(_ op: VPOp<Request, Response>, _ request: Request, as _: Response.Type = Response.self) async throws -> Response {
         guard let client else { throw VPRemoteError(code: VPErrorCode.connectionHostUnreachable) }
         do {
             return try await client.call(op, request)
@@ -329,9 +365,9 @@ final class HostStore {
         return response?.projectID
     }
 
-    /// The user has seen the latest turn's changes (§5.11).
-    func markReviewed(thread: String) async {
-        let _: VPEmpty? = await call(.threadMarkReviewed, VPThreadMarkReviewedRequest.with { $0.threadID = thread })
+    /// Dismiss only the interruption caused by a host restart.
+    func dismissRestartInterruption(thread: String) async {
+        await perform { try await $0.dismissRestartInterruption(thread: thread) }
     }
 
     func addProject(path: String) async -> String? {
@@ -358,7 +394,7 @@ final class HostStore {
 
     @discardableResult
     func deleteProject(id: String) async -> Bool {
-        let projectThreads = projectThreadIDs(for: id, shell: shell)
+        let projectThreads = projectThreadIDs(for: id, shell: shell.model)
         let result: VPEmpty? = await call(.projectDelete, VPProjectDeleteRequest.with { $0.projectID = id })
         if result != nil {
             WindowRegistry.closeProject(id, threadIDs: projectThreads)
@@ -372,21 +408,9 @@ final class HostStore {
         return response?.threadID
     }
 
-    @discardableResult
-    func send(thread: String, text: String, delivery: VPDelivery = .queue, attachments: [VPAttachment] = [],
-              threadRefs: [String] = [], route: VPModelSelection? = nil) async -> Bool {
-        let response: VPTurnSendResponse? = await call(.turnSend, VPTurnSendRequest.with {
-            $0.threadID = thread
-            $0.delivery = delivery
-            $0.message = .with {
-                $0.text = text
-                $0.clientMessageID = UUID().uuidString
-                $0.attachments = attachments
-                $0.threadRefs = threadRefs
-            }
-            if let route { $0.route = route }
-        })
-        return response != nil
+    func send(_ message: OutgoingMessage, from draft: ThreadDraftModel) async {
+        let response: VPTurnSendResponse? = await call(.turnSend, message.request, commandID: message.id)
+        draft.finish(message.id, accepted: response != nil)
     }
 
     /// Workspace paths matching a query, for `@file` completion (THR-04).
@@ -414,26 +438,17 @@ final class HostStore {
 
     func interrupt(thread: String) async {
         stoppedAt[thread] = Date()
-        let _: VPEmpty? = await call(.turnInterrupt, VPTurnInterruptRequest.with { $0.threadID = thread })
+        await perform { try await $0.interrupt(thread: thread) }
     }
 
     @discardableResult
     func cancelQueuedTurn(thread: String, turnID: String, steer: Bool = false) async -> Bool {
-        let reply: VPEmpty? = await call(.turnCancelQueued, VPTurnCancelQueuedRequest.with {
-            $0.threadID = thread
-            $0.turnID = turnID
-            $0.steer = steer
-        })
-        return reply != nil
+        await perform { try await $0.cancelQueuedTurn(thread: thread, turn: turnID, steer: steer) } != nil
     }
 
     @discardableResult
-    func respond(request: String, decision: VPDecision) async -> Bool {
-        let reply: VPEmpty? = await call(.requestRespond, VPRequestRespondRequest.with {
-            $0.requestID = request
-            $0.decision = decision
-        })
-        return reply != nil
+    func respond(request: String, fromNotification: Bool = false, decision: VPDecision) async -> Bool {
+        await perform { try await $0.respond(to: request, decision: decision, fromNotification: fromNotification) } != nil
     }
 
     /// Model, effort and permission mode for the thread's next turn (MA-20, APR-01).
@@ -485,8 +500,9 @@ final class HostStore {
     }
 
     /// The single next setup step for an agent (ONB-02), to show before it runs.
-    func setupPlan(instance: String, loginTarget: String = "") async -> VPSetupPlan? {
+    func setupPlan(instance: String, loginTarget: String = "", forUpdate: Bool = false) async -> VPSetupPlan? {
         let response: VPProviderSetupPlanResponse? = await call(.providerSetupPlan, VPProviderSetupPlanRequest.with {
+            $0.forUpdate = forUpdate
             $0.instanceID = instance
             $0.loginTarget = loginTarget
         })
@@ -506,14 +522,22 @@ final class HostStore {
         let _: VPEmpty? = await call(.providerSetupCancel, VPProviderSetupCancelRequest.with { $0.instanceID = instance })
     }
 
-    func sendSetupInput(instance: String, text: String) async {
+    func sendSetupInput(instance: String, text: String, promptID: String = "") async {
         let _: VPEmpty? = await call(.providerSetupInput, VPProviderSetupInputRequest.with {
+            $0.promptID = promptID
             $0.instanceID = instance
             $0.data = Data(text.utf8)
         })
     }
 
     /// Re-runs the passive agent probe; empty means every agent (PRV-06).
+    func checkAgentUpdates(instance: String) async -> VPProviderListResponse? {
+        await call(.providerRefresh, VPProviderRefreshRequest.with {
+            $0.instanceID = instance
+            $0.checkUpdates = true
+        })
+    }
+
     func refreshProviders(instance: String = "") async {
         let _: VPProviderListResponse? = await call(.providerRefresh, VPProviderRefreshRequest.with { $0.instanceID = instance })
     }
@@ -584,18 +608,103 @@ final class HostStore {
         return response.provider
     }
 
-    @discardableResult
-    func setLifecycle(thread: String, lifecycle: VPThreadLifecycle? = nil, pinned: Bool? = nil) async -> Bool {
-        let result: VPEmpty? = await call(.threadSetLifecycle, VPThreadSetLifecycleRequest.with {
-            $0.threadID = thread
-            if let lifecycle { $0.lifecycle = lifecycle }
-            if let pinned { $0.pinned = pinned }
+    func setProviderCloudConfig(
+        instance: String,
+        cloudProvider: String,
+        region: String = "",
+        projectID: String = "",
+        awsProfile: String = "",
+        endpoint: String = "",
+        secret: String = ""
+    ) async throws -> VPProviderInstance {
+        let response: VPProviderUpdateResponse = try await request(.providerCloudConfigPut, VPProviderCloudConfigPutRequest.with {
+            $0.instanceID = instance
+            $0.cloudProvider = cloudProvider
+            $0.region = region
+            $0.projectID = projectID
+            $0.awsProfile = awsProfile
+            $0.endpoint = endpoint
+            $0.credentialSecret = secret
         })
-        guard result != nil else { return false }
+        return response.provider
+    }
+
+    func removeProviderCloudConfig(instance: String) async throws -> VPProviderInstance {
+        let response: VPProviderUpdateResponse = try await request(.providerCloudConfigDelete, VPProviderCloudConfigDeleteRequest.with {
+            $0.instanceID = instance
+        })
+        return response.provider
+    }
+
+    @discardableResult
+    func setLifecycle(
+        thread: String,
+        lifecycle: VPThreadLifecycle? = nil,
+        pinned: Bool? = nil,
+        fallbackSummary: VPThreadSummary? = nil,
+        recordUndo: Bool = true
+    ) async -> Bool {
+        let prior = shell.threads[thread] ?? fallbackSummary
+        guard await perform({ try await $0.setLifecycle(thread: thread, lifecycle, pinned: pinned) }) != nil else { return false }
+        lifecycleRevision &+= 1
+        if recordUndo, let prior, (lifecycle != nil || pinned != nil) {
+            let change = UndoableLifecycleChange(
+                threadID: thread,
+                title: VeilLabels.title(prior),
+                previousLifecycle: prior.lifecycle,
+                previousPinned: prior.pinned,
+                newLifecycle: lifecycle,
+                newPinned: pinned
+            )
+            pendingLifecycleUndo = change
+            undoDismissTask?.cancel()
+            undoDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, self?.pendingLifecycleUndo?.id == change.id else { return }
+                self?.pendingLifecycleUndo = nil
+            }
+        }
         if let lifecycle, lifecycle.dismissesDisplayedThread {
             WindowRegistry.closeThreads([thread])
         }
         return true
+    }
+
+    @discardableResult
+    func undoLastLifecycleChange() async -> String? {
+        guard let change = pendingLifecycleUndo else { return nil }
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        pendingLifecycleUndo = nil
+        let ok = await setLifecycle(
+            thread: change.threadID,
+            lifecycle: change.newLifecycle != nil ? change.previousLifecycle : nil,
+            pinned: change.newPinned != nil ? change.previousPinned : nil,
+            recordUndo: false
+        )
+        return ok ? change.threadID : nil
+    }
+
+    func dismissLifecycleUndo() {
+        undoDismissTask?.cancel()
+        undoDismissTask = nil
+        pendingLifecycleUndo = nil
+    }
+
+    func loadClosedThreads() async -> [VPThreadSummary] {
+        var combined: [VPThreadSummary] = []
+        for group in [VPThreadGroup.done, .later, .archived] {
+            if let response: VPThreadListResponse = try? await request(.threadList, VPThreadListRequest.with {
+                $0.group = group
+                $0.limit = 50
+            }) {
+                combined.append(contentsOf: response.threads)
+            }
+        }
+        var seen: Set<String> = []
+        return combined
+            .filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            .sorted { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
     }
 
     // MARK: Source Control (WS-05)
@@ -654,308 +763,5 @@ final class HostStore {
             $0.targetTurnID = targetTurnID
             $0.restoreFiles = restoreFiles
         })
-    }
-}
-
-/// One open thread: its subscription and timeline model.
-@MainActor @Observable
-final class ThreadStore {
-    enum TimelineChange {
-        case patched([TimelinePresentation.Row])
-        case rebuilt(TimelinePresentation)
-    }
-
-    let threadID: String
-    @ObservationIgnored private(set) var model: ThreadModel
-    private(set) var thread: VPThreadSummary?
-    private(set) var activeTurn: VPTurn?
-    private(set) var turns: [String: VPTurn] = [:]
-    private(set) var openRequests: [VPRuntimeRequest] = []
-    private(set) var resolvedQuestions: [VPRuntimeRequest] = []
-    private(set) var nativeSubagents: [VPItem] = []
-    private(set) var hasQueuedTurns = false
-    private(set) var queuedTurns: [QueuedTurnEntry] = []
-    private(set) var hasMoreBefore = false
-    private(set) var timeline = TimelinePresentation()
-    private var loadingEarlier = false
-    private(set) var timelineRevision: UInt64 = 0
-    private(set) var failed: VPVeilError?
-    @ObservationIgnored var onChange: ((ThreadModel) -> Void)?
-    @ObservationIgnored var onDeactivate: ((String) -> Void)?
-    @ObservationIgnored private var snapshotHostStart: Int64?
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var client: VPClient?
-    @ObservationIgnored private var loadingItemBodies: Set<String> = []
-    @ObservationIgnored private static let streamCoalesceInterval: Duration = .milliseconds(16)
-    @ObservationIgnored private var pendingStreamItemIDs: Set<String> = []
-    @ObservationIgnored private var streamFlushTask: Task<Void, Never>?
-    @ObservationIgnored private var lastStreamFlush = ContinuousClock.now - .seconds(1)
-    @ObservationIgnored private var timelineObservers: [UUID: (TimelineChange) -> Void] = [:]
-
-    init(threadID: String, thread: VPThreadSummary? = nil) {
-        self.threadID = threadID
-        self.thread = thread
-        model = ThreadModel()
-        model.thread = thread
-    }
-
-    private func publishMetadata(for update: VPThreadUpdate? = nil) {
-        if case let .delta(delta) = update?.kind {
-            if delta.hasThread, thread != model.thread { thread = model.thread }
-            if !delta.turns.isEmpty || !delta.items.isEmpty {
-                let activeTurn = model.activeTurn
-                if self.activeTurn != activeTurn { self.activeTurn = activeTurn }
-                if !delta.turns.isEmpty, turns != model.turns { turns = model.turns }
-                let hasQueuedTurns = model.hasQueuedTurns
-                if self.hasQueuedTurns != hasQueuedTurns { self.hasQueuedTurns = hasQueuedTurns }
-                let queuedTurns = model.queuedTurns
-                if self.queuedTurns != queuedTurns { self.queuedTurns = queuedTurns }
-            }
-            if !delta.requests.isEmpty {
-                let openRequests = model.openRequests
-                if self.openRequests != openRequests { self.openRequests = openRequests }
-                let resolvedQuestions = model.resolvedQuestions
-                if self.resolvedQuestions != resolvedQuestions { self.resolvedQuestions = resolvedQuestions }
-            }
-            if !delta.items.isEmpty {
-                let nativeSubagents = model.nativeSubagents
-                if self.nativeSubagents != nativeSubagents { self.nativeSubagents = nativeSubagents }
-            }
-            return
-        }
-        if thread != model.thread { thread = model.thread }
-        let activeTurn = model.activeTurn
-        if self.activeTurn != activeTurn { self.activeTurn = activeTurn }
-        if turns != model.turns { turns = model.turns }
-        let openRequests = model.openRequests
-        if self.openRequests != openRequests { self.openRequests = openRequests }
-        let resolvedQuestions = model.resolvedQuestions
-        if self.resolvedQuestions != resolvedQuestions { self.resolvedQuestions = resolvedQuestions }
-        let nativeSubagents = model.nativeSubagents
-        if self.nativeSubagents != nativeSubagents { self.nativeSubagents = nativeSubagents }
-        let hasQueuedTurns = model.hasQueuedTurns
-        if self.hasQueuedTurns != hasQueuedTurns { self.hasQueuedTurns = hasQueuedTurns }
-        let queuedTurns = model.queuedTurns
-        if self.queuedTurns != queuedTurns { self.queuedTurns = queuedTurns }
-        if hasMoreBefore != model.hasMoreBefore { hasMoreBefore = model.hasMoreBefore }
-    }
-
-    private func cancelPendingStreamFlush() {
-        streamFlushTask?.cancel()
-        streamFlushTask = nil
-        pendingStreamItemIDs.removeAll()
-    }
-
-    @discardableResult
-    func addTimelineObserver(_ observer: @escaping (TimelineChange) -> Void) -> UUID {
-        let id = UUID()
-        timelineObservers[id] = observer
-        return id
-    }
-
-    func removeTimelineObserver(_ id: UUID) {
-        timelineObservers.removeValue(forKey: id)
-    }
-
-    private func notifyTimelineObservers(_ change: TimelineChange) {
-        for observer in timelineObservers.values {
-            observer(change)
-        }
-    }
-
-    private func flushPendingStreamUpdates() {
-        streamFlushTask?.cancel()
-        streamFlushTask = nil
-        guard !pendingStreamItemIDs.isEmpty else { return }
-        let ids = pendingStreamItemIDs
-        pendingStreamItemIDs.removeAll()
-        lastStreamFlush = .now
-        let synthetic = VPThreadDelta.with {
-            $0.appends = ids.map { id in .with { $0.itemID = id } }
-        }
-        if let changedRows = timeline.patchRows(synthetic, items: model.items) {
-            if !changedRows.isEmpty {
-                notifyTimelineObservers(.patched(changedRows))
-            }
-        } else {
-            let rebuilt = TimelinePresentation(model.timeline, turns: model.turns, activeTurnID: model.activeTurn?.id, reusing: timeline)
-            timeline = rebuilt
-            timelineRevision &+= 1
-            notifyTimelineObservers(.rebuilt(rebuilt))
-        }
-    }
-
-    private func scheduleStreamFlush(for appends: [VPTextAppend]) {
-        for append in appends {
-            pendingStreamItemIDs.insert(append.itemID)
-        }
-        guard !pendingStreamItemIDs.isEmpty else { return }
-        let elapsed = ContinuousClock.now - lastStreamFlush
-        if elapsed >= Self.streamCoalesceInterval {
-            flushPendingStreamUpdates()
-            return
-        }
-        guard streamFlushTask == nil else { return }
-        let remaining = Self.streamCoalesceInterval - elapsed
-        streamFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: remaining)
-            guard let self, !Task.isCancelled else { return }
-            self.streamFlushTask = nil
-            self.flushPendingStreamUpdates()
-        }
-    }
-
-    func loadFullText(itemID: String) async {
-        guard let client, loadingItemBodies.insert(itemID).inserted else { return }
-        defer { loadingItemBodies.remove(itemID) }
-        guard let response: VPItemBodyResponse = try? await client.call(.itemBody, VPItemBodyRequest.with { $0.itemID = itemID }) else { return }
-        guard model.items[itemID]?.textTruncated == true else { return }
-        pendingStreamItemIDs.remove(itemID)
-        model.setFullText(response.text, for: itemID)
-        let rebuilt = TimelinePresentation(model.timeline, turns: model.turns, activeTurnID: model.activeTurn?.id, reusing: timeline)
-        timeline = rebuilt
-        notifyTimelineObservers(.rebuilt(rebuilt))
-    }
-
-    func ensureFullText(itemID: String) async -> String? {
-        if model.items[itemID]?.textTruncated == true {
-            await loadFullText(itemID: itemID)
-        }
-        return model.items[itemID]?.text
-    }
-
-    /// Streams live or stored full output while a command row is expanded (THR-02, §6.4).
-    func watchCommandOutput(itemID: String) -> AsyncStream<CommandOutputChunk> {
-        let client = client
-        return AsyncStream<CommandOutputChunk> { continuation in
-            guard let client else {
-                continuation.finish()
-                return
-            }
-            let stream = client.subscribe(.itemOutputSubscribe, VPItemOutputSubscribeRequest.with { $0.itemID = itemID })
-            let forward = Task {
-                do {
-                    for try await frame in stream.items {
-                        let update = try VPItemOutputUpdate(serializedBytes: frame.payload)
-                        continuation.yield(CommandOutputChunk(data: update.chunk, reset: update.reset, done: update.done, truncated: update.truncated))
-                        if update.done { break }
-                    }
-                } catch {}
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in
-                forward.cancel()
-                client.cancel(stream: stream.sid)
-            }
-        }
-    }
-
-    /// Pages in older items (`thread.page`) ahead of the current window.
-    func loadEarlier() async {
-        guard !loadingEarlier, let client, let id = model.order.first, let first = model.items[id] else { return }
-        loadingEarlier = true
-        defer { loadingEarlier = false }
-        let page: VPThreadPageResponse? = try? await client.call(.threadPage, VPThreadPageRequest.with {
-            $0.threadID = threadID
-            $0.beforeOrdinal = first.ordinal
-            $0.limit = 100
-        })
-        if let page, model.order.first == id {
-            model.prepend(page)
-            publishMetadata()
-            let rebuilt = TimelinePresentation(model.timeline, turns: model.turns, activeTurnID: model.activeTurn?.id, reusing: timeline)
-            timeline = rebuilt
-            notifyTimelineObservers(.rebuilt(rebuilt))
-        }
-    }
-
-    func attach(_ client: VPClient, hostStartedAtMs: Int64) {
-        self.client = client
-        task?.cancel()
-        cancelPendingStreamFlush()
-        task = Task { [threadID] in
-            // A restarted host begins from a fresh snapshot without advancing the event cursor.
-            let resume = snapshotHostStart == hostStartedAtMs ? model.cursor : 0
-            let stream = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with {
-                $0.threadID = threadID
-                $0.window = UInt32(min(500, max(200, model.order.count)))
-            }, resume: resume)
-            do {
-                for try await item in stream.items {
-                    guard !Task.isCancelled else { break }
-                    let update = try VPThreadUpdate(serializedBytes: item.payload)
-                    if case let .delta(delta) = update.kind,
-                       !delta.hasThread,
-                       delta.turns.isEmpty,
-                       delta.items.isEmpty,
-                       delta.requests.isEmpty {
-                        model.apply(update, seq: item.seq)
-                        if !delta.appends.isEmpty {
-                            scheduleStreamFlush(for: delta.appends)
-                        }
-                        if failed != nil { failed = nil }
-                        continue
-                    }
-
-                    let drainedStreamIDs = pendingStreamItemIDs
-                    cancelPendingStreamFlush()
-                    if case .snapshot = update.kind { snapshotHostStart = hostStartedAtMs }
-                    let changesRows: Bool
-                    let notifiesAttention: Bool
-                    if case let .delta(delta) = update.kind {
-                        changesRows = !drainedStreamIDs.isEmpty || !delta.turns.isEmpty || !delta.appends.isEmpty || delta.items.contains {
-                            !$0.toolCall.hasSubagent || model.items[$0.id]?.toolCall.hasSubagent == false
-                        }
-                        notifiesAttention = !delta.requests.isEmpty || delta.hasThread
-                    } else {
-                        changesRows = true
-                        notifiesAttention = true
-                    }
-                    let previousLifecycle = model.thread?.lifecycle
-                    model.apply(update, seq: item.seq)
-                    publishMetadata(for: update)
-                    if ThreadDismissal.didDeactivate(previousLifecycle: previousLifecycle,
-                                                      update: update,
-                                                      currentLifecycle: model.thread?.lifecycle) {
-                        onDeactivate?(threadID)
-                    }
-                    if changesRows {
-                        let patchedRows: [TimelinePresentation.Row]?
-                        if case var .delta(delta) = update.kind {
-                            for pendingID in drainedStreamIDs {
-                                delta.appends.append(.with { $0.itemID = pendingID })
-                            }
-                            patchedRows = timeline.patchRows(delta, items: model.items)
-                        } else {
-                            patchedRows = nil
-                        }
-                        lastStreamFlush = .now
-                        if let patchedRows {
-                            if !patchedRows.isEmpty {
-                                notifyTimelineObservers(.patched(patchedRows))
-                            }
-                        } else {
-                            let rebuilt = TimelinePresentation(model.timeline, turns: model.turns, activeTurnID: model.activeTurn?.id, reusing: timeline)
-                            timeline = rebuilt
-                            timelineRevision &+= 1
-                            notifyTimelineObservers(.rebuilt(rebuilt))
-                        }
-                    }
-                    if failed != nil { failed = nil }
-                    if notifiesAttention {
-                        onChange?(model)
-                    }
-                }
-            } catch let error as VPRemoteError {
-                failed = error.error
-            } catch {}
-        }
-    }
-
-    func detach() {
-        cancelPendingStreamFlush()
-        task?.cancel()
-        task = nil
-        client = nil
     }
 }

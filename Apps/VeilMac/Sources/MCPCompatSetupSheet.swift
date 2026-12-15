@@ -3,268 +3,241 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
-/// Structured setup sheet for Veil's built-in zero-Node/npm compatibility MCP services.
-struct MCPCompatSetupSheet: View {
+/// First-time setup lives in the detail pane. Editing a saved service uses the
+/// same controls in a sheet, without exposing previously stored secret values.
+struct MCPIntegrationSetup: View {
     @Environment(HostStore.self) private var host
     @Environment(\.dismiss) private var dismiss
 
-    let entry: VPMcpCatalogEntry
-    let existing: VPMcpServer?
-    var onSaved: ((String?) -> Void)? = nil
-
-    @State private var name: String
-    @State private var enabled: Bool
-    @State private var options: [String: String]
-    @State private var secretInputs: [String: String]
-    @State private var clearSavedSecrets: Set<String> = []
+    let onSaved: (String) -> Void
+    @State private var draft: MCPIntegrationDraft
     @State private var problem: String?
     @State private var revision: UInt64?
 
-    init(entry: VPMcpCatalogEntry, existing: VPMcpServer?, onSaved: ((String?) -> Void)? = nil) {
-        self.entry = entry
-        self.existing = existing
+    init(entry: VPMcpCatalogEntry, existing: VPMcpServer?, onSaved: @escaping (String) -> Void) {
         self.onSaved = onSaved
-        _name = State(initialValue: existing?.name ?? entry.defaultName)
-        _enabled = State(initialValue: existing?.enabled ?? true)
-
-        var initialOptions: [String: String] = [:]
-        var initialSecrets: [String: String] = [:]
-        for field in entry.fields where !field.isSecret {
-            initialOptions[field.key] = existing?.compatOptions[field.key] ?? field.defaultValue
-        }
-        for field in entry.fields where field.isSecret {
-            initialSecrets[field.key] = ""
-        }
-        _options = State(initialValue: initialOptions)
-        _secretInputs = State(initialValue: initialSecrets)
+        _draft = State(initialValue: MCPIntegrationDraft(entry: entry, existing: existing))
     }
 
-    private var visibleFields: [VPMcpCatalogField] {
-        entry.fields.filter { field in
-            guard !field.visibleWhenKey.isEmpty else { return true }
-            return (options[field.visibleWhenKey] ?? "") == field.visibleWhenValue
-        }
-    }
+    private var entry: VPMcpCatalogEntry { draft.entry }
+    private var editing: Bool { draft.existing != nil }
+    private var library: AgentLibraryModel { host.agentLibrary }
 
-    private var canSave: Bool {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !host.agentLibrary.saving else { return false }
-        for field in visibleFields where field.required {
-            if field.isSecret {
-                let typed = (secretInputs[field.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let hasSaved = (existing?.secretKeys.contains(field.key) == true) && !clearSavedSecrets.contains(field.key)
-                if typed.isEmpty && !hasSaved { return false }
-            } else if field.choices.isEmpty {
-                let typed = (options[field.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if typed.isEmpty { return false }
-            }
-        }
-        return true
+    private var nameInUse: Bool {
+        let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return library.catalog.servers.contains { $0.id != draft.existing?.id && $0.name.lowercased() == name }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Text(LocalizedStringKey(existing == nil ? "mcp.catalog.setup.add_title" : "mcp.catalog.setup.edit_title"))
-                    .font(.title2.weight(.semibold))
-                mcpBadge("mcp.catalog.zero_node", tint: VeilTheme.added)
-                Spacer()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                settings
+                if !editing, !entry.expectedTools.isEmpty, draft.options["mode"] != "desktop" {
+                    expectedTools
+                }
             }
+            .frame(maxWidth: 960, alignment: .leading)
+            .padding(20)
+            .frame(maxWidth: .infinity)
+        }
+        .frame(width: editing ? 570 : nil, height: editing ? 510 : nil)
+        .onAppear { revision = library.catalog.revision }
+    }
 
-            Text(summaryKey)
-                .font(.callout)
-                .foregroundStyle(VeilTheme.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Form {
-                Section {
-                    TextField(String(localized: "library.name"), text: $name)
-                        .font(.system(.body, design: .monospaced))
-                    ForEach(visibleFields, id: \.key) { field in
-                        fieldRow(field)
+    private var header: some View {
+        HStack(alignment: .top, spacing: 14) {
+            MCPIcon(artwork: VPMcpServer.integrationArtwork(entry.compatID), size: 44)
+            VStack(alignment: .leading, spacing: 5) {
+                FlowWrap(spacing: 7) {
+                    Text(entry.title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(VeilTheme.primaryText)
+                    if !editing {
+                        mcpBadge("mcp.status.pending", tint: VeilTheme.secondaryText)
                     }
-                } header: {
-                    Text(titleKey)
-                } footer: {
-                    Text(hintKey)
+                    mcpBadge("mcp.catalog.zero_node", tint: VeilTheme.added)
                 }
+                Text(entry.summary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 
-                Section {
-                    Toggle("library.enabled", isOn: $enabled)
-                } footer: {
-                    Text("library.scope")
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(editing ? "mcp.catalog.setup.edit_title" : "mcp.catalog.setup.add_title")
+                    .font(.system(size: 13.5, weight: .semibold))
+                Spacer()
+                Toggle(isOn: $draft.enabled) {
+                    Text(editing ? "library.enabled" : "mcp.catalog.enable_on_save")
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            Divider()
+            LabeledContent("library.name") {
+                TextField(String(localized: "library.name"), text: $draft.name)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 320)
+            }
+            if nameInUse {
+                Text("mcp.catalog.name_in_use")
+                    .font(.callout)
+                    .foregroundStyle(VeilTheme.danger)
+            }
+            ForEach(draft.visibleFields, id: \.key) { field in
+                fieldRow(field)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(hintKey)
+                if draft.visibleFields.contains(where: \.isSecret) {
+                    Label("mcp.catalog.keychain", systemImage: "lock")
                 }
             }
-            .formStyle(.grouped)
+            .font(.system(size: 12))
+            .foregroundStyle(VeilTheme.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
 
+            Divider()
             if let problem {
                 Text(verbatim: problem)
                     .font(.callout)
                     .foregroundStyle(VeilTheme.danger)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
-            HStack {
-                Spacer()
-                Button("setup.confirm.cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+            HStack(spacing: 12) {
+                Text("library.scope")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if editing {
+                    Button("setup.confirm.cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 Button("mcp.catalog.save_and_test") { save() }
                     .buttonStyle(PrimaryCapsuleStyle())
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canSave)
+                    .keyboardShortcut(editing ? .defaultAction : nil)
+                    .fixedSize()
+                    .disabled(host.connection != .connected || library.saving || nameInUse || draft.request() == nil)
             }
         }
-        .padding(20)
-        .frame(width: 560, height: 470)
-        .onAppear { revision = host.agentLibrary.catalog.revision }
+        .font(.system(size: 12.5))
+        .foregroundStyle(VeilTheme.primaryText)
+        .padding(18)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+    }
+
+    private func option(_ field: VPMcpCatalogField) -> Binding<String> {
+        Binding(get: { draft.options[field.key] ?? field.defaultValue }, set: { draft.options[field.key] = $0 })
     }
 
     @ViewBuilder
     private func fieldRow(_ field: VPMcpCatalogField) -> some View {
         if !field.choices.isEmpty {
-            Picker(fieldLabelKey(field.key), selection: Binding(
-                get: { options[field.key] ?? field.defaultValue },
-                set: { options[field.key] = $0 }
-            )) {
-                ForEach(field.choices, id: \.self) { choice in
-                    Text(choiceLabelKey(fieldKey: field.key, choice: choice)).tag(choice)
+            LabeledContent(fieldLabelKey(field.key)) {
+                Picker(fieldLabelKey(field.key), selection: option(field)) {
+                    ForEach(field.choices, id: \.self) { choice in
+                        Text(choiceLabelKey(fieldKey: field.key, choice: choice)).tag(choice)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320)
             }
-            .pickerStyle(.segmented)
         } else if field.isSecret {
-            let wasSaved = existing?.secretKeys.contains(field.key) == true && !clearSavedSecrets.contains(field.key)
-            VStack(alignment: .leading, spacing: 6) {
+            let wasSaved = draft.keepsSavedKey(field.key)
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
+                    Text(fieldLabelKey(field.key))
+                        .fontWeight(.medium)
+                    Text(verbatim: field.key)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 8) {
+                    let placeholder = field.required ? String(localized: "mcp.catalog.secret_required") : String(localized: "mcp.catalog.secret_optional")
                     SecureField(
-                        wasSaved ? String(localized: "library.saved") : fieldPlaceholderKey(field),
-                        text: Binding(
-                            get: { secretInputs[field.key] ?? "" },
-                            set: {
-                                secretInputs[field.key] = $0
-                                if !$0.isEmpty { clearSavedSecrets.remove(field.key) }
-                            }
-                        )
+                        wasSaved ? String(localized: "library.saved") : placeholder,
+                        text: Binding(get: { draft.secrets[field.key] ?? "" }, set: { draft.secrets[field.key] = $0 })
                     )
                     .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(Text(fieldLabelKey(field.key)))
                     if wasSaved && !field.required {
                         Button("mcp.catalog.clear_secret") {
-                            clearSavedSecrets.insert(field.key)
-                            secretInputs[field.key] = ""
+                            draft.clearedKeys.insert(field.key)
+                            draft.secrets[field.key] = ""
                         }
                         .buttonStyle(SecondaryCapsuleStyle())
                         .controlSize(.small)
                     }
                 }
-                Text(fieldLabelKey(field.key))
-                    .font(.caption)
-                    .foregroundStyle(VeilTheme.secondaryText)
             }
         } else {
-            TextField(
-                fieldLabelKey(field.key),
-                text: Binding(
-                    get: { options[field.key] ?? field.defaultValue },
-                    set: { options[field.key] = $0 }
-                ),
-                prompt: Text(verbatim: field.defaultValue)
-            )
-            .font(.system(.body, design: .monospaced))
+            LabeledContent(fieldLabelKey(field.key)) {
+                TextField(
+                    fieldLabelKey(field.key),
+                    text: option(field),
+                    prompt: Text(verbatim: field.defaultValue)
+                )
+                .font(.system(size: 12.5, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 320)
+            }
+        }
+    }
+
+    private var expectedTools: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("mcp.catalog.expected_tools")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(VeilTheme.secondaryText)
+            FlowWrap(spacing: 6) {
+                ForEach(entry.expectedTools, id: \.self) { tool in
+                    Text(verbatim: tool)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
         }
     }
 
     private func save() {
-        guard revision == host.agentLibrary.catalog.revision else {
+        guard let request = draft.request(), !nameInUse, host.connection == .connected else { return }
+        guard revision == library.catalog.revision else {
             problem = VeilLabels.error(VPVeilError(code: VPErrorCode.libraryConflict))
             return
         }
-        var item = existing ?? VPMcpServer()
-        item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        item.enabled = enabled
-        item.command = ""
-        item.arguments = []
-        item.url = ""
-        item.compatID = entry.compatID
-
-        var finalOptions: [String: String] = [:]
-        var finalSecretKeys: [String] = []
-        var submittedSecrets: [String: String] = [:]
-
-        for field in visibleFields {
-            if field.isSecret {
-                let typed = (secretInputs[field.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let keepSaved = (existing?.secretKeys.contains(field.key) == true)
-                    && !clearSavedSecrets.contains(field.key)
-                    && existing?.compatOptions == buildPlainOptions()
-                if !typed.isEmpty {
-                    finalSecretKeys.append(field.key)
-                    submittedSecrets[field.key] = typed
-                } else if keepSaved {
-                    finalSecretKeys.append(field.key)
-                }
-            } else {
-                let raw = (options[field.key] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !raw.isEmpty {
-                    finalOptions[field.key] = raw
-                }
-            }
-        }
-
-        item.compatOptions = finalOptions
-        item.secretKeys = finalSecretKeys.sorted()
-
-        let existingIDs = Set(host.agentLibrary.catalog.servers.map(\.id))
-        let request = VPLibraryRequest.with {
-            $0.id = item.id
-            $0.server = item
-            $0.secrets = submittedSecrets
-        }
         Task {
-            if await host.agentLibrary.save(host, .mcpPut, request) {
-                let savedID = item.id.isEmpty
-                    ? host.agentLibrary.catalog.servers.first(where: { !existingIDs.contains($0.id) })?.id
-                    : item.id
-                dismiss()
-                onSaved?(savedID)
-            } else {
-                problem = host.agentLibrary.error
+            guard await library.save(host, .mcpPut, request) else {
+                problem = library.error
+                return
             }
-        }
-    }
-
-    private func buildPlainOptions() -> [String: String] {
-        var result: [String: String] = [:]
-        for field in visibleFields where !field.isSecret {
-            let raw = (options[field.key] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !raw.isEmpty { result[field.key] = raw }
-        }
-        return result
-    }
-
-    private var titleKey: LocalizedStringKey {
-        switch entry.compatID {
-        case "context7": "mcp.catalog.context7.title"
-        case "figma": "mcp.catalog.figma.title"
-        default: "mcp.catalog.unknown.title"
-        }
-    }
-
-    private var summaryKey: LocalizedStringKey {
-        switch entry.compatID {
-        case "context7": "mcp.catalog.context7.summary"
-        case "figma": "mcp.catalog.figma.summary"
-        default: "mcp.catalog.unknown.summary"
+            draft.secrets.removeAll()
+            if editing { dismiss() }
+            if let saved = library.catalog.servers.first(where: {
+                $0.compatID == request.server.compatID && $0.name == request.server.name
+            }) {
+                onSaved(saved.id)
+            }
         }
     }
 
     private var hintKey: LocalizedStringKey {
         if entry.compatID == "figma" {
-            return (options["mode"] ?? "api") == "desktop"
-                ? "mcp.catalog.figma.desktop_hint"
-                : "mcp.catalog.figma.api_hint"
+            return draft.options["mode"] == "desktop" ? "mcp.catalog.figma.desktop_hint" : "mcp.catalog.figma.api_hint"
         }
-        if entry.compatID == "context7" {
-            return "mcp.catalog.context7.hint"
-        }
+        if entry.compatID == "context7" { return "mcp.catalog.context7.hint" }
         return "library.secrets"
     }
 
@@ -276,10 +249,6 @@ struct MCPCompatSetupSheet: View {
         case "endpoint": "mcp.catalog.field.figma_endpoint"
         default: "library.field"
         }
-    }
-
-    private func fieldPlaceholderKey(_ field: VPMcpCatalogField) -> String {
-        field.required ? String(localized: "mcp.catalog.secret_required") : String(localized: "mcp.catalog.secret_optional")
     }
 
     private func choiceLabelKey(fieldKey: String, choice: String) -> LocalizedStringKey {

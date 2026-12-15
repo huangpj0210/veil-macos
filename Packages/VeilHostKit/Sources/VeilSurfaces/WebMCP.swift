@@ -55,8 +55,8 @@ extension BrowserService {
         if mcpPolicy == .deny {
             throw StepFailure("site_not_allowed", ["reason": "webmcp_disabled"])
         }
-        let space = try await acquire(thread, deadline: .now + .milliseconds(timeoutMs))
-        guard let main = live.driver.mainFrame else { throw StepFailure("page_unresponsive") }
+        let space = try await acquire(thread, page: record.id, deadline: .now + .milliseconds(timeoutMs))
+        guard let main = await committedMainFrame(live) else { throw StepFailure("page_unresponsive") }
         let currentDocKey = "\(main.id):\(main.loader)"
 
         guard let cached = live.state.withLock({ $0.webMcpTools }), cached.documentKey == currentDocKey else {
@@ -124,7 +124,7 @@ extension BrowserService {
     }
 
     func fetchWebMCPTools(live: LivePage) async throws -> (documentKey: String, tools: [WebMCPToolInfo]) {
-        guard let main = live.driver.mainFrame else { throw StepFailure("page_unresponsive") }
+        guard let main = await committedMainFrame(live) else { throw StepFailure("page_unresponsive") }
         let docKey = "\(main.id):\(main.loader)"
         let expr = """
         (async () => {

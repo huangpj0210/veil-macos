@@ -80,13 +80,14 @@ import Testing
         #expect(deck.beginBrowserOpen(inTabID: tabID, url: "https://example.com") == true)
         #expect(deck.tabs.count == 1)
         #expect(deck.tabs[0].id == tabID)
-        #expect(deck.tabs[0].content == .browserOpening(url: "https://example.com"))
+        #expect(deck.tabs[0].content == .browserOpening(url: "https://example.com", incognito: false))
+        #expect(deck.tabs[0].isOpeningIncognito == false)
         #expect(deck.activeTabID == tabID)
 
         // Concurrent poll while open is in flight defers appending surf_1 as a second tab.
         deck.syncBrowserPages(surfaceIDs: ["surf_1"], pendingOpenSurfaces: [], closingSurfaces: [], deferNewSurfaces: true)
         #expect(deck.tabs.count == 1)
-        #expect(deck.tabs[0].content == .browserOpening(url: "https://example.com"))
+        #expect(deck.tabs[0].content == .browserOpening(url: "https://example.com", incognito: false))
 
         #expect(deck.completeBrowserOpen(inTabID: tabID, surfaceID: "surf_1") == true)
         #expect(deck.tabs.count == 1)
@@ -123,6 +124,17 @@ import Testing
         #expect(deck.tabs[0].id == tabID)
         #expect(deck.tabs[0].isNewTab == true)
         #expect(deck.activeTabID == tabID)
+    }
+
+    @Test func beginBrowserOpenTracksIncognitoFlag() {
+        var deck = InspectorTabDeck()
+        let tabID = deck.activeTabID
+        #expect(deck.beginBrowserOpen(inTabID: tabID, url: "about:blank", incognito: true) == true)
+        #expect(deck.tabs[0].content == .browserOpening(url: "about:blank", incognito: true))
+        #expect(deck.tabs[0].isOpeningIncognito == true)
+        #expect(deck.completeBrowserOpen(inTabID: tabID, surfaceID: "surf_incog") == true)
+        #expect(deck.tabs[0].content == .browser(surfaceID: "surf_incog"))
+        #expect(deck.tabs[0].isOpeningIncognito == false)
     }
 
     @Test func closeTabBehavior() {

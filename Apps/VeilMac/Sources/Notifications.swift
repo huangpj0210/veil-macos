@@ -12,6 +12,8 @@ import VeilUI
 @MainActor
 final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     enum Category {
+        static let gate = "com.veildawn.veil.pipeline"
+        static let finalGate = "com.veildawn.veil.pipeline.final"
         static let approval = "com.veildawn.veil.approval"
         static let question = "com.veildawn.veil.question"
         /// High-risk or complex requests: shown in full in the app only.
@@ -20,6 +22,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     enum Action {
+        static let cancelRun = "cancel_run"
         static let approve = "approve"
         static let decline = "decline"
         static let declineWithNote = "decline_note"
@@ -114,14 +117,26 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     static func identifier(_ requestID: String) -> String { "request.\(requestID)" }
 
+    /// A team chat is named by the member whose turn it is, and the group (MA-50).
+    private func chatTitle(_ thread: VPThreadSummary, request: VPRuntimeRequest? = nil) -> String? {
+        guard let host, TeamPlan.isChat(thread) else { return nil }
+        let worker = request.flatMap { TeamPlan.requestingTaskMember($0, in: thread.id, threads: host.shell.threads) }
+        guard let title = TeamPlan.chatTitle(thread, member: host.team.name(ofMember: worker ?? thread.memberID),
+                                             group: host.team.chat(id: thread.id)?.title) else { return nil }
+        return title.group.map { String(localized: "team.notify.group_title \(title.member) \($0)") } ?? title.member
+    }
+
     private func post(_ request: VPRuntimeRequest, in thread: VPThreadSummary) {
         guard canPost else { return }
+        // Either subscription can deliver a forwarded approval first.
+        let chat = host?.shell.threads[request.presentThreadID].flatMap { TeamPlan.isChat($0) ? $0 : nil }
+        let presenter = chat ?? thread
         let content = UNMutableNotificationContent()
-        content.title = VeilLabels.title(thread)
+        content.title = chatTitle(presenter, request: request) ?? VeilLabels.title(presenter)
         content.subtitle = VeilLabels.requestKind(request.kind)
         content.body = request.kind == .surfaceAccess ? String(localized: "notify.request.surface_access") : AttentionRules.summary(request)
         content.sound = Self.soundEnabled ? .default : nil
-        content.threadIdentifier = thread.id
+        content.threadIdentifier = presenter.id
         var info: [String: String] = ["thread": request.presentThreadID.isEmpty ? thread.id : request.presentThreadID, "request": request.id]
         switch AttentionRules.quickAction(for: request) {
         case .approve:
@@ -140,6 +155,18 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         case .open:
             content.categoryIdentifier = Category.open
         }
+        if let explanation = VeilLabels.pipelineGate(request) {
+            content.body = explanation
+            if [.low, .medium].contains(request.risk),
+               let accept = request.options.first(where: { $0.kind == .accept }),
+               let cancel = request.options.first(where: { $0.kind == .cancel }) {
+                let revise = request.options.first { $0.kind == .decline }
+                content.categoryIdentifier = revise == nil ? Category.finalGate : Category.gate
+                info["accept"] = accept.id
+                info["decline"] = revise?.id
+                info["cancel"] = cancel.id
+            }
+        }
         content.userInfo = info
         let id = Self.identifier(request.id)
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
@@ -149,7 +176,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func postResult(_ thread: VPThreadSummary) {
         guard canPost else { return }
         let content = UNMutableNotificationContent()
-        content.title = VeilLabels.title(thread)
+        content.title = chatTitle(thread) ?? VeilLabels.title(thread)
         switch thread.status {
         case .failed, .cannotRun:
             content.body = thread.hasStatusError ? ErrorText.describe(thread.statusError) : String(localized: "notify.failed")
@@ -202,8 +229,14 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let answer = UNTextInputNotificationAction(identifier: Action.answer, title: String(localized: "notify.action.reply"), options: [],
                                                    textInputButtonTitle: String(localized: "notify.action.send"),
                                                    textInputPlaceholder: String(localized: "notify.action.answer_placeholder"))
+        let revise = UNTextInputNotificationAction(identifier: Action.declineWithNote, title: String(localized: "pipeline.revise"),
+                                                   options: [], textInputButtonTitle: String(localized: "notify.action.send"),
+                                                   textInputPlaceholder: String(localized: "notify.action.note_placeholder"))
+        let cancelRun = UNNotificationAction(identifier: Action.cancelRun, title: String(localized: "pipeline.stop"), options: [.destructive])
         let open = UNNotificationAction(identifier: Action.open, title: String(localized: "notify.action.open"), options: [.foreground])
         return [
+            UNNotificationCategory(identifier: Category.gate, actions: [approve, revise, cancelRun], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Category.finalGate, actions: [approve, cancelRun], intentIdentifiers: []),
             UNNotificationCategory(identifier: Category.approval, actions: [approve, decline, note], intentIdentifiers: []),
             UNNotificationCategory(identifier: Category.question, actions: [answer, open], intentIdentifiers: []),
             UNNotificationCategory(identifier: Category.open, actions: [open], intentIdentifiers: []),
@@ -248,7 +281,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let thread = info["thread"] ?? ""
         let request = info["request"] ?? ""
         switch action {
-        case Action.approve, Action.decline, Action.declineWithNote, Action.answer:
+        case Action.approve, Action.decline, Action.declineWithNote, Action.answer, Action.cancelRun:
             guard host.connection == .connected else {
                 pending.append((action, info, text))
                 return
@@ -257,13 +290,19 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
             break
         }
         switch action {
+        case Action.cancelRun:
+            guard let cancel = info["cancel"] else { return host.show(thread: thread) }
+            await host.respond(request: request, fromNotification: true, decision: .with {
+                $0.kind = .cancel
+                $0.optionID = cancel
+            })
         case Action.approve:
-            await host.respond(request: request, decision: .with {
+            await host.respond(request: request, fromNotification: true, decision: .with {
                 $0.kind = .accept
                 $0.optionID = info["accept"] ?? ""
             })
         case Action.decline, Action.declineWithNote:
-            await host.respond(request: request, decision: .with {
+            await host.respond(request: request, fromNotification: true, decision: .with {
                 $0.kind = switch info["declineKind"] {
                 case "cancel": .cancel
                 case "declineForSession": .declineForSession
@@ -275,7 +314,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         case Action.answer:
             let answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !answer.isEmpty else { return host.show(thread: thread) }
-            await host.respond(request: request, decision: .with {
+            await host.respond(request: request, fromNotification: true, decision: .with {
                 $0.kind = .answer
                 $0.answers = [.with {
                     $0.questionID = info["question"] ?? ""

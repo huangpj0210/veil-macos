@@ -18,7 +18,6 @@ enum DecorationFrameRate {
     static let range = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
 }
 
-#if os(macOS)
 import AppKit
 
 /// A flipped, layer-backed view for decorations: never hit-testable, lays out its own layers.
@@ -69,47 +68,6 @@ struct AnimationLayer<Layered: AnimationLayerView>: NSViewRepresentable {
     func updateNSView(_ view: Layered, context: Context) { update(view, context.environment) }
     static func dismantleNSView(_ view: Layered, coordinator: ()) { view.teardown() }
 }
-#else
-import UIKit
-
-class AnimationLayerView: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isUserInteractionEnabled = false
-        backgroundColor = .clear
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var hostLayer: CALayer { layer }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layoutLayers()
-        CATransaction.commit()
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        movedToWindow()
-    }
-
-    func layoutLayers() {}
-    func movedToWindow() {}
-    func teardown() {}
-}
-
-struct AnimationLayer<Layered: AnimationLayerView>: UIViewRepresentable {
-    let make: () -> Layered
-    let update: (Layered, EnvironmentValues) -> Void
-
-    func makeUIView(context: Context) -> Layered { make() }
-    func updateUIView(_ view: Layered, context: Context) { update(view, context.environment) }
-    static func dismantleUIView(_ view: Layered, coordinator: ()) { view.teardown() }
-}
-#endif
 
 // MARK: Shimmer
 
@@ -170,337 +128,6 @@ final class ShimmerLayerView: AnimationLayerView {
         animation.isRemovedOnCompletion = false
         animation.preferredFrameRateRange = DecorationFrameRate.range
         band.add(animation, forKey: "sweep")
-    }
-}
-
-// MARK: Agent edge glow
-
-/// The browser viewer's dynamic aura while an agent holds the page: a multi-stop
-/// conic light comet sweeping around the perimeter with a feathered inner ambient
-/// wash, accelerating while an action is actively executing (design §5.2.3).
-struct AgentEdgeGlow: View {
-    let animated: Bool
-    var acting: Bool = false
-
-    var body: some View {
-        AnimationLayer(make: { EdgeGlowLayerView() }) { view, environment in
-            view.color = VeilTheme.accent.resolve(in: environment).cgColor
-            view.acting = acting
-            view.animated = animated
-        }
-    }
-}
-
-final class EdgeGlowLayerView: AnimationLayerView {
-    static let rimWidth: CGFloat = 2.5
-    static let idlePeriod: CFTimeInterval = 4.8
-    static let actingPeriod: CFTimeInterval = 2.4
-    private static let haloSpecs: [(width: CGFloat, alpha: CGFloat)] = [
-        (5, 0.36),
-        (12, 0.16),
-        (22, 0.06),
-    ]
-    private static let gradientLocations: [NSNumber] = [
-        0.00, 0.10, 0.17, 0.22, 0.28, 0.38, 0.50, 0.64, 0.72, 0.86, 1.00,
-    ]
-
-    private let haloRing = CALayer()
-    private let haloGradient = CAGradientLayer()
-    private let haloMask = CALayer()
-    private var haloBands: [CAShapeLayer] = []
-
-    private let rimRing = CALayer()
-    private let rimGradient = CAGradientLayer()
-    private let rimBorder = CAShapeLayer()
-
-    var color = CGColor(srgbRed: 0.17, green: 0.42, blue: 0.85, alpha: 1) {
-        didSet { if color != oldValue { applyColor() } }
-    }
-
-    var acting = false {
-        didSet {
-            guard acting != oldValue else { return }
-            applyPhase(animated: animated)
-            if animated { turn(forceRestart: true) }
-        }
-    }
-
-    var animated = true {
-        didSet {
-            guard animated != oldValue else { return }
-            applyPhase(animated: false)
-            turn(forceRestart: true)
-        }
-    }
-
-    init() {
-        super.init(frame: .zero)
-        for gradient in [haloGradient, rimGradient] {
-            gradient.type = .conic
-            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-            gradient.endPoint = CGPoint(x: 1, y: 0.5)
-            gradient.locations = Self.gradientLocations
-        }
-
-        haloBands = Self.haloSpecs.map { spec in
-            let band = CAShapeLayer()
-            band.fillColor = nil
-            band.strokeColor = CGColor(gray: 0, alpha: spec.alpha)
-            band.lineWidth = spec.width
-            haloMask.addSublayer(band)
-            return band
-        }
-        haloRing.mask = haloMask
-        haloRing.addSublayer(haloGradient)
-
-        rimBorder.fillColor = nil
-        rimBorder.strokeColor = CGColor(gray: 0, alpha: 1)
-        rimBorder.lineWidth = Self.rimWidth
-        rimRing.mask = rimBorder
-        rimRing.addSublayer(rimGradient)
-
-        applyColor()
-        applyPhase(animated: false)
-        hostLayer.addSublayer(haloRing)
-        hostLayer.addSublayer(rimRing)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    private func applyColor() {
-        let dim = color.copy(alpha: 0.16) ?? color
-        let mid = color.copy(alpha: 0.58) ?? color
-        let cyan = CGColor(srgbRed: 0.20, green: 0.78, blue: 0.99, alpha: 0.96)
-        let cometHead = CGColor(srgbRed: 0.78, green: 0.95, blue: 1.00, alpha: 1.0)
-        let electricBlue = CGColor(srgbRed: 0.22, green: 0.55, blue: 0.99, alpha: 0.96)
-        let indigoTail = CGColor(srgbRed: 0.49, green: 0.43, blue: 0.98, alpha: 0.74)
-        let softWave = CGColor(srgbRed: 0.28, green: 0.69, blue: 0.98, alpha: 0.82)
-        let softIndigo = CGColor(srgbRed: 0.40, green: 0.49, blue: 0.96, alpha: 0.52)
-        let palette = [
-            dim, mid, cyan, cometHead, electricBlue, indigoTail,
-            dim, softWave, softIndigo, dim, dim,
-        ]
-        rimGradient.colors = palette
-        haloGradient.colors = palette
-    }
-
-    private func applyPhase(animated animateOpacity: Bool) {
-        let targetHalo: Float = !self.animated ? 0.30 : (acting ? 1.0 : 0.52)
-        let targetRim: Float = !self.animated ? 0.72 : (acting ? 1.0 : 0.84)
-        if animateOpacity {
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(0.28)
-            haloRing.opacity = targetHalo
-            rimRing.opacity = targetRim
-            CATransaction.commit()
-        } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            haloRing.opacity = targetHalo
-            rimRing.opacity = targetRim
-            CATransaction.commit()
-        }
-    }
-
-    override func layoutLayers() {
-        haloRing.frame = bounds
-        haloMask.frame = bounds
-        for (band, spec) in zip(haloBands, Self.haloSpecs) {
-            band.frame = bounds
-            let inset = spec.width / 2
-            let rect = bounds.insetBy(dx: inset, dy: inset)
-            band.path = rect.width > 0 && rect.height > 0 ? CGPath(rect: rect, transform: nil) : nil
-        }
-
-        rimRing.frame = bounds
-        rimBorder.frame = bounds
-        let rimInset = Self.rimWidth / 2
-        let rimRect = bounds.insetBy(dx: rimInset, dy: rimInset)
-        rimBorder.path = rimRect.width > 0 && rimRect.height > 0 ? CGPath(rect: rimRect, transform: nil) : nil
-
-        // A square over the diagonal, so turning it never uncovers a corner.
-        let side = ceil(hypot(bounds.width, bounds.height))
-        let square = CGRect(x: 0, y: 0, width: side, height: side)
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        haloGradient.bounds = square
-        haloGradient.position = center
-        rimGradient.bounds = square
-        rimGradient.position = center
-
-        if window != nil, animated, rimGradient.animation(forKey: "turn") == nil {
-            turn(forceRestart: false)
-        }
-    }
-
-    override func movedToWindow() {
-        if window != nil {
-            turn(forceRestart: false)
-        }
-    }
-
-    private func currentRotationAngle() -> Double {
-        let raw = (rimGradient.presentation() ?? rimGradient).value(forKeyPath: "transform.rotation.z") as? Double ?? 0
-        let twoPi = 2 * Double.pi
-        let wrapped = raw.truncatingRemainder(dividingBy: twoPi)
-        return wrapped < 0 ? wrapped + twoPi : wrapped
-    }
-
-    private func turn(forceRestart: Bool) {
-        guard animated else {
-            rimGradient.removeAnimation(forKey: "turn")
-            haloGradient.removeAnimation(forKey: "turn")
-            return
-        }
-        if !forceRestart, rimGradient.animation(forKey: "turn") != nil { return }
-        let startAngle = forceRestart ? currentRotationAngle() : 0
-        let period = acting ? Self.actingPeriod : Self.idlePeriod
-        for target in [rimGradient, haloGradient] {
-            let animation = CABasicAnimation(keyPath: "transform.rotation.z")
-            animation.fromValue = startAngle
-            animation.toValue = startAngle + 2 * Double.pi
-            animation.duration = period
-            animation.repeatCount = .infinity
-            animation.timingFunction = CAMediaTimingFunction(name: .linear)
-            animation.isRemovedOnCompletion = false
-            animation.preferredFrameRateRange = DecorationFrameRate.range
-            target.add(animation, forKey: "turn")
-        }
-    }
-}
-
-// MARK: Agent action ripple
-
-/// One-shot multi-ring shockwave burst played on the GPU at each agent click,
-/// scroll or tap target (design §5.2.3, §5.2.4, §5.2.7).
-struct AgentActionPulse: View {
-    let triggerID: Int
-    let reduceMotion: Bool
-
-    var body: some View {
-        AnimationLayer(make: { ActionPulseLayerView() }) { view, environment in
-            view.color = VeilTheme.accent.resolve(in: environment).cgColor
-            view.reduceMotion = reduceMotion
-            view.trigger(id: triggerID)
-        }
-    }
-}
-
-final class ActionPulseLayerView: AnimationLayerView {
-    private static let baseRingDiameter: CGFloat = 34
-    private static let coreDiameter: CGFloat = 10
-
-    private let outerRing = CAShapeLayer()
-    private let innerRing = CAShapeLayer()
-    private let coreDot = CALayer()
-    private var lastTriggerID = 0
-
-    var reduceMotion = false
-
-    var color = CGColor(srgbRed: 0.17, green: 0.42, blue: 0.85, alpha: 1) {
-        didSet { if color != oldValue { applyColor() } }
-    }
-
-    init() {
-        super.init(frame: .zero)
-        let ringRect = CGRect(x: 0, y: 0, width: Self.baseRingDiameter, height: Self.baseRingDiameter)
-        let ringPath = CGPath(ellipseIn: ringRect, transform: nil)
-        for ring in [outerRing, innerRing] {
-            ring.bounds = ringRect
-            ring.path = ringPath
-            ring.fillColor = nil
-            ring.opacity = 0
-            hostLayer.addSublayer(ring)
-        }
-        innerRing.lineWidth = 2.2
-        outerRing.lineWidth = 1.5
-
-        coreDot.bounds = CGRect(x: 0, y: 0, width: Self.coreDiameter, height: Self.coreDiameter)
-        coreDot.cornerRadius = Self.coreDiameter / 2
-        coreDot.opacity = 0
-        hostLayer.addSublayer(coreDot)
-        applyColor()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    private func applyColor() {
-        let cyan = CGColor(srgbRed: 0.22, green: 0.75, blue: 0.99, alpha: 1)
-        innerRing.strokeColor = cyan
-        outerRing.strokeColor = color
-        coreDot.backgroundColor = cyan
-    }
-
-    override func layoutLayers() {
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        outerRing.position = center
-        innerRing.position = center
-        coreDot.position = center
-    }
-
-    func trigger(id: Int) {
-        guard id > 0, id != lastTriggerID else { return }
-        lastTriggerID = id
-        outerRing.removeAllAnimations()
-        innerRing.removeAllAnimations()
-        coreDot.removeAllAnimations()
-
-        if reduceMotion {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.85
-            fade.toValue = 0
-            fade.duration = 0.16
-            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            coreDot.add(fade, forKey: "flash")
-            return
-        }
-
-        let springOut = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
-
-        // Center impact flash
-        let coreScale = CABasicAnimation(keyPath: "transform.scale")
-        coreScale.fromValue = 0.45
-        coreScale.toValue = 1.3
-        let coreFade = CABasicAnimation(keyPath: "opacity")
-        coreFade.fromValue = 0.95
-        coreFade.toValue = 0
-        let coreGroup = CAAnimationGroup()
-        coreGroup.animations = [coreScale, coreFade]
-        coreGroup.duration = 0.26
-        coreGroup.timingFunction = springOut
-        coreGroup.preferredFrameRateRange = DecorationFrameRate.range
-        coreDot.add(coreGroup, forKey: "burst")
-
-        // Primary expanding shockwave
-        let innerScale = CABasicAnimation(keyPath: "transform.scale")
-        innerScale.fromValue = 0.28
-        innerScale.toValue = 1.48
-        let innerFade = CABasicAnimation(keyPath: "opacity")
-        innerFade.fromValue = 0.95
-        innerFade.toValue = 0
-        let innerWidth = CABasicAnimation(keyPath: "lineWidth")
-        innerWidth.fromValue = 2.4
-        innerWidth.toValue = 0.9
-        let innerGroup = CAAnimationGroup()
-        innerGroup.animations = [innerScale, innerFade, innerWidth]
-        innerGroup.duration = 0.44
-        innerGroup.timingFunction = springOut
-        innerGroup.preferredFrameRateRange = DecorationFrameRate.range
-        innerRing.add(innerGroup, forKey: "burst")
-
-        // Secondary trailing halo wave
-        let outerScale = CABasicAnimation(keyPath: "transform.scale")
-        outerScale.fromValue = 0.34
-        outerScale.toValue = 2.08
-        let outerFade = CABasicAnimation(keyPath: "opacity")
-        outerFade.fromValue = 0.62
-        outerFade.toValue = 0
-        let outerGroup = CAAnimationGroup()
-        outerGroup.animations = [outerScale, outerFade]
-        outerGroup.beginTime = CACurrentMediaTime() + 0.07
-        outerGroup.duration = 0.52
-        outerGroup.timingFunction = springOut
-        outerGroup.preferredFrameRateRange = DecorationFrameRate.range
-        outerRing.add(outerGroup, forKey: "burst")
     }
 }
 
@@ -684,9 +311,7 @@ final class OrbLayerView: AnimationLayerView {
     private var dots: [CALayer] = []
     private var link: CADisplayLink?
     private let origin = Date()
-    #if os(macOS)
     private var occlusion: NSObjectProtocol?
-    #endif
 
     var color = CGColor(gray: 0.5, alpha: 1) {
         didSet {
@@ -735,7 +360,6 @@ final class OrbLayerView: AnimationLayerView {
     }
 
     override func movedToWindow() {
-        #if os(macOS)
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
         if let window {
@@ -744,7 +368,6 @@ final class OrbLayerView: AnimationLayerView {
                 MainActor.assumeIsolated { self?.updateLink() }
             }
         }
-        #endif
         updateLink()
         render()
     }
@@ -752,19 +375,13 @@ final class OrbLayerView: AnimationLayerView {
     override func teardown() {
         link?.invalidate()
         link = nil
-        #if os(macOS)
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
-        #endif
     }
 
     private var shouldAnimate: Bool {
         guard let window, !reduceMotion else { return false }
-        #if os(macOS)
         return window.occlusionState.contains(.visible)
-        #else
-        return true
-        #endif
     }
 
     private func updateLink() {
@@ -775,11 +392,7 @@ final class OrbLayerView: AnimationLayerView {
             return
         }
         guard link == nil else { return }
-        #if os(macOS)
         let created = displayLink(target: self, selector: #selector(tick))
-        #else
-        let created = CADisplayLink(target: self, selector: #selector(tick))
-        #endif
         created.preferredFrameRateRange = DecorationFrameRate.range
         created.add(to: .main, forMode: .common)
         link = created

@@ -282,7 +282,23 @@ extension PageScript {
     return m ? m[1] : '';
   }
 
-  function inspectPoint(x, y, includeNonInteractable) {
+  // Read build metadata only for an explicit pick in the Mac viewer.
+  function developmentLocation(element) {
+    if (!/^https?:$/.test(location.protocol) ||
+        !/^(?:([a-z0-9-]+\.)*localhost|127\.\d+\.\d+\.\d+|\[::1\]|0\.0\.0\.0)$/i.test(location.hostname)) return null;
+    for (let n = element, depth = 0; n && depth < 32; n = parentOf(n), depth++) {
+      const file = n.getAttribute('data-astro-source-file');
+      const line = n.getAttribute('data-astro-source-loc');
+      const vue = n.getAttribute('data-v-inspector');
+      const insp = n.getAttribute('data-insp-path');
+      if (file && file.length <= 1024 && (!line || line.length <= 24)) return line ? file + ':' + line : file;
+      if (vue && vue.length <= 1024) return vue;
+      if (insp && insp.length <= 1024) return insp.replace(/(:\d+:\d+):[a-z][\w.-]*$/i, '$1');
+    }
+    return null;
+  }
+
+  function inspectPoint(x, y, includeNonInteractable, includeSource = false) {
     let stack = document.elementsFromPoint(x, y) || [];
     if (stack.length) {
       let top = stack[0];
@@ -325,6 +341,7 @@ extension PageScript {
         interactable,
         candidates
       };
+      if (includeSource && !items.length) item.sourceMarker = developmentLocation(el);
       if (el.tagName === 'IFRAME') {
         item.isIframe = true;
         item.iframeSrc = el.src || '';

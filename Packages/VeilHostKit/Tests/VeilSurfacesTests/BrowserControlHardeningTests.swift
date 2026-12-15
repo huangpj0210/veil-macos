@@ -6,6 +6,51 @@ import Testing
 @testable import VeilSystem
 
 @Suite(.serialized) struct BrowserControlHardeningTests {
+    @Test func evaluationCannotUseAControlGrantFromBeforeTakeover() async throws {
+        let harness = try await Harness(app: Kernel.appPath ?? "/unused", runtimeMode: .fullAccess)
+        let service = harness.service
+        let thread = harness.thread
+        let grant = try await service.acquire(thread, deadline: .now + .seconds(1))
+        try await service.control(thread: thread, action: "takeover", activePage: nil)
+        await #expect(throws: BrowserService.Refusal.self) {
+            try await service.checkEvaluationControl(thread, epoch: grant.epoch)
+        }
+        try await service.control(thread: thread, action: "return", activePage: nil)
+        let next = try await service.acquire(thread, deadline: .now + .seconds(1))
+        #expect(next.epoch != grant.epoch)
+        await #expect(throws: BrowserService.Refusal.self) {
+            try await service.checkEvaluationControl(thread, epoch: grant.epoch)
+        }
+        try await service.checkEvaluationControl(thread, epoch: next.epoch)
+        await harness.shutdown()
+    }
+
+    @Test func delayedHandbackCannotRevokeLaterGrant() async throws {
+        let harness = try await Harness(app: Kernel.appPath ?? "/unused", runtimeMode: .fullAccess)
+        defer { Task { await harness.shutdown() } }
+        let thread = harness.thread
+        let service = harness.service
+        try await service.control(thread: thread, action: "takeover", activePage: nil)
+        try await service.control(thread: thread, action: "return", activePage: nil)
+        let handback = try #require(await harness.processor.read { $0.browserSpaces[thread] })
+        let current = try await service.acquire(thread, deadline: .now + .seconds(1))
+        // Simulate the subscription catching up after acquire completed.
+        service.state.withLock { $0.spaces[thread] = current }
+        await service.react(.browserSpace(handback), seq: 1)
+        try await service.checkEvaluationControl(thread, epoch: current.epoch)
+        try await service.control(thread: thread, action: "takeover", activePage: nil)
+        await #expect(throws: BrowserService.Refusal.self) {
+            try await service.checkEvaluationControl(thread, epoch: current.epoch)
+        }
+    }
+
+    @Test func revokedEvaluationIsNeverTransmitted() async {
+        let channel = DevToolsChannel(page: 1) { _ in Issue.record("revoked operation reached the kernel") }
+        await #expect(throws: CDPError.closed) {
+            _ = try await channel.call("Runtime.evaluate", [:], timeout: .seconds(1)) { _ in false }
+        }
+    }
+
     @Test func invalidArgumentsDoNotCrashHost() async throws {
         guard let app = Kernel.appPath else { return }
         let fixture = try Fixture()
@@ -77,9 +122,9 @@ import Testing
         })
 
         // Release agent control via takeover + return so the space is idle (.none).
-        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil, device: nil)
-        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil, device: nil)
-        _ = try await harness.processor.submit(.browser(.humanInput(page: surfaceID, device: nil)))
+        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil)
+        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil)
+        _ = try await harness.processor.submit(.browser(.humanInput(page: surfaceID)))
 
         let idler = Task {
             try? await Task.sleep(for: .milliseconds(150))
@@ -113,7 +158,7 @@ import Testing
             ])
         }
         try await Task.sleep(for: .milliseconds(200))
-        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil)
         let result = await acting.value
         let elapsed = ContinuousClock.now - started
 
@@ -262,14 +307,14 @@ import Testing
         ]
 
         // 1. Explicit takeover
-        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil)
         for (name, args) in calls {
             assertControlTakenClean(await harness.call(name, args), tool: "takeover/\(name)")
         }
         assertControlTakenClean(await harness.call("veil_browser_handoff", ["note": "need login"]), tool: "takeover/handoff")
 
         // 2. Return control, then enter explicit handoff and verify the same guarantee.
-        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "return", activePage: nil)
         let handoff = await harness.call("veil_browser_handoff", ["note": "Please sign in"])
         #expect(handoff.isError == false)
         for (name, args) in calls {
@@ -288,5 +333,32 @@ import Testing
             #expect(result.isError == true, "Expected \(url) to be rejected")
         }
         await harness.shutdown()
+    }
+
+    @Test func authRequiredAndCertificateErrorTriggerAutomaticHandoffDuringAgentControl() async throws {
+        let harness = try await Harness(app: Kernel.appPath ?? "/unused", runtimeMode: .fullAccess)
+        defer { Task { await harness.shutdown() } }
+        let thread = harness.thread
+        let service = harness.service
+        _ = try await service.acquire(thread, deadline: .now + .seconds(1))
+
+        let stamp = ProcessStamp(pid: getpid(), startSeconds: 1, startMicros: 0)
+        let channel = DevToolsChannel(page: 1) { _ in }
+        let page = LivePage(surface: SurfaceID("srf_auth1"), kernelPage: 1, threadID: thread, incognito: false,
+                            driver: PageDriver(page: 1, channel: channel), kernelStamp: stamp)
+
+        await service.automaticHandoff(page: page, reason: "signin", note: "auth.example.com")
+        let space = try #require(await harness.processor.read { $0.browserSpaces[thread] })
+        #expect(space.controller == .human(hold: .handoff))
+        let reqID = try #require(space.handoffRequestID)
+        let req = try #require(await harness.processor.read { $0.requests[reqID] })
+        #expect(req.status == .open)
+        #expect(req.kind == .browserHandoff)
+
+        // When human already controls the space, a subsequent certificate error must not overwrite control.
+        let beforeRequests = await harness.processor.read { $0.requests.count }
+        await service.automaticHandoff(page: page, reason: "confirmation", note: "expired.example.com")
+        let afterRequests = await harness.processor.read { $0.requests.count }
+        #expect(beforeRequests == afterRequests)
     }
 }

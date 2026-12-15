@@ -355,6 +355,10 @@ struct CodexChildren: Sendable {
         }
         guard entry.child.status == .inProgress else { return nil }
         switch method {
+        case "thread/tokenUsage/updated":
+            guard let total = params["tokenUsage"]?["total"]?["totalTokens"]?.tokenCount,
+                  total != entry.child.info.reportedTokens else { return nil }
+            entry.child.info.reportedTokens = total
         case "item/agentMessage/delta":
             guard let delta = params["delta"]?.string else { return nil }
             entry.child.append(delta)
@@ -416,12 +420,15 @@ struct AgentTools: Sendable {
             let knownID = frame["tool_use_id"]?.string ?? task.flatMap { taskCalls[$0] }
             if let knownID, var child = children[knownID], child.status == .inProgress {
                 if let task { taskCalls[task] = knownID }
+                if let total = frame["usage"]?["total_tokens"]?.tokenCount {
+                    child.info.reportedTokens = total
+                }
+                if let count = frame["usage"]?["tool_uses"]?.int {
+                    child.info.toolCount = max(child.info.toolCount, UInt32(clamping: count))
+                }
                 switch frame["subtype"]?.string {
                 case "task_started", "task_progress":
                     child.activity(frame["description"]?.string ?? frame["last_tool_name"]?.string)
-                    if let count = frame["usage"]?["tool_uses"]?.int {
-                        child.info.toolCount = max(child.info.toolCount, UInt32(clamping: count))
-                    }
                 case "task_notification":
                     let status: ItemStatus
                     switch frame["status"]?.string {

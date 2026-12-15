@@ -127,6 +127,7 @@ public final class BrowserVideoRecorder: @unchecked Sendable {
     private struct SharedState {
         var closed = false
         var aborted = false
+        var finishing = false
         var frameCount = 0
         var truncated: String?
     }
@@ -154,6 +155,7 @@ public final class BrowserVideoRecorder: @unchecked Sendable {
     private var lastFrame: CVPixelBuffer?
     private var truncatedReason: String?
     private var writerError: String?
+    private var finishStarted = false
 
     public init(outputURL: URL, options: BrowserVideoOptions = BrowserVideoOptions()) throws {
         self.outputURL = outputURL
@@ -173,36 +175,51 @@ public final class BrowserVideoRecorder: @unchecked Sendable {
     }
 
     public func append(_ frame: KernelVideoFrame) {
-        let shouldEnqueue = lock.withLock { !$0.closed && !$0.aborted && $0.truncated == nil }
-        guard shouldEnqueue else { return }
-        queue.async { [weak self] in
-            self?.processFrame(frame)
+        // Check-and-enqueue atomically under the lock: finish()/abort() flip their flags under
+        // the same lock before enqueuing teardown, so a frame block can never be ordered after
+        // the teardown it must not outlive. queue.async is non-blocking, so this cannot deadlock.
+        lock.withLock { state in
+            guard !state.closed && !state.aborted && state.truncated == nil else { return }
+            queue.async { [weak self] in
+                self?.processFrame(frame)
+            }
         }
     }
 
     public func abort() {
-        let alreadyAborted = lock.withLock { state -> Bool in
-            if state.aborted { return true }
+        let shouldTeardown = lock.withLock { state -> Bool in
+            if state.aborted { return false }
             state.aborted = true
             state.closed = true
-            return false
+            // Once finish() has started it owns the output file through the asynchronous
+            // finishWriting finalization; tearing down here would delete the file under it.
+            // finish()'s own error paths remove the file when finalization fails.
+            return !state.finishing
         }
-        guard !alreadyAborted else { return }
-        queue.async { [outputURL, weak self] in
-            self?.tearDownMedia(cancelWriter: true)
+        guard shouldTeardown else { return }
+        // Takeover drops the service's last reference immediately. Keep the
+        // writer alive until cancellation also removes its private staging file.
+        queue.async { [self] in
+            tearDownMedia(cancelWriter: true)
             try? FileManager.default.removeItem(at: outputURL)
         }
     }
 
     public func finish(endUptimeMicros: Int64? = nil) async throws -> BrowserVideoResult {
-        let aborted = lock.withLock { state -> Bool in
-            state.closed = true
-            return state.aborted
+        let preflight = lock.withLock { state -> (aborted: Bool, alreadyFinishing: Bool) in
+            let already = state.finishing
+            if !already {
+                state.finishing = true
+                state.closed = true
+            }
+            return (state.aborted, already)
         }
-        if aborted { throw BrowserVideoError.aborted }
+        if preflight.alreadyFinishing { throw BrowserVideoError.writerFailed("finish already in progress") }
+        if preflight.aborted { throw BrowserVideoError.aborted }
 
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
+                finishStarted = true
                 if lock.withLock({ $0.aborted }) {
                     tearDownMedia(cancelWriter: true)
                     try? FileManager.default.removeItem(at: outputURL)
@@ -280,7 +297,10 @@ public final class BrowserVideoRecorder: @unchecked Sendable {
     // MARK: - Queue-confined pipeline
 
     private func processFrame(_ frame: KernelVideoFrame) {
-        guard !lock.withLock({ $0.aborted }), truncatedReason == nil, writerError == nil else { return }
+        // `finishStarted` is queue-confined, so it discriminates by queue order: frame blocks
+        // enqueued before finish()'s teardown still process, while any late frame ordered
+        // after it must not lazily recreate the writer for the finalized output file.
+        guard !finishStarted, !lock.withLock({ $0.aborted }), truncatedReason == nil, writerError == nil else { return }
 
         if frame.isConfig {
             if let description = parseFormatDescription(frame.payload) {

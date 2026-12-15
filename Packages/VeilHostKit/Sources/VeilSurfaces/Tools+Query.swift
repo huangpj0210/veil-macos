@@ -102,7 +102,7 @@ extension BrowserService {
 
         let (record, live) = try await target(thread, arguments)
         let startEpoch = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
-        guard let main = live.driver.mainFrame else { throw StepFailure("page_unresponsive") }
+        guard let main = await committedMainFrame(live) else { throw StepFailure("page_unresponsive") }
         let extracted = try await live.driver.helper("extractReadableContent", frame: main.id, [JSON(maxChars), JSON(format)])
 
         try await assertAgentMayReturn(thread)

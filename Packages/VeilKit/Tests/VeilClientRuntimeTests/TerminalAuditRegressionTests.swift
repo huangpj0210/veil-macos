@@ -146,7 +146,7 @@ import VeilTransport
         let huge = Data(repeating: 0x41, count: FrameCodec.defaultMaxFrameBytes + 4096)
         client.send(input: sid, VPTerminalInput.with { $0.data = huge })
 
-        let _: VPEmpty = try await client.call(.hostInfo, VPEmpty(), as: VPEmpty.self)
+        let _: VPHostInfo = try await client.call(.hostInfo, VPEmpty(), as: VPHostInfo.self)
         #expect(!client.isClosed)
     }
 }

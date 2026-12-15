@@ -30,9 +30,12 @@ public struct SidebarPlan: Sendable, Equatable {
 
     public init() {}
 
-    public init(threads: [VPThreadSummary], projects: [VPProject], query: String, filter: SidebarFilter, expandedProjects: Set<String>, title: (VPThreadSummary) -> String = { $0.title }) {
+    public init(threads: [VPThreadSummary], projects: [VPProject], query: String, filter: SidebarFilter, expandedProjects: Set<String>, searchMatches: Set<String> = [], title: (VPThreadSummary) -> String = { $0.title }) {
         let needle = query.trimmingCharacters(in: .whitespaces)
+        // Team chats have a page of their own (MA-50).
         visible = threads
+            .filter { !TeamPlan.isChat($0) }
+            .filter { $0.pipelineTemplate.isEmpty && !$0.roleID.isEmpty && !$0.parentThreadID.isEmpty ? !needle.isEmpty || filter != .all || $0.pinned : true }
             .filter { thread in
                 switch filter {
                 case .all: true
@@ -40,7 +43,7 @@ public struct SidebarPlan: Sendable, Equatable {
                 case .running: [.starting, .running, .queued, .preparing, .waitingApproval, .waitingAnswer].contains(thread.status)
                 }
             }
-            .filter { needle.isEmpty || title($0).localizedCaseInsensitiveContains(needle) || $0.branch.localizedCaseInsensitiveContains(needle) }
+            .filter { needle.isEmpty || searchMatches.contains($0.id) || title($0).localizedCaseInsensitiveContains(needle) || $0.branch.localizedCaseInsensitiveContains(needle) }
             .sorted { ($0.pinned ? 1 : 0, $0.updatedAtMs, $0.id) > ($1.pinned ? 1 : 0, $1.updatedAtMs, $1.id) }
 
         waiting = visible.filter { $0.group == .needsYou || ($0.pinned && $0.pendingRequests > 0) }

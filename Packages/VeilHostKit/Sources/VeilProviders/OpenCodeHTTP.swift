@@ -26,7 +26,12 @@ struct OpenCodeHTTPError: Error, Sendable {
 struct OpenCodeSSEParser: Sendable {
     private var lineBuffer = Data()
     private var dataLines: [String] = []
+    private var dataBytes = 0
+    private var eventOverflowed = false
     private static let maxLineBytes = 16 << 20
+    /// Total bytes one logical SSE event may accumulate across its `data:` lines;
+    /// the per-line cap alone cannot stop an endless stream of data lines.
+    private static let maxEventBytes = 16 << 20
 
     mutating func feed(_ byte: UInt8) -> String? {
         if byte == 0x0A {
@@ -34,6 +39,10 @@ struct OpenCodeSSEParser: Sendable {
         }
         if lineBuffer.count < Self.maxLineBytes {
             lineBuffer.append(byte)
+        } else if !eventOverflowed {
+            // Keep a nonempty buffer until the actual line ending. A truncated
+            // line is neither a complete payload nor an event boundary.
+            discardEvent()
         }
         return nil
     }
@@ -58,7 +67,26 @@ struct OpenCodeSSEParser: Sendable {
             dataLines.removeAll()
             if !payload.isEmpty { events.append(payload) }
         }
+        dataBytes = 0
+        eventOverflowed = false
         return events
+    }
+
+    private mutating func discardEvent() {
+        dataLines.removeAll()
+        dataBytes = 0
+        eventOverflowed = true
+    }
+
+    private mutating func appendDataLine(_ value: String) {
+        guard !eventOverflowed else { return }
+        dataBytes += value.utf8.count + 1
+        if dataBytes > Self.maxEventBytes {
+            // Drop the poisoned event entirely; accumulation resumes at the next one.
+            discardEvent()
+            return
+        }
+        dataLines.append(value)
     }
 
     private mutating func consumeLine() -> String? {
@@ -66,6 +94,10 @@ struct OpenCodeSSEParser: Sendable {
         let line = String(decoding: lineBuffer, as: UTF8.self)
         lineBuffer.removeAll(keepingCapacity: true)
         if line.isEmpty {
+            defer {
+                dataBytes = 0
+                eventOverflowed = false
+            }
             guard !dataLines.isEmpty else { return nil }
             let payload = dataLines.joined(separator: "\n")
             dataLines.removeAll(keepingCapacity: true)
@@ -75,9 +107,9 @@ struct OpenCodeSSEParser: Sendable {
         if line.hasPrefix("data:") {
             var value = line.dropFirst(5)
             if value.first == " " { value = value.dropFirst() }
-            dataLines.append(String(value))
+            appendDataLine(String(value))
         } else if line == "data" {
-            dataLines.append("")
+            appendDataLine("")
         }
         return nil
     }
@@ -92,6 +124,8 @@ struct OpenCodeClient: Sendable {
 
     private static let httpSession: URLSession = makeLoopbackSession(requestTimeout: 30, resourceTimeout: 120)
     private static let sseSession: URLSession = makeLoopbackSession(requestTimeout: 3600, resourceTimeout: 86_400 * 7)
+    /// Events repaired or dropped across this host's OpenCode servers.
+    static let eventHealth = FrameHealth(driver: "opencode")
 
     private static func makeLoopbackSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -185,6 +219,8 @@ struct OpenCodeClient: Sendable {
         if data.isEmpty { return .null }
         let trimmed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return .null }
+        // A message list can carry text the server cut mid-character.
+        if let parsed = LenientJSON.parse(data) { return parsed.value }
         return try JSONValue.parse(data)
     }
 
@@ -231,7 +267,7 @@ struct OpenCodeClient: Sendable {
     private static func emitParsedSSE(_ raw: String, trace: ProtocolTrace?,
                                       continuation: AsyncThrowingStream<JSONValue, Error>.Continuation) {
         let data = Data(raw.utf8)
-        guard let value = try? JSONValue.parse(data) else { return }
+        guard let value = eventHealth.parse(data) else { return }
         if let trace, value["type"]?.string != "message.part.delta" {
             trace.record(direction: "in", data)
         }
@@ -394,11 +430,17 @@ final class OpenCodeServerProcess: Sendable {
 
         guard case let .success(url) = startupResult else {
             await process.terminate(grace: .milliseconds(500))
+            // A server that never came up says why on stderr.
+            await stderrBuffer.settle()
             stdoutTask.cancel()
             stderrTask.cancel()
             exitReporter.report()
+            if case let .failure(error) = startupResult, let failure = error as? ProviderFailure {
+                throw ProviderFailure(ProcessDiagnostics.attach(stderrBuffer, to: failure.error))
+            }
             if case let .failure(error) = startupResult { throw error }
-            throw ProviderFailure(VPErrorCode.providerProcessExited, ["driver": "opencode", "reason": "startup"])
+            throw ProviderFailure(ProcessDiagnostics.attach(stderrBuffer, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": "opencode", "reason": "startup"])))
         }
 
         do {

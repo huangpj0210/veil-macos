@@ -181,7 +181,7 @@ import VeilSystem
         #expect(started.isError == false, "\(started.json)")
         try await Task.sleep(for: .milliseconds(200))
 
-        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil, device: nil)
+        try await harness.service.control(thread: harness.thread, action: "takeover", activePage: nil)
         try await Task.sleep(for: .milliseconds(100))
 
         let stopped = await harness.call("veil_browser_record", ["action": "stop"])

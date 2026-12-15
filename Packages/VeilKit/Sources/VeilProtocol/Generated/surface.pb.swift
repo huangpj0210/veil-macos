@@ -486,6 +486,16 @@ public nonisolated struct VPBrowserPage: @unchecked Sendable {
     set {_uniqueStorage()._recordingStartedAtMs = newValue}
   }
 
+  public var incognito: Bool {
+    get {_storage._incognito}
+    set {_uniqueStorage()._incognito = newValue}
+  }
+
+  public var profile: String {
+    get {_storage._profile}
+    set {_uniqueStorage()._profile = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -501,9 +511,6 @@ public nonisolated struct VPBrowserSpace: Sendable {
   public var threadID: String = String()
 
   public var controller: VPController = .unspecified
-
-  /// Set when a person holds it.
-  public var deviceID: String = String()
 
   public var hold: VPBrowserHold = .unspecified
 
@@ -568,6 +575,8 @@ public nonisolated struct VPSurfaceListResponse: Sendable {
 
   public var userPages: [VPBrowserPage] = []
 
+  public var profiles: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -590,6 +599,10 @@ public nonisolated struct VPSurfaceOpenRequest: Sendable {
   public var height: UInt32 = 0
 
   public var scale: Double = 0
+
+  public var incognito: Bool = false
+
+  public var profile: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -690,7 +703,7 @@ public nonisolated struct VPSurfaceDialogRequest: Sendable {
   public init() {}
 }
 
-/// surface.configure: viewport size in CSS pixels, device scale, zoom level.
+/// surface.configure: viewport size in CSS pixels, device scale, zoom level, and environment emulation.
 public nonisolated struct VPSurfaceConfigureRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -705,6 +718,58 @@ public nonisolated struct VPSurfaceConfigureRequest: Sendable {
   public var scale: Double = 0
 
   public var zoom: Double = 0
+
+  public var hasZoom_p: Bool = false
+
+  public var colorScheme: String = String()
+
+  public var touchEmulation: Bool = false
+
+  public var hasTouchEmulation_p: Bool = false
+
+  public var timezoneID: String = String()
+
+  public var locale: String = String()
+
+  public var reducedMotion: Bool = false
+
+  public var hasReducedMotion_p: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// surface.find (BRW-01)
+public nonisolated struct VPSurfaceFindRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var surfaceID: String = String()
+
+  public var query: String = String()
+
+  public var forward: Bool = false
+
+  public var matchCase: Bool = false
+
+  public var findNext: Bool = false
+
+  public var stop: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// surface.profile.delete (BRW-06)
+public nonisolated struct VPSurfaceProfileDeleteRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var profile: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -861,8 +926,6 @@ public nonisolated struct VPSurfaceOverlay: Sendable {
 
   public var agentRef: String = String()
 
-  public var deviceRef: String = String()
-
   public var hold: VPBrowserHold = .unspecified
 
   public var phase: VPOverlayPhase = .unspecified
@@ -976,6 +1039,9 @@ public nonisolated struct VPSurfaceInspectPointResponse: Sendable {
   public var boxWidth: Float = 0
 
   public var boxHeight: Float = 0
+
+  /// Verified workspace-relative location supplied by a local dev server, when available.
+  public var sourceLocation: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1257,6 +1323,80 @@ public nonisolated struct VPSurfaceDataClearResponse: Sendable {
   public init() {}
 }
 
+/// surface.diagnostics (BRW-09)
+public nonisolated struct VPSurfaceDiagnosticsRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var surfaceID: String = String()
+
+  public var kind: String = String()
+
+  public var sinceSeq: UInt32 = 0
+
+  public var enableCapture: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct VPSurfaceDiagnosticEntry: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var seq: UInt32 = 0
+
+  public var kind: String = String()
+
+  public var level: String = String()
+
+  public var text: String = String()
+
+  public var method: String = String()
+
+  public var url: String = String()
+
+  public var status: Int32 = 0
+
+  public var timestampMs: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct VPSurfaceDiagnosticsResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var entries: [VPSurfaceDiagnosticEntry] = []
+
+  public var consoleCaptureEnabled: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// surface.devtools (BRW-09): human-only native Chromium DevTools window (no TCP CDP).
+public nonisolated struct VPSurfaceDevToolsWindowRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var surfaceID: String = String()
+
+  public var `open`: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 // MARK: - Code below here is support for the SwiftProtobuf runtime.
 
 fileprivate nonisolated let _protobuf_package = "veil.vp.v1"
@@ -1340,7 +1480,7 @@ nonisolated extension VPBrowserDialog: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BrowserPage"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{3}thread_id\0\u{1}label\0\u{1}origin\0\u{1}url\0\u{1}title\0\u{1}loading\0\u{3}can_go_back\0\u{3}can_go_forward\0\u{1}dialog\0\u{3}lifecycle_mark\0\u{3}viewport_override_width\0\u{3}viewport_override_height\0\u{3}viewport_override_scale\0\u{1}recording\0\u{3}recording_started_at_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{3}thread_id\0\u{1}label\0\u{1}origin\0\u{1}url\0\u{1}title\0\u{1}loading\0\u{3}can_go_back\0\u{3}can_go_forward\0\u{1}dialog\0\u{3}lifecycle_mark\0\u{3}viewport_override_width\0\u{3}viewport_override_height\0\u{3}viewport_override_scale\0\u{1}recording\0\u{3}recording_started_at_ms\0\u{1}incognito\0\u{1}profile\0")
 
   fileprivate class _StorageClass {
     var _surfaceID: String = String()
@@ -1359,6 +1499,8 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
     var _viewportOverrideScale: Double = 0
     var _recording: Bool = false
     var _recordingStartedAtMs: Int64 = 0
+    var _incognito: Bool = false
+    var _profile: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -1385,6 +1527,8 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
       _viewportOverrideScale = source._viewportOverrideScale
       _recording = source._recording
       _recordingStartedAtMs = source._recordingStartedAtMs
+      _incognito = source._incognito
+      _profile = source._profile
     }
   }
 
@@ -1419,6 +1563,8 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
         case 14: try { try decoder.decodeSingularDoubleField(value: &_storage._viewportOverrideScale) }()
         case 15: try { try decoder.decodeSingularBoolField(value: &_storage._recording) }()
         case 16: try { try decoder.decodeSingularInt64Field(value: &_storage._recordingStartedAtMs) }()
+        case 17: try { try decoder.decodeSingularBoolField(value: &_storage._incognito) }()
+        case 18: try { try decoder.decodeSingularStringField(value: &_storage._profile) }()
         default: break
         }
       }
@@ -1479,6 +1625,12 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
       if _storage._recordingStartedAtMs != 0 {
         try visitor.visitSingularInt64Field(value: _storage._recordingStartedAtMs, fieldNumber: 16)
       }
+      if _storage._incognito != false {
+        try visitor.visitSingularBoolField(value: _storage._incognito, fieldNumber: 17)
+      }
+      if !_storage._profile.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._profile, fieldNumber: 18)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -1504,6 +1656,8 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
         if _storage._viewportOverrideScale != rhs_storage._viewportOverrideScale {return false}
         if _storage._recording != rhs_storage._recording {return false}
         if _storage._recordingStartedAtMs != rhs_storage._recordingStartedAtMs {return false}
+        if _storage._incognito != rhs_storage._incognito {return false}
+        if _storage._profile != rhs_storage._profile {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -1515,7 +1669,7 @@ nonisolated extension VPBrowserPage: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension VPBrowserSpace: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BrowserSpace"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}thread_id\0\u{1}controller\0\u{3}device_id\0\u{1}hold\0\u{1}epoch\0\u{3}since_ms\0\u{1}ended\0\u{3}ended_by\0\u{3}waiting_handback\0\u{3}handoff_request_id\0\u{1}pages\0\u{3}present_requested\0\u{3}present_seq\0\u{3}present_surface_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}thread_id\0\u{1}controller\0\u{2}\u{2}hold\0\u{1}epoch\0\u{3}since_ms\0\u{1}ended\0\u{3}ended_by\0\u{3}waiting_handback\0\u{3}handoff_request_id\0\u{1}pages\0\u{3}present_requested\0\u{3}present_seq\0\u{3}present_surface_id\0\u{c}\u{3}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1525,7 +1679,6 @@ nonisolated extension VPBrowserSpace: SwiftProtobuf.Message, SwiftProtobuf._Mess
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.threadID) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.controller) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.deviceID) }()
       case 4: try { try decoder.decodeSingularEnumField(value: &self.hold) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.epoch) }()
       case 6: try { try decoder.decodeSingularInt64Field(value: &self.sinceMs) }()
@@ -1548,9 +1701,6 @@ nonisolated extension VPBrowserSpace: SwiftProtobuf.Message, SwiftProtobuf._Mess
     }
     if self.controller != .unspecified {
       try visitor.visitSingularEnumField(value: self.controller, fieldNumber: 2)
-    }
-    if !self.deviceID.isEmpty {
-      try visitor.visitSingularStringField(value: self.deviceID, fieldNumber: 3)
     }
     if self.hold != .unspecified {
       try visitor.visitSingularEnumField(value: self.hold, fieldNumber: 4)
@@ -1591,7 +1741,6 @@ nonisolated extension VPBrowserSpace: SwiftProtobuf.Message, SwiftProtobuf._Mess
   public static func ==(lhs: VPBrowserSpace, rhs: VPBrowserSpace) -> Bool {
     if lhs.threadID != rhs.threadID {return false}
     if lhs.controller != rhs.controller {return false}
-    if lhs.deviceID != rhs.deviceID {return false}
     if lhs.hold != rhs.hold {return false}
     if lhs.epoch != rhs.epoch {return false}
     if lhs.sinceMs != rhs.sinceMs {return false}
@@ -1640,7 +1789,7 @@ nonisolated extension VPSurfaceListRequest: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension VPSurfaceListResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SurfaceListResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}kernel_available\0\u{3}kernel_error\0\u{1}spaces\0\u{3}user_pages\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}kernel_available\0\u{3}kernel_error\0\u{1}spaces\0\u{3}user_pages\0\u{1}profiles\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1652,6 +1801,7 @@ nonisolated extension VPSurfaceListResponse: SwiftProtobuf.Message, SwiftProtobu
       case 2: try { try decoder.decodeSingularMessageField(value: &self._kernelError) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.spaces) }()
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.userPages) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.profiles) }()
       default: break
       }
     }
@@ -1674,6 +1824,9 @@ nonisolated extension VPSurfaceListResponse: SwiftProtobuf.Message, SwiftProtobu
     if !self.userPages.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.userPages, fieldNumber: 4)
     }
+    if !self.profiles.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.profiles, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1682,6 +1835,7 @@ nonisolated extension VPSurfaceListResponse: SwiftProtobuf.Message, SwiftProtobu
     if lhs._kernelError != rhs._kernelError {return false}
     if lhs.spaces != rhs.spaces {return false}
     if lhs.userPages != rhs.userPages {return false}
+    if lhs.profiles != rhs.profiles {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1689,7 +1843,7 @@ nonisolated extension VPSurfaceListResponse: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension VPSurfaceOpenRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SurfaceOpenRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}thread_id\0\u{1}url\0\u{1}width\0\u{1}height\0\u{1}scale\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}thread_id\0\u{1}url\0\u{1}width\0\u{1}height\0\u{1}scale\0\u{1}incognito\0\u{1}profile\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1702,6 +1856,8 @@ nonisolated extension VPSurfaceOpenRequest: SwiftProtobuf.Message, SwiftProtobuf
       case 3: try { try decoder.decodeSingularUInt32Field(value: &self.width) }()
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.height) }()
       case 5: try { try decoder.decodeSingularDoubleField(value: &self.scale) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.incognito) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.profile) }()
       default: break
       }
     }
@@ -1723,6 +1879,12 @@ nonisolated extension VPSurfaceOpenRequest: SwiftProtobuf.Message, SwiftProtobuf
     if self.scale.bitPattern != 0 {
       try visitor.visitSingularDoubleField(value: self.scale, fieldNumber: 5)
     }
+    if self.incognito != false {
+      try visitor.visitSingularBoolField(value: self.incognito, fieldNumber: 6)
+    }
+    if !self.profile.isEmpty {
+      try visitor.visitSingularStringField(value: self.profile, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1732,6 +1894,8 @@ nonisolated extension VPSurfaceOpenRequest: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.width != rhs.width {return false}
     if lhs.height != rhs.height {return false}
     if lhs.scale != rhs.scale {return false}
+    if lhs.incognito != rhs.incognito {return false}
+    if lhs.profile != rhs.profile {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1959,7 +2123,7 @@ nonisolated extension VPSurfaceDialogRequest: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension VPSurfaceConfigureRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SurfaceConfigureRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{1}width\0\u{1}height\0\u{1}scale\0\u{1}zoom\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{1}width\0\u{1}height\0\u{1}scale\0\u{1}zoom\0\u{3}has_zoom\0\u{3}color_scheme\0\u{3}touch_emulation\0\u{3}has_touch_emulation\0\u{3}timezone_id\0\u{1}locale\0\u{3}reduced_motion\0\u{3}has_reduced_motion\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1972,6 +2136,14 @@ nonisolated extension VPSurfaceConfigureRequest: SwiftProtobuf.Message, SwiftPro
       case 3: try { try decoder.decodeSingularUInt32Field(value: &self.height) }()
       case 4: try { try decoder.decodeSingularDoubleField(value: &self.scale) }()
       case 5: try { try decoder.decodeSingularDoubleField(value: &self.zoom) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.hasZoom_p) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.colorScheme) }()
+      case 8: try { try decoder.decodeSingularBoolField(value: &self.touchEmulation) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.hasTouchEmulation_p) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.timezoneID) }()
+      case 11: try { try decoder.decodeSingularStringField(value: &self.locale) }()
+      case 12: try { try decoder.decodeSingularBoolField(value: &self.reducedMotion) }()
+      case 13: try { try decoder.decodeSingularBoolField(value: &self.hasReducedMotion_p) }()
       default: break
       }
     }
@@ -1993,6 +2165,30 @@ nonisolated extension VPSurfaceConfigureRequest: SwiftProtobuf.Message, SwiftPro
     if self.zoom.bitPattern != 0 {
       try visitor.visitSingularDoubleField(value: self.zoom, fieldNumber: 5)
     }
+    if self.hasZoom_p != false {
+      try visitor.visitSingularBoolField(value: self.hasZoom_p, fieldNumber: 6)
+    }
+    if !self.colorScheme.isEmpty {
+      try visitor.visitSingularStringField(value: self.colorScheme, fieldNumber: 7)
+    }
+    if self.touchEmulation != false {
+      try visitor.visitSingularBoolField(value: self.touchEmulation, fieldNumber: 8)
+    }
+    if self.hasTouchEmulation_p != false {
+      try visitor.visitSingularBoolField(value: self.hasTouchEmulation_p, fieldNumber: 9)
+    }
+    if !self.timezoneID.isEmpty {
+      try visitor.visitSingularStringField(value: self.timezoneID, fieldNumber: 10)
+    }
+    if !self.locale.isEmpty {
+      try visitor.visitSingularStringField(value: self.locale, fieldNumber: 11)
+    }
+    if self.reducedMotion != false {
+      try visitor.visitSingularBoolField(value: self.reducedMotion, fieldNumber: 12)
+    }
+    if self.hasReducedMotion_p != false {
+      try visitor.visitSingularBoolField(value: self.hasReducedMotion_p, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2002,6 +2198,99 @@ nonisolated extension VPSurfaceConfigureRequest: SwiftProtobuf.Message, SwiftPro
     if lhs.height != rhs.height {return false}
     if lhs.scale != rhs.scale {return false}
     if lhs.zoom != rhs.zoom {return false}
+    if lhs.hasZoom_p != rhs.hasZoom_p {return false}
+    if lhs.colorScheme != rhs.colorScheme {return false}
+    if lhs.touchEmulation != rhs.touchEmulation {return false}
+    if lhs.hasTouchEmulation_p != rhs.hasTouchEmulation_p {return false}
+    if lhs.timezoneID != rhs.timezoneID {return false}
+    if lhs.locale != rhs.locale {return false}
+    if lhs.reducedMotion != rhs.reducedMotion {return false}
+    if lhs.hasReducedMotion_p != rhs.hasReducedMotion_p {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceFindRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceFindRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{1}query\0\u{1}forward\0\u{3}match_case\0\u{3}find_next\0\u{1}stop\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.surfaceID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.query) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.forward) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.matchCase) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.findNext) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.stop) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.surfaceID.isEmpty {
+      try visitor.visitSingularStringField(value: self.surfaceID, fieldNumber: 1)
+    }
+    if !self.query.isEmpty {
+      try visitor.visitSingularStringField(value: self.query, fieldNumber: 2)
+    }
+    if self.forward != false {
+      try visitor.visitSingularBoolField(value: self.forward, fieldNumber: 3)
+    }
+    if self.matchCase != false {
+      try visitor.visitSingularBoolField(value: self.matchCase, fieldNumber: 4)
+    }
+    if self.findNext != false {
+      try visitor.visitSingularBoolField(value: self.findNext, fieldNumber: 5)
+    }
+    if self.stop != false {
+      try visitor.visitSingularBoolField(value: self.stop, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceFindRequest, rhs: VPSurfaceFindRequest) -> Bool {
+    if lhs.surfaceID != rhs.surfaceID {return false}
+    if lhs.query != rhs.query {return false}
+    if lhs.forward != rhs.forward {return false}
+    if lhs.matchCase != rhs.matchCase {return false}
+    if lhs.findNext != rhs.findNext {return false}
+    if lhs.stop != rhs.stop {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceProfileDeleteRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceProfileDeleteRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}profile\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.profile) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.profile.isEmpty {
+      try visitor.visitSingularStringField(value: self.profile, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceProfileDeleteRequest, rhs: VPSurfaceProfileDeleteRequest) -> Bool {
+    if lhs.profile != rhs.profile {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2273,7 +2562,7 @@ nonisolated extension VPOverlayLabel: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension VPSurfaceOverlay: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SurfaceOverlay"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}epoch\0\u{1}controller\0\u{3}agent_ref\0\u{3}device_ref\0\u{1}hold\0\u{1}phase\0\u{2}\u{4}cursor\0\u{1}pulse\0\u{1}caption\0\u{3}move_seq\0\u{1}recording\0\u{3}recording_started_at_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}epoch\0\u{1}controller\0\u{3}agent_ref\0\u{2}\u{2}hold\0\u{1}phase\0\u{2}\u{4}cursor\0\u{1}pulse\0\u{1}caption\0\u{3}move_seq\0\u{1}recording\0\u{3}recording_started_at_ms\0\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2284,7 +2573,6 @@ nonisolated extension VPSurfaceOverlay: SwiftProtobuf.Message, SwiftProtobuf._Me
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.epoch) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.controller) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.agentRef) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.deviceRef) }()
       case 5: try { try decoder.decodeSingularEnumField(value: &self.hold) }()
       case 6: try { try decoder.decodeSingularEnumField(value: &self.phase) }()
       case 10: try {
@@ -2336,9 +2624,6 @@ nonisolated extension VPSurfaceOverlay: SwiftProtobuf.Message, SwiftProtobuf._Me
     if !self.agentRef.isEmpty {
       try visitor.visitSingularStringField(value: self.agentRef, fieldNumber: 3)
     }
-    if !self.deviceRef.isEmpty {
-      try visitor.visitSingularStringField(value: self.deviceRef, fieldNumber: 4)
-    }
     if self.hold != .unspecified {
       try visitor.visitSingularEnumField(value: self.hold, fieldNumber: 5)
     }
@@ -2375,7 +2660,6 @@ nonisolated extension VPSurfaceOverlay: SwiftProtobuf.Message, SwiftProtobuf._Me
     if lhs.epoch != rhs.epoch {return false}
     if lhs.controller != rhs.controller {return false}
     if lhs.agentRef != rhs.agentRef {return false}
-    if lhs.deviceRef != rhs.deviceRef {return false}
     if lhs.hold != rhs.hold {return false}
     if lhs.phase != rhs.phase {return false}
     if lhs.update != rhs.update {return false}
@@ -2470,7 +2754,7 @@ nonisolated extension VPSurfaceInspectPointRequest: SwiftProtobuf.Message, Swift
 
 nonisolated extension VPSurfaceInspectPointResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SurfaceInspectPointResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}role\0\u{1}name\0\u{3}tag_name\0\u{1}selector\0\u{1}candidates\0\u{3}visible_text\0\u{3}image_url\0\u{3}crop_png\0\u{3}box_x\0\u{3}box_y\0\u{3}box_width\0\u{3}box_height\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}role\0\u{1}name\0\u{3}tag_name\0\u{1}selector\0\u{1}candidates\0\u{3}visible_text\0\u{3}image_url\0\u{3}crop_png\0\u{3}box_x\0\u{3}box_y\0\u{3}box_width\0\u{3}box_height\0\u{3}source_location\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2490,6 +2774,7 @@ nonisolated extension VPSurfaceInspectPointResponse: SwiftProtobuf.Message, Swif
       case 10: try { try decoder.decodeSingularFloatField(value: &self.boxY) }()
       case 11: try { try decoder.decodeSingularFloatField(value: &self.boxWidth) }()
       case 12: try { try decoder.decodeSingularFloatField(value: &self.boxHeight) }()
+      case 13: try { try decoder.decodeSingularStringField(value: &self.sourceLocation) }()
       default: break
       }
     }
@@ -2532,6 +2817,9 @@ nonisolated extension VPSurfaceInspectPointResponse: SwiftProtobuf.Message, Swif
     if self.boxHeight.bitPattern != 0 {
       try visitor.visitSingularFloatField(value: self.boxHeight, fieldNumber: 12)
     }
+    if !self.sourceLocation.isEmpty {
+      try visitor.visitSingularStringField(value: self.sourceLocation, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2548,6 +2836,7 @@ nonisolated extension VPSurfaceInspectPointResponse: SwiftProtobuf.Message, Swif
     if lhs.boxY != rhs.boxY {return false}
     if lhs.boxWidth != rhs.boxWidth {return false}
     if lhs.boxHeight != rhs.boxHeight {return false}
+    if lhs.sourceLocation != rhs.sourceLocation {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3179,6 +3468,186 @@ nonisolated extension VPSurfaceDataClearResponse: SwiftProtobuf.Message, SwiftPr
     if lhs.removedHistory != rhs.removedHistory {return false}
     if lhs.removedDownloads != rhs.removedDownloads {return false}
     if lhs.clearedSiteData != rhs.clearedSiteData {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceDiagnosticsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceDiagnosticsRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{1}kind\0\u{3}since_seq\0\u{3}enable_capture\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.surfaceID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.sinceSeq) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.enableCapture) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.surfaceID.isEmpty {
+      try visitor.visitSingularStringField(value: self.surfaceID, fieldNumber: 1)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 2)
+    }
+    if self.sinceSeq != 0 {
+      try visitor.visitSingularUInt32Field(value: self.sinceSeq, fieldNumber: 3)
+    }
+    if self.enableCapture != false {
+      try visitor.visitSingularBoolField(value: self.enableCapture, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceDiagnosticsRequest, rhs: VPSurfaceDiagnosticsRequest) -> Bool {
+    if lhs.surfaceID != rhs.surfaceID {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.sinceSeq != rhs.sinceSeq {return false}
+    if lhs.enableCapture != rhs.enableCapture {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceDiagnosticEntry: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceDiagnosticEntry"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{1}kind\0\u{1}level\0\u{1}text\0\u{1}method\0\u{1}url\0\u{1}status\0\u{3}timestamp_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt32Field(value: &self.seq) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.level) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.method) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.url) }()
+      case 7: try { try decoder.decodeSingularInt32Field(value: &self.status) }()
+      case 8: try { try decoder.decodeSingularInt64Field(value: &self.timestampMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.seq != 0 {
+      try visitor.visitSingularUInt32Field(value: self.seq, fieldNumber: 1)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 2)
+    }
+    if !self.level.isEmpty {
+      try visitor.visitSingularStringField(value: self.level, fieldNumber: 3)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 4)
+    }
+    if !self.method.isEmpty {
+      try visitor.visitSingularStringField(value: self.method, fieldNumber: 5)
+    }
+    if !self.url.isEmpty {
+      try visitor.visitSingularStringField(value: self.url, fieldNumber: 6)
+    }
+    if self.status != 0 {
+      try visitor.visitSingularInt32Field(value: self.status, fieldNumber: 7)
+    }
+    if self.timestampMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.timestampMs, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceDiagnosticEntry, rhs: VPSurfaceDiagnosticEntry) -> Bool {
+    if lhs.seq != rhs.seq {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.level != rhs.level {return false}
+    if lhs.text != rhs.text {return false}
+    if lhs.method != rhs.method {return false}
+    if lhs.url != rhs.url {return false}
+    if lhs.status != rhs.status {return false}
+    if lhs.timestampMs != rhs.timestampMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceDiagnosticsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceDiagnosticsResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}entries\0\u{3}console_capture_enabled\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.entries) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.consoleCaptureEnabled) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.entries.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.entries, fieldNumber: 1)
+    }
+    if self.consoleCaptureEnabled != false {
+      try visitor.visitSingularBoolField(value: self.consoleCaptureEnabled, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceDiagnosticsResponse, rhs: VPSurfaceDiagnosticsResponse) -> Bool {
+    if lhs.entries != rhs.entries {return false}
+    if lhs.consoleCaptureEnabled != rhs.consoleCaptureEnabled {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPSurfaceDevToolsWindowRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SurfaceDevToolsWindowRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}surface_id\0\u{1}open\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.surfaceID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.`open`) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.surfaceID.isEmpty {
+      try visitor.visitSingularStringField(value: self.surfaceID, fieldNumber: 1)
+    }
+    if self.`open` != false {
+      try visitor.visitSingularBoolField(value: self.`open`, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPSurfaceDevToolsWindowRequest, rhs: VPSurfaceDevToolsWindowRequest) -> Bool {
+    if lhs.surfaceID != rhs.surfaceID {return false}
+    if lhs.`open` != rhs.`open` {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

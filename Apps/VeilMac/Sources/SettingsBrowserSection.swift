@@ -9,6 +9,7 @@ private enum BrowserSettingsSheet: String, Identifiable {
     case downloads
     case sitePermissions
     case addSiteRule
+    case newProfile
 
     var id: String { rawValue }
 }
@@ -26,17 +27,23 @@ struct SettingsBrowserSection: View {
 
     @AppStorage(BrowserPreferences.webLinkTargetKey) private var webLinkTargetRaw = BrowserLinkTarget.system.rawValue
     @AppStorage(BrowserPreferences.localLinkTargetKey) private var localLinkTargetRaw = BrowserLinkTarget.inApp.rawValue
+    @AppStorage(BrowserPreferences.floatAgentPagesKey) private var floatAgentPages = false
     @AppStorage(BrowserPreferences.showFullURLKey) private var showFullURL = false
     @AppStorage(BrowserPreferences.annotationScreenshotKey) private var annotationModeRaw = BrowserAnnotationScreenshotMode.always.rawValue
+    @AppStorage(BrowserPreferences.showEdgeGlowKey) private var showEdgeGlow = true
+    @AppStorage(BrowserPreferences.showAgentCursorKey) private var showAgentCursor = true
+    @AppStorage(BrowserPreferences.selectedProfileKey) private var selectedProfile = "default"
 
     @State private var lastEnabledAccess: VPSurfaceAccess = .ask
     @State private var dataSnapshot: VPSurfaceDataListResponse?
+    @State private var availableProfiles: [String] = ["default"]
     @State private var activeSheet: BrowserSettingsSheet?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             browserControlCard
             generalPreferencesCard
+            profilesCard
             browsingDataCard
             downloadsCard
             permissionsCard
@@ -223,6 +230,12 @@ struct SettingsBrowserSection: View {
 
             Divider().overlay(VeilTheme.separator)
 
+            SettingsRow("surface.window.preference", description: "surface.window.explain") {
+                Toggle("", isOn: $floatAgentPages).labelsHidden().toggleStyle(.switch)
+            }
+
+            Divider().overlay(VeilTheme.separator)
+
             SettingsRow(
                 "settings.browser.show_full_url",
                 description: "settings.browser.show_full_url.desc"
@@ -246,6 +259,103 @@ struct SettingsBrowserSection: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(width: 170, alignment: .trailing)
+            }
+
+            Divider().overlay(VeilTheme.separator)
+
+            SettingsRow(
+                "settings.browser.edge_glow",
+                description: "settings.browser.edge_glow.desc"
+            ) {
+                Toggle("", isOn: $showEdgeGlow)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            Divider().overlay(VeilTheme.separator)
+
+            SettingsRow(
+                "settings.browser.agent_cursor",
+                description: "settings.browser.agent_cursor.desc"
+            ) {
+                Toggle("", isOn: $showAgentCursor)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+        }
+    }
+
+    private var profilesCard: some View {
+        SettingsCard(
+            title: "settings.browser.profiles.title",
+            subtitle: "settings.browser.profiles.subtitle",
+            scope: .host,
+            requiresHost: true,
+            hostConnected: hostConnected,
+            loading: loading,
+            retry: retry
+        ) {
+            let allProfiles: [String] = {
+                var list = availableProfiles
+                if !selectedProfile.isEmpty, !list.contains(selectedProfile) {
+                    list.append(selectedProfile)
+                }
+                return list.isEmpty ? ["default"] : list
+            }()
+
+            SettingsRow(
+                "settings.browser.profiles.default_row",
+                description: "settings.browser.profiles.default_row.desc"
+            ) {
+                HStack(spacing: 8) {
+                    Picker("settings.browser.profiles.default_row", selection: $selectedProfile) {
+                        ForEach(allProfiles, id: \.self) { profile in
+                            Text(profile == "default"
+                                ? String(localized: "browser.profile.default")
+                                : profile
+                            )
+                            .tag(profile)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 150, alignment: .trailing)
+
+                    Button("browser.profile.new.button") {
+                        activeSheet = .newProfile
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                }
+            }
+
+            let customProfiles = allProfiles.filter { $0 != "default" }
+            if !customProfiles.isEmpty {
+                Divider().overlay(VeilTheme.separator)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(customProfiles.enumerated()), id: \.offset) { index, profile in
+                        if index > 0 {
+                            Divider().overlay(VeilTheme.separator)
+                        }
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 13))
+                                .foregroundStyle(VeilTheme.secondaryText)
+                            Text(verbatim: profile)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(VeilTheme.primaryText)
+                            Spacer(minLength: 0)
+                            Button("settings.browser.profiles.delete", role: .destructive) {
+                                Task { await deleteProfile(profile) }
+                            }
+                            .buttonStyle(SecondaryCapsuleStyle())
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+                }
+                .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
             }
         }
     }
@@ -620,6 +730,13 @@ struct SettingsBrowserSection: View {
                     updateBrowserSettings { $0.siteRules.append(rule) }
                 }
             )
+        case .newProfile:
+            BrowserNewProfileSheet { name in
+                selectedProfile = name
+                if !availableProfiles.contains(name) {
+                    availableProfiles.append(name)
+                }
+            }
         }
     }
 
@@ -641,9 +758,26 @@ struct SettingsBrowserSection: View {
     private func refreshData() async {
         guard hostConnected else {
             dataSnapshot = nil
+            availableProfiles = ["default"]
             return
         }
         dataSnapshot = await host.loadBrowserData(limit: 200)
+        if let client = host.surfaceClient,
+           let list = try? await client.call(.surfaceList, VPSurfaceListRequest(), as: VPSurfaceListResponse.self),
+           !list.profiles.isEmpty {
+            availableProfiles = list.profiles
+        }
+    }
+
+    private func deleteProfile(_ profile: String) async {
+        let _: VPEmpty? = await host.call(.surfaceProfileDelete, VPSurfaceProfileDeleteRequest.with {
+            $0.profile = profile
+        })
+        if selectedProfile == profile {
+            selectedProfile = "default"
+        }
+        availableProfiles.removeAll { $0 == profile }
+        await refreshData()
     }
 
     private func pickDownloadDirectory(initialPath: String) {
@@ -666,7 +800,7 @@ struct SettingsBrowserSection: View {
         if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: expanded)
         } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+            SafeExternalOpen.open(expanded)
         }
     }
 }

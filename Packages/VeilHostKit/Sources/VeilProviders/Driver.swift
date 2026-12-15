@@ -24,6 +24,17 @@ public enum APIKeySupport: Sendable, Equatable {
     }
 }
 
+/// Cloud-provider authentication modes supported by an agent driver (PRV-11).
+public struct CloudProviderSupport: Sendable, Equatable {
+    public var providers: [String]
+    public var environmentFlags: [String: [String: String]]
+
+    public init(providers: [String], environmentFlags: [String: [String: String]] = [:]) {
+        self.providers = providers
+        self.environmentFlags = environmentFlags
+    }
+}
+
 /// Static lifecycle and capability metadata declared by a driver (§7.2).
 public struct DriverDescriptor: Sendable, Equatable {
     public var isSynthetic: Bool
@@ -38,6 +49,7 @@ public struct DriverDescriptor: Sendable, Equatable {
     public var versionArguments: [String]
     public var isolation: AgentIsolation?
     public var apiKeySupport: APIKeySupport?
+    public var cloudProviderSupport: CloudProviderSupport?
     /// True when logging in adds another provider to an already-runnable instance
     /// instead of replacing the instance's sole account.
     public var additiveLogin: Bool
@@ -49,6 +61,7 @@ public struct DriverDescriptor: Sendable, Equatable {
                 versionArguments: [String] = ["--version"],
                 isolation: AgentIsolation? = nil,
                 apiKeySupport: APIKeySupport? = nil,
+                cloudProviderSupport: CloudProviderSupport? = nil,
                 additiveLogin: Bool = false) {
         self.isSynthetic = isSynthetic
         self.isPlaceholder = isPlaceholder
@@ -62,6 +75,7 @@ public struct DriverDescriptor: Sendable, Equatable {
         self.versionArguments = versionArguments
         self.isolation = isolation
         self.apiKeySupport = apiKeySupport
+        self.cloudProviderSupport = cloudProviderSupport
         self.additiveLogin = additiveLogin
     }
 }
@@ -235,11 +249,14 @@ public struct SessionRequest: Sendable {
     public var processObserver: (any ProcessObserver)?
     /// Where drivers write NDJSON protocol traces, when tracing is on.
     public var traceDirectory: String?
+    /// In-memory, content-free diagnostic samples. Independent of debug capture.
+    public var diagnostics: ProtocolDiagnostics?
     /// The host MCP server for this session (architecture §8.6): agents that
     /// support MCP get Veil's tools (browser, collaboration) through it.
     public var mcp: McpEndpoint?
     public var externalMCP: [SessionMCPServer] = []
     public var environmentRevision: UInt64 = 0
+    public var compactWindow: UInt32?
     /// Metadata for the selected model when known at session-open time.
     public var selectedModel: ModelInfo?
     /// Native account default, independent of the model selected in a live session.
@@ -273,7 +290,14 @@ public struct McpEndpoint: Sendable, Equatable {
     /// Absolute path to the host that issued the token. Never resolve a bridge via PATH.
     public var bridgeExecutable: String?
 
-    public init(url: String, token: String, bridgeExecutable: String? = nil) {
+    /// Session-specific catalog after host-side group filtering. Empty for external servers.
+    public var builtinTools: Set<String>
+
+    /// Host-authorized team operations, limited to this credential's catalog.
+    public var collaborationTools: Set<String> = []
+
+    public init(url: String, token: String, bridgeExecutable: String? = nil, builtinTools: Set<String> = []) {
+        self.builtinTools = builtinTools
         self.url = url
         self.token = token
         self.bridgeExecutable = bridgeExecutable
@@ -317,12 +341,26 @@ public protocol ProviderSession: AnyObject, Sendable {
     func steer(_ input: TurnInput) async throws
     func interrupt() async throws
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws
+    func deliverDecision(requestID: RequestID, nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws -> DecisionDelivery
     func compact() async throws
     func rollback(turns: Int) async throws
     func close() async
 }
 
+/// Never expose driver errors, payloads, or user answers through delivery receipts.
+public enum DecisionSendError: Error, Sendable {
+    case notPending
+    case incompleteWrite
+}
+
 public extension ProviderSession {
+    /// One-way protocols can prove a write, not receipt by the agent.
+    func deliverDecision(requestID: RequestID, nativeRequestID: String, kind: RequestKind,
+                         decision: RequestDecision) async throws -> DecisionDelivery {
+        try await respond(nativeRequestID: nativeRequestID, kind: kind, decision: decision)
+        return .sent
+    }
+
     func setRuntimeMode(_ mode: RuntimeMode) async throws {}
     /// Compaction is opt-in (§7.3): sessions without it report unsupported.
     func compact() async throws { throw ProviderFailure(VPErrorCode.turnCompactionUnsupported) }
@@ -337,15 +375,20 @@ public struct ProviderFailure: Error, Sendable, Equatable {
 }
 
 /// The drivers known to this host build.
-public struct DriverRegistry: Sendable {
+public final class DriverRegistry: Sendable {
     public let drivers: [String: any ProviderDriver]
 
     public init(_ drivers: [any ProviderDriver]) {
         self.drivers = Dictionary(drivers.map { ($0.kind, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    public subscript(kind: String) -> (any ProviderDriver)? { drivers[kind] }
-    public var kinds: [String] { drivers.keys.sorted() }
+    public subscript(kind: String) -> (any ProviderDriver)? {
+        drivers[kind]
+    }
+
+    public var kinds: [String] {
+        drivers.keys.sorted()
+    }
 
     /// Every real agent driver built into this host binary, in canonical order.
     public static func builtInDrivers() -> [any ProviderDriver] {

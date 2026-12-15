@@ -28,29 +28,12 @@ struct APIKeySheet: View {
                 }
             }
 
-            if !envLabel.isEmpty {
-                LabeledContent("agents.apikey.env_label") {
-                    Text(verbatim: envLabel)
-                        .font(.system(size: 12, design: .monospaced))
-                        .textSelection(.enabled)
-                }
-            }
-
-            SecureField(String(localized: "agents.apikey.placeholder"), text: $apiKey)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { save() }
-
-            Label("agents.apikey.security_note", systemImage: "lock.shield")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let errorText {
-                Text(verbatim: errorText)
-                    .font(.callout)
-                    .foregroundStyle(VeilTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            APIKeyFormFields(
+                envLabel: envLabel,
+                apiKey: $apiKey,
+                errorText: errorText,
+                onSubmit: save
+            )
 
             HStack {
                 if live.authMode == .apiKey {
@@ -99,6 +82,39 @@ struct APIKeySheet: View {
             } catch {
                 errorText = VeilLabels.error(VPVeilError(code: VPErrorCode.connectionClosed))
             }
+        }
+    }
+}
+
+struct APIKeyFormFields: View {
+    let envLabel: String
+    @Binding var apiKey: String
+    let errorText: String?
+    let onSubmit: () -> Void
+
+    var body: some View {
+        if !envLabel.isEmpty {
+            LabeledContent("agents.apikey.env_label") {
+                Text(verbatim: envLabel)
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+        }
+
+        SecureField(String(localized: "agents.apikey.placeholder"), text: $apiKey)
+            .textFieldStyle(.roundedBorder)
+            .onSubmit { onSubmit() }
+
+        Label("agents.apikey.security_note", systemImage: "lock.shield")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        if let errorText {
+            Text(verbatim: errorText)
+                .font(.callout)
+                .foregroundStyle(VeilTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

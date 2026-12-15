@@ -151,6 +151,145 @@ import VeilSystem
         await host?.shutdown()
     }
 
+    @Test func pausedOneTimeTaskResumedAfterExpiryFiresImmediately() async throws {
+        let fixture = Fixture()
+        defer {
+            try? FileManager.default.removeItem(atPath: fixture.directory)
+            try? FileManager.default.removeItem(atPath: fixture.socket)
+        }
+
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let clockBox = OSAllocatedUnfairLock(initialState: baseDate)
+        var config = fixture.configuration(script: ReplayScript(turns: [[.message(id: "m1", text: "done")]]))
+        config.scheduleClock = { clockBox.withLock { $0 } }
+        let host = try await VeilHost.start(config)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+
+        // One-shot created paused, fire time passes while paused.
+        let fireMs = Int64((baseDate.addingTimeInterval(600).timeIntervalSince1970 * 1000).rounded())
+        let created: VPScheduledTaskResponse = try await client.call(.scheduleCreate, VPScheduleCreateRequest.with {
+            $0.name = "Paused one-shot"
+            $0.instructions = "run me eventually"
+            $0.paused = true
+            $0.rule = .with {
+                $0.frequency = .once
+                $0.startAtMs = fireMs
+                $0.timezone = "UTC"
+            }
+        })
+        let taskID = created.task.id
+        #expect(created.task.status == .paused)
+
+        clockBox.withLock { $0 = baseDate.addingTimeInterval(3600) } // past the fire time
+
+        // Resume must not fail with no_future_occurrence; it re-arms for immediate fire.
+        let resumed: VPScheduledTaskResponse = try await client.call(.scheduleUpdate, VPScheduleUpdateRequest.with {
+            $0.taskID = taskID
+            $0.status = .active
+        })
+        let nowMs = Int64((baseDate.addingTimeInterval(3600).timeIntervalSince1970 * 1000).rounded())
+        #expect(resumed.task.status == .active)
+        #expect(resumed.task.nextRunAtMs >= nowMs - 1000)
+        #expect(resumed.task.nextRunAtMs <= nowMs + 60_000)
+
+        await host.context.scheduledTasks.evaluateDueTasks()
+
+        var final: VPScheduledTask?
+        for _ in 0..<200 {
+            let list: VPScheduleListResponse = try await client.call(.scheduleList, VPScheduleListRequest.with {
+                $0.includeCompleted = true
+            })
+            final = list.tasks.first { $0.id == taskID }
+            if final?.status == .completed, final?.lastRunOutcome == .succeeded { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let completed = try #require(final)
+        #expect(completed.status == .completed)
+        #expect(completed.runCount == 1)
+        #expect(completed.lastRunOutcome == .succeeded)
+
+        // Reactivating a completed one-shot re-runs it instead of erroring.
+        clockBox.withLock { $0 = baseDate.addingTimeInterval(7200) }
+        let reactivated: VPScheduledTaskResponse = try await client.call(.scheduleUpdate, VPScheduleUpdateRequest.with {
+            $0.taskID = taskID
+            $0.status = .active
+        })
+        #expect(reactivated.task.status == .active)
+        #expect(reactivated.task.nextRunAtMs > 0)
+
+        client.close()
+        await host.shutdown()
+    }
+
+    @Test func restartReconcilesRunningOutcomeToTerminal() async throws {
+        let fixture = Fixture()
+        defer {
+            try? FileManager.default.removeItem(atPath: fixture.directory)
+            try? FileManager.default.removeItem(atPath: fixture.socket)
+        }
+
+        // The fired instructions produce a question, so the turn never settles on its own.
+        let script = ReplayScript(turns: [[.question(id: "q1", text: "hold on", options: ["a", "b"])]])
+        var config = fixture.configuration(script: script)
+        var host: VeilHost? = try await VeilHost.start(config)
+        try await host!.probeProviders()
+        var client: VPClient? = try await fixture.client()
+
+        let created: VPScheduledTaskResponse = try await client!.call(.scheduleCreate, VPScheduleCreateRequest.with {
+            $0.name = "Interrupted run"
+            $0.instructions = "ask a question"
+            $0.rule = .with {
+                $0.frequency = .once
+                $0.startAtMs = Int64(Date().addingTimeInterval(3600).timeIntervalSince1970 * 1000)
+                $0.timezone = "UTC"
+            }
+        })
+        let taskID = created.task.id
+
+        // Manual trigger fires it now; wait until the run is in flight.
+        let _: VPScheduleRunResponse = try await client!.call(.scheduleRun, VPScheduleRunRequest.with { $0.taskID = taskID })
+        var sawRunning = false
+        for _ in 0..<100 {
+            let list: VPScheduleListResponse = try await client!.call(.scheduleList, VPScheduleListRequest.with {
+                $0.includeCompleted = true
+            })
+            if list.tasks.first(where: { $0.id == taskID })?.lastRunOutcome == .running {
+                sawRunning = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(sawRunning)
+
+        // Restart the host with the turn still in flight.
+        client?.close()
+        await host?.shutdown()
+        host = nil
+        client = nil
+
+        host = try await VeilHost.start(config)
+        try await host!.probeProviders()
+        client = try await fixture.client()
+
+        // The boot interruption plus startup reconciliation must move the
+        // outcome off .running — it must not lie forever.
+        var final: VPScheduledTask?
+        for _ in 0..<200 {
+            let list: VPScheduleListResponse = try await client!.call(.scheduleList, VPScheduleListRequest.with {
+                $0.includeCompleted = true
+            })
+            final = list.tasks.first { $0.id == taskID }
+            if let outcome = final?.lastRunOutcome, outcome != .running { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let reconciled = try #require(final)
+        #expect(reconciled.lastRunOutcome == .failed)
+
+        client?.close()
+        await host?.shutdown()
+    }
+
     @Test func conversationalMCPToolsCreateUpdateListAndDeleteLinkedTasks() async throws {
         let fixture = Fixture()
         defer {

@@ -134,6 +134,10 @@ import VeilEngine
         }
         let nested = children.notification("item/agentMessage/delta", params: ["delta": "working"], receiver: "b")
         #expect(nested?.child.info.progress == "working")
+        let stats: JSONValue = ["tokenUsage": ["total": ["totalTokens": 91]]]
+        let usage = children.notification("thread/tokenUsage/updated", params: stats, receiver: "b")
+        #expect(usage?.child.info.reportedTokens == 91)
+        #expect(children.notification("thread/tokenUsage/updated", params: stats, receiver: "b") == nil)
         let wait: JSONValue = ["id": "wait", "tool": "wait", "receiverThreadIds": ["a", "b"],
                                "agentsStates": ["a": ["status": "completed", "message": "ok"], "b": ["status": "errored", "message": "oops"]]]
         let result = children.collaboration(wait, turn: "later", completed: true)
@@ -141,6 +145,8 @@ import VeilEngine
         #expect(result.map(\.child.status) == [.completed, .failed])
         #expect(result.map(\.child.result) == ["ok", "oops"])
         #expect(result.allSatisfy { $0.turn == "parent" })
+        #expect(result.first?.child.info.reportedTokens == nil)
+        #expect(result.last?.child.info.reportedTokens == 91)
         #expect(children.notification("turn/completed", params: [:], receiver: "unrelated") == nil)
     }
 
@@ -150,12 +156,14 @@ import VeilEngine
         #expect(start.toolCall?.argumentsSummary == "check")
         #expect(tools.claude(["type": "system", "subtype": "task_started", "tool_use_id": "bash", "task_id": "shell"]) == nil)
         let progress = tools.claude(["type": "system", "subtype": "task_progress", "tool_use_id": "a", "task_id": "t",
-                                     "description": "checking", "usage": ["tool_uses": 4]])
+                                     "description": "checking", "usage": ["tool_uses": 4, "total_tokens": 37]])
+        #expect(progress?.toolCall?.subagent?.reportedTokens == 37)
         #expect(progress?.toolCall?.subagent?.toolCount == 4)
         let launched = tools.result(id: "a", text: nil, failed: false, background: true)
         #expect(launched?.status == .inProgress)
         let final = tools.claude(["type": "system", "subtype": "task_notification", "task_id": "t", "status": "completed", "summary": "verified"])
         #expect(final?.status == .completed && final?.toolCall?.resultSummary == "verified")
+        #expect(final?.toolCall?.subagent?.reportedTokens == 37)
     }
 
     @Test func zcodeMirroredToolsAreProgressOnTheParentAgent() {

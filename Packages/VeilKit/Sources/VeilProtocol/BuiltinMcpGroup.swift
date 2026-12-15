@@ -8,15 +8,19 @@ public enum VPBuiltinMcpGroup: String, CaseIterable, Hashable, Sendable, Identif
     case schedules
     case wait
     case collab
+    case devices
+    case team
 
     public var id: String { rawValue }
 
     /// Classifies a built-in host tool name into its functional MCP group.
     public static func group(forToolName name: String) -> VPBuiltinMcpGroup {
+        if name.hasPrefix("veil_device_") { return .devices }
         if name.hasPrefix("veil_browser_") { return .browser }
-        if name.hasPrefix("veil_task_") { return .tasks }
+        if name == "veil_stage_report" || name == "veil_delegate_task" || name.hasPrefix("veil_task_") { return .tasks }
         if name.hasPrefix("veil_schedule_") { return .schedules }
         if name.hasPrefix("veil_wait_") { return .wait }
+        if name == "veil_member_ask" || name == "veil_memory_write" || name == "veil_rule_propose" { return .team }
         return .collab
     }
 

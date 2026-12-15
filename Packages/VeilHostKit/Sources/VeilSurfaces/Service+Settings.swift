@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VeilEngine
 import VeilProtocol
@@ -36,6 +37,11 @@ extension BrowserService {
     ) async -> (removedHistory: Int, removedDownloads: Int, clearedSiteData: Bool) {
         var removedHistory = 0
         var removedDownloads = 0
+        var clearedSiteData = false
+        if clearSiteData || clearHistory {
+            let clearedPersistent = await clearPersistentBrowserData(clearSiteData: clearSiteData, clearHistory: clearHistory)
+            clearedSiteData = clearSiteData && clearedPersistent
+        }
 
         if clearHistory {
             removedHistory = dataStore.clearHistory()
@@ -49,56 +55,105 @@ extension BrowserService {
             removedDownloads = dataStore.deleteDownloads(ids: Set(deleteDownloadIDs))
         }
 
-        var clearedSiteData = false
-        if clearSiteData {
-            let livePages = state.withLock { Array($0.pages.values) }
-            await withTaskGroup(of: Void.self) { group in
-                for page in livePages {
-                    group.addTask {
-                        _ = try? await page.driver.call("Network.clearBrowserCookies", timeout: .seconds(2))
-                        _ = try? await page.driver.call("Network.clearBrowserCache", timeout: .seconds(2))
-                    }
-                }
-            }
-            if let root = configuration?.rootDirectory {
-                let hasDefaultProfilePage = state.withLock { $0.pages.values.contains { $0.threadID == nil } }
-                if !hasDefaultProfilePage {
-                    clearDefaultProfileCaches(rootDirectory: root)
-                }
-            }
-            clearedSiteData = true
-        }
-
         return (removedHistory, removedDownloads, clearedSiteData)
     }
 
-    private func clearDefaultProfileCaches(rootDirectory: String) {
-        let resolvedRoot = URL(fileURLWithPath: rootDirectory).resolvingSymlinksInPath()
-        let profileDirs = [
-            resolvedRoot.appendingPathComponent("profile-default", isDirectory: true),
-            resolvedRoot.appendingPathComponent("profiles", isDirectory: true)
-                .appendingPathComponent("default", isDirectory: true),
-        ]
-        let targets = [
-            "Cache",
-            "Code Cache",
-            "GPUCache",
-            "Cookies",
-            "Cookies-journal",
-            "Local Storage",
-            "Session Storage",
-            "IndexedDB",
-            "Service Worker",
-        ]
-        let fm = FileManager.default
-        for profileDir in profileDirs {
-            for item in targets {
-                let url = profileDir.appendingPathComponent(item)
-                if fm.fileExists(atPath: url.path) {
-                    try? fm.removeItem(at: url)
+    private func clearPersistentBrowserData(clearSiteData: Bool, clearHistory: Bool) async -> Bool {
+        do {
+            return try await persistentDataGate.run {
+                state.withLock { $0.clearingSiteData += 1 }
+                defer {
+                    state.withLock { $0.clearingSiteData = max(0, $0.clearingSiteData - 1) }
+                }
+
+                let (current, launching) = state.withLock { ($0.kernel, $0.launching) }
+                var kernels: [BrowserKernel] = []
+                if let current { kernels.append(current) }
+                if let launching, let launched = try? await launching.value, !kernels.contains(where: { $0 === launched }) {
+                    kernels.append(launched)
+                }
+                if kernels.isEmpty, let settled = state.withLock({ $0.kernel }) {
+                    kernels.append(settled)
+                }
+                for kernel in kernels {
+                    await kernel.shutdown()
+                    let status = await kernel.process.wait()
+                    kernelExited(status, kernelStamp: kernel.process.stamp)
+                }
+                guard let root = configuration?.rootDirectory else { return true }
+                return Self.removePersistentBrowserData(rootDirectory: root, clearSiteData: clearSiteData, clearHistory: clearHistory)
+            }
+        } catch {
+            return false
+        }
+    }
+
+    static func removePersistentSiteData(rootDirectory: String) -> Bool {
+        removePersistentBrowserData(rootDirectory: rootDirectory, clearSiteData: true, clearHistory: false)
+    }
+
+    static func removePersistentBrowserData(rootDirectory: String, clearSiteData: Bool, clearHistory: Bool) -> Bool {
+        // Only remove known Chromium stores. Pin each directory before descending
+        // so a replaced profile or an intermediate symlink cannot redirect cleanup.
+        guard clearSiteData || clearHistory else { return true }
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+        let root = Darwin.open(rootDirectory, flags)
+        guard root >= 0 else { return errno == ENOENT }
+        defer { Darwin.close(root) }
+
+        func databaseFiles(_ names: [String]) -> [String] {
+            names.flatMap { name in ["", "-journal", "-wal", "-shm"].map { name + $0 } }
+        }
+        let network = databaseFiles(["Cookies", "Trust Tokens", "Reporting and NEL", "Shared Dictionary"]) +
+            ["Network Persistent State", "TransportSecurity", "SCT Auditing Pending Reports"]
+        var entries: [String] = []
+        if clearHistory {
+            entries += databaseFiles(["Favicons", "History", "Network Action Predictor", "Shortcuts", "Top Sites"])
+            entries += ["History Provider Cache", "Visited Links"]
+        }
+        if clearSiteData {
+            entries += network
+            entries += databaseFiles(["QuotaManager", "SharedStorage", "DIPS", "InterestGroups", "Attribution Reporting"])
+            entries += [
+                "Cache", "Code Cache", "GPUCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+                "Local Storage", "Session Storage", "IndexedDB", "Service Worker", "File System",
+                "WebStorage", "Storage", "databases", "blob_storage", "Application Cache", "Shared Dictionary",
+            ]
+        }
+        var success = true
+        func remove(_ names: [String], in directory: Int32) {
+            for name in names {
+                if removefileat(directory, name, nil, UInt32(REMOVEFILE_RECURSIVE)) != 0, errno != ENOENT {
+                    success = false
                 }
             }
         }
+        func withDirectory(_ name: String, in parent: Int32, removeLeafLink: Bool = false, body: (Int32) -> Void) {
+            let fd = openat(parent, name, flags)
+            guard fd >= 0 else {
+                if errno == ENOENT { return }
+                var info = stat()
+                if removeLeafLink, fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                   info.st_mode & S_IFMT == S_IFLNK, unlinkat(parent, name, 0) == 0 { return }
+                success = false
+                return
+            }
+            defer { Darwin.close(fd) }
+            body(fd)
+        }
+        func clearProfile(_ directory: Int32) {
+            remove(entries, in: directory)
+            if clearSiteData {
+                withDirectory("Network", in: directory) { remove(network, in: $0) }
+            }
+        }
+        for name in ["profile-default", "Default"] {
+            withDirectory(name, in: root, removeLeafLink: true, body: clearProfile)
+        }
+        withDirectory("profiles", in: root) {
+            withDirectory("default", in: $0, removeLeafLink: true, body: clearProfile)
+        }
+        return success
     }
 
     func recordKernelDownload(page: LivePage, event: JSON) {
@@ -212,14 +267,13 @@ extension BrowserService {
             } else {
                 decision = RequestDecision(kind: .decline)
             }
-            _ = try? await processor.submit(.respondToRequest(requestID: request.id, decision: decision, signatureVerified: false))
+            _ = try? await processor.submit(.respondToRequest(requestID: request.id, decision: decision))
         }
         return approved
     }
 
     public func refreshPolicies() async {
         let spaces = await processor.read { Array($0.browserSpaces.values) }
-        let kernel = state.withLock { $0.kernel }
         for space in spaces {
             let policy = await effectiveNavigationPolicy(for: space.threadID, controller: space.controller)
             let pages = await pages(in: space.threadID)
@@ -227,7 +281,7 @@ extension BrowserService {
                 var message = policy.object ?? [:]
                 message["op"] = "policy"
                 message["page"] = JSON(page.kernelPage)
-                kernel?.control(.object(message))
+                kernel(for: page)?.control(.object(message))
             }
         }
     }
@@ -300,7 +354,7 @@ extension BrowserService {
         let prompt = event["id"]?.int ?? 0
         let permissions = event["permissions"]?.array?.compactMap(\.string) ?? []
         let origin = event["origin"]?.string ?? ""
-        let kernel = state.withLock { $0.kernel }
+        let kernel = kernel(for: page)
 
         let record = await processor.read { $0.browserPages[page.surface] }
         let thread = record?.threadID
@@ -342,5 +396,19 @@ extension BrowserService {
     func resolveWebMcpPolicy(for url: String) -> BrowserPolicySetting {
         let host = URL(string: url)?.host ?? ""
         return settingsStore.webMcpPolicy(for: host)
+    }
+
+    /// Triggers an automatic human-control handoff when the page hits an OS/browser-level
+    /// HTTP authentication prompt or TLS certificate error during agent control (BRW-12).
+    func automaticHandoff(page: LivePage, reason: String, note: String) async {
+        guard let thread = page.threadID else { return }
+        let space = await processor.read { $0.browserSpaces[thread] }
+        guard space?.controller == .agent(thread) else { return }
+        abortRecording(for: thread, reason: "control_taken")
+        await setHumanControlled(true, in: thread)
+        let boundedNote = String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        _ = try? await processor.submit(.browser(.handoff(thread: thread, reason: reason, note: boundedNote)))
+        await advanceFloors(in: thread)
+        await setPresent(true, thread: thread, surface: page.surface)
     }
 }

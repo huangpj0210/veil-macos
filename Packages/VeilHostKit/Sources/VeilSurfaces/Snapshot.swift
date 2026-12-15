@@ -568,7 +568,28 @@ struct SnapshotBuilder: Sendable {
 
     static func textContent(_ line: String) -> String {
         guard line.hasPrefix("text \""), line.hasSuffix("\"") else { return line }
-        return String(line.dropFirst(6).dropLast()).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\n", with: "\n")
+        // Reverse quote()'s escaping with a left-to-right scan: sequential
+        // replaces cannot tell an escaped backslash apart from an escaped newline.
+        let body = String(line.dropFirst(6).dropLast())
+        var out = ""
+        var i = body.startIndex
+        while i < body.endIndex {
+            if body[i] == "\\", let next = body.index(i, offsetBy: 1, limitedBy: body.endIndex), next < body.endIndex {
+                switch body[next] {
+                case "n": out.append("\n")
+                case "\"": out.append("\"")
+                case "\\": out.append("\\")
+                default:
+                    out.append(body[i])
+                    out.append(body[next])
+                }
+                i = body.index(after: next)
+            } else {
+                out.append(body[i])
+                i = body.index(after: i)
+            }
+        }
+        return out
     }
 
     /// In page scope, long runs of same-role siblings keep the first 20 and the last 2 (§6.2.3).
@@ -600,13 +621,49 @@ struct SnapshotBuilder: Sendable {
         return output
     }
 
-    static func quote(_ value: String) -> String {
-        var text = value.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\"", with: "\\\"")
-        if text.count > 200 {
-            let extra = text.count - 200
-            text = String(text.prefix(200)) + "… (\(extra) more characters)"
+    private static func control(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0...31, 127...159, 0x2028...0x202E, 0x2066...0x2069: true
+        default: false
         }
+    }
+
+    static func quote(_ value: String) -> String {
+        // Escape one scalar at a time, including CRLF graphemes. Do not
+        // truncate an escape sequence or let a trailing slash eat the quote.
+        var text = ""
+        var count = 0
+        var omitted = 0
+        for scalar in value.unicodeScalars {
+            if omitted > 0 || count >= 200 { omitted += 1; continue }
+            let piece: String = switch scalar {
+            case "\\": "\\\\"
+            case "\"": "\\\""
+            case "\n": "\\n"
+            case "\r": "\\r"
+            case "\t": "\\t"
+            default: control(scalar) ? String(format: "\\u%04X", scalar.value) : String(scalar)
+            }
+            count += piece.unicodeScalars.count
+            if count > 200 { omitted += 1 } else { text += piece }
+        }
+        if omitted > 0 { text += "… (\(omitted) more characters)" }
         return "\"" + text + "\""
+    }
+
+    /// Bare when clean, quoted when the value carries whitespace, quotes or
+    /// backslashes: unquoted emission would let a page inject extra tokens or
+    /// even whole fake lines (attribute values may contain raw newlines) into
+    /// the agent-facing snapshot stream.
+    static func quoteIfNeeded(_ value: String) -> String {
+        let needsQuoting = value.contains(where: { character in
+            // Commas and brackets are attribute-list structure: unquoted they let a
+            // page forge extra attributes (even fake @refs) inside the bracketed list.
+            character.isWhitespace || character == "\"" || character == "\\"
+                || character == "," || character == "[" || character == "]"
+                || character.unicodeScalars.contains(where: control)
+        })
+        return needsQuoting ? quote(value) : value
     }
 
     static func role(_ raw: String) -> String {
@@ -762,10 +819,13 @@ struct Emitter {
                absolute.absoluteString.hasPrefix(builder.pageOrigin), !builder.pageOrigin.isEmpty {
                 href = String(absolute.absoluteString.dropFirst(builder.pageOrigin.count))
             }
-            if !href.isEmpty { out.append("href=" + (href.count > 120 ? String(href.prefix(120)) + "…" : href)) }
+            if !href.isEmpty {
+                let clipped = href.count > 120 ? String(href.prefix(120)) + "…" : href
+                out.append("href=" + SnapshotBuilder.quoteIfNeeded(clipped))
+            }
             if attrs["target"] == "_blank" { out.append("newtab") }
         }
-        if let testID = attrs["data-testid"], !testID.isEmpty { out.append("testid=" + testID) }
+        if let testID = attrs["data-testid"], !testID.isEmpty { out.append("testid=" + SnapshotBuilder.quoteIfNeeded(testID)) }
         if let layout, covered(layout, frame: frame) { out.append("covered") }
         return out
     }

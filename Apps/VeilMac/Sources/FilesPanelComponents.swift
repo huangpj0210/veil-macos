@@ -1,5 +1,7 @@
 import AppKit
+import UniformTypeIdentifiers
 import SwiftUI
+import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
@@ -63,7 +65,7 @@ struct TreeEntryRow: View {
             if !workspace.isEmpty {
                 Button("inspector.files.open") {
                     guard FileManager.default.fileExists(atPath: absolute) else { return }
-                    NSWorkspace.shared.open(URL(fileURLWithPath: absolute))
+                    SafeExternalOpen.open(absolute)
                 }
                 Button("inspector.files.reveal") { Finder.reveal(absolute) }
             }
@@ -123,7 +125,7 @@ struct SearchFileRow: View {
             if !workspace.isEmpty {
                 Button("inspector.files.open") {
                     guard FileManager.default.fileExists(atPath: absolute) else { return }
-                    NSWorkspace.shared.open(URL(fileURLWithPath: absolute))
+                    SafeExternalOpen.open(absolute)
                 }
                 Button("inspector.files.reveal") { Finder.reveal(absolute) }
             }
@@ -137,6 +139,7 @@ struct LightweightCodeTextView: NSViewRepresentable {
     @Binding var text: String
     let isEditable: Bool
     let focusToken: Int
+    var comment: ((UInt32, String) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -222,6 +225,26 @@ struct LightweightCodeTextView: NSViewRepresentable {
 
         init(_ parent: LightweightCodeTextView) {
             self.parent = parent
+        }
+
+        private var line: FileCommentSelection?
+
+        func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+            guard parent.comment != nil, !textView.hasMarkedText() else { return menu }
+            let selected = textView.selectedRange()
+            let range = NSLocationInRange(charIndex, selected) ? selected : NSRange(location: charIndex, length: 0)
+            guard let selection = FileCommentSelection(text: textView.string, range: range) else { return menu }
+            line = selection
+            let item = NSMenuItem(title: String(localized: "review.comment.file"), action: #selector(addComment), keyEquivalent: "")
+            item.target = self
+            menu.insertItem(.separator(), at: 0)
+            menu.insertItem(item, at: 0)
+            return menu
+        }
+
+        @MainActor @objc private func addComment() {
+            if let line { parent.comment?(line.number, line.snippet) }
+            line = nil
         }
 
         func textDidChange(_ notification: Notification) {
@@ -376,5 +399,51 @@ struct FilesPanelFooter: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
+    }
+}
+
+/// Files whose default "open" action executes code — `.command` in Terminal or
+/// application bundles — must never launch from a file reference: the user
+/// clicked to view, not to run. Reveal those in Finder instead (THR-04).
+enum SafeExternalOpen {
+    static func open(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if executesOnOpen(path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Non-file URLs (mailto:, ssh:, …) open as usual; `file:` links — which
+    /// terminal output can mint without any approval — get the execution guard.
+    static func open(_ url: URL) {
+        if url.isFileURL {
+            open(url.path)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Empirically (macOS 27): `.command` and extension-less executables run in
+    /// Terminal, app bundles launch, but `.sh`/`.py` open as text — so neither
+    /// the extension nor shellScript conformance alone is a safe discriminator.
+    /// The system type identifier catches extension-less `public.unix-executable`
+    /// files that a purely extension-based lookup would miss entirely.
+    private static func executesOnOpen(_ path: String) -> Bool {
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        if let identifier = try? url.resourceValues(forKeys: [.typeIdentifierKey]).typeIdentifier,
+           let type = UTType(identifier) {
+            if type.conforms(to: .application) || type.conforms(to: .unixExecutable) {
+                return true
+            }
+            if type.identifier == "com.apple.terminal.shell-script" {
+                return true
+            }
+        }
+        let ext = (path as NSString).pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
+        if type.conforms(to: .application) { return true }
+        return type.identifier == "com.apple.terminal.shell-script"
     }
 }

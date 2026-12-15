@@ -160,6 +160,7 @@ CefRefPtr<CefRequestContext> Kernel::Context(const std::string& profile) {
   // "ephemeral…" profiles keep nothing on disk (BRW-15).
   if (key.rfind("ephemeral", 0) != 0) {
     CefString(&settings.cache_path) = ProfileDirectory(options_.root, key);
+    settings.persist_session_cookies = true;
   }
   CefRefPtr<CefRequestContext> context = CefRequestContext::CreateContext(settings, nullptr);
   contexts_[key] = context;
@@ -283,6 +284,8 @@ void Kernel::HandleControl(CefRefPtr<CefDictionaryValue> message) {
     page->AnswerPermission(GetInt(message, "id"), GetBool(message, "accept"));
   } else if (op == "policy") {
     page->SetPolicy(GetBool(message, "allowAll", true), GetStrings(message, "hosts"), GetStrings(message, "deniedHosts"));
+  } else if (op == "devtools") {
+    page->ShowDevTools(GetBool(message, "open", true));
   } else if (op == "invalidate") {
     page->Invalidate();
   }

@@ -4,12 +4,9 @@ import VeilProtocol
 extension DecisionContext {
     // MARK: Requests
 
-    mutating func respond(_ requestID: RequestID, _ decision: RequestDecision, signatureVerified: Bool) throws {
+    mutating func respond(_ requestID: RequestID, _ decision: RequestDecision) throws {
         guard var request = state.requests[requestID] else { throw DomainError(VPErrorCode.requestNotFound, ["request": requestID.rawValue]) }
         guard request.status == .open else { throw DomainError(VPErrorCode.requestAlreadyResolved, ["request": requestID.rawValue]) }
-        if case .device = envelope.origin, request.risk == .high, !signatureVerified {
-            throw DomainError(VPErrorCode.requestSignatureRequired, ["request": requestID.rawValue])
-        }
         if let optionID = decision.optionID {
             guard let option = request.options.first(where: { $0.id == optionID }) else {
                 throw DomainError(VPErrorCode.requestUnknownOption, ["option": optionID])
@@ -33,8 +30,10 @@ extension DecisionContext {
                     : answer
             }
         }
-        request.resolution = Resolution(decision: persistedDecision, deviceID: envelope.origin.deviceID, resolvedAt: now)
+        request.resolution = Resolution(decision: persistedDecision, resolvedAt: now, delivery: request.sessionID == nil ? nil : .pending)
         put(request)
+        try resolvePipelineGate(request, decision)
+        try resolveDelegationLimit(request, decision)
         resolvedBrowserRequest(request, decision)
         if let sessionID = request.sessionID {
             enqueue(.deliverDecision(sessionID: sessionID, requestID: request.id, nativeRequestID: request.nativeID, kind: request.kind, decision: decision),
@@ -42,6 +41,18 @@ extension DecisionContext {
         }
         resumeIfUnblocked(request.turnID)
         forwardDeclineFeedback(for: request, decision: decision)
+    }
+
+    /// A native acknowledgement can race the effect's return. Never downgrade
+    /// one, reopen a card, bump the conversation, or schedule a second send.
+    mutating func recordDelivery(_ id: RequestID, _ delivery: DecisionDelivery) {
+        guard var request = state.requests[id], request.status == .resolved,
+              let previous = request.resolution?.delivery, delivery != .pending,
+              previous == .pending || (delivery == .confirmed && (previous == .sent || previous == .uncertain))
+        else { return }
+        request.resolution?.delivery = delivery
+        state.requests[id] = request
+        touch(.request(id))
     }
 
     private mutating func forwardDeclineFeedback(for request: RequestRecord, decision: RequestDecision) {
@@ -75,7 +86,9 @@ extension DecisionContext {
             return
         }
         guard var thread = state.threads[request.threadID] else { return }
-        let selection = (request.turnID.flatMap { state.turns[$0]?.selection }) ?? thread.selection
+        let original = request.turnID.flatMap { state.turns[$0] }
+        let role = original?.role ?? session.roleBinding
+        let selection = original?.selection ?? role?.selection ?? thread.selection
         guard let target = state.instances[selection.instance], target.state != .unsupported else { return }
         let turnID: TurnID = mint.next()
         var item = newItem(thread: request.threadID, turn: turnID, kind: .userMessage, status: .completed)
@@ -83,13 +96,21 @@ extension DecisionContext {
         put(item)
         thread = state.threads[request.threadID]!
         let followUp = TurnRecord(id: turnID, threadID: request.threadID, ordinal: thread.nextTurnOrdinal, status: .queued,
-                                  selection: selection, isRouted: false, inputItemIDs: [item.id], queuedAt: now,
+                                  selection: selection, isRouted: original?.isRouted ?? (role != nil), role: role,
+                                  inputItemIDs: [item.id], queuedAt: now,
                                   pendingInput: [TurnInput(itemID: item.id, text: trimmedFeedback)])
         thread.nextTurnOrdinal += 1
         thread.queuedTurnIDs.append(turnID)
         put(thread)
         put(followUp)
         schedule()
+    }
+
+    func approvalMode(_ request: RequestRecord, parent: RuntimeMode) -> RuntimeMode {
+        guard let session = request.sessionID.flatMap({ state.sessions[$0] }),
+              let instance = state.instances[session.instanceID] else { return .supervised }
+        let role = request.turnID.flatMap { state.turns[$0]?.role } ?? session.roleBinding
+        return (try? instance.executionMode(parent, role: role)) ?? .supervised
     }
 
     func autoApprovalDecision(for request: RequestRecord) -> RequestDecision? {
@@ -115,7 +136,8 @@ extension DecisionContext {
     func presentingThread(for threadID: ThreadID) -> ThreadID {
         var current = threadID
         var seen: Set<ThreadID> = [current]
-        while let parent = state.threads[current]?.parentThreadID, seen.insert(parent).inserted { current = parent }
+        while state.threads[current]?.pipeline == nil, state.threads[current]?.delegation != nil,
+              let parent = state.threads[current]?.parentThreadID, seen.insert(parent).inserted { current = parent }
         return current
     }
 
@@ -192,16 +214,22 @@ extension DecisionContext {
             upsert(AgentItem(nativeID: "plan", kind: .plan, status: .inProgress, plan: plan), thread: envelope.threadID, turn: turnID)
         case let .requestOpened(request):
             open(request, envelope: envelope, turnID: turnID)
+        case let .decisionConfirmed(id):
+            guard let request = state.requests[id], request.sessionID == session.id,
+                  request.threadID == envelope.threadID else { return }
+            recordDelivery(id, .confirmed)
         case let .requestWithdrawn(nativeRequestID):
             guard var request = state.request(nativeID: nativeRequestID, sessionID: session.id) else { return }
             request.status = .cancelled
             request.cancelReason = "withdrawn"
             put(request)
+            resolvedBrowserRequest(request, RequestDecision(kind: .cancel))
             resumeIfUnblocked(request.turnID)
         case let .usageUpdated(usage):
             guard let turnID, var turn = state.turns[turnID], turn.usage != usage else { return }
             turn.usage = usage
             put(turn)
+            checkDelegationBudget(turn.threadID)
         case let .contextUpdated(usage):
             // Kimi can report after turn completion. Accept that final reading,
             // but never let a delayed event overwrite a newer turn's context.
@@ -211,6 +239,18 @@ extension DecisionContext {
                let latest = state.turns[latestID], latest.sessionID == session.id, latest.ordinal > turn.ordinal { return }
             let model = state.instances[session.instanceID].flatMap { Self.model(turn.selection, on: $0)?.id } ?? turn.selection.model
             let next = usage.map { SessionContext(usage: $0, reportedAt: now, turnOrdinal: turn.ordinal, modelID: model) }
+            if turn.compaction, let afterTokens = usage?.usedTokens,
+               var marker = state.items.values.first(where: { $0.turnID == turnID && $0.kind == .notice && $0.notice?.code == "compaction" }) {
+                var args = marker.notice?.args ?? [:]
+                if let before = turn.compactionBeforeTokens, args["before"] == nil { args["before"] = String(before) }
+                args["after"] = String(afterTokens)
+                if let window = usage?.windowTokens ?? turn.compactionWindowTokens { args["window"] = String(window) }
+                if marker.notice?.args != args {
+                    marker.notice = NoticeRecord(code: "compaction", args: args)
+                    marker.updatedAt = now
+                    put(marker)
+                }
+            }
             guard session.context != next else { return }
             session.context = next
             put(session)
@@ -279,6 +319,27 @@ extension DecisionContext {
                                     sourceLabel: sourceLabel, createdAt: now,
                                     autoApproveAfterGuardrails: agentRequest.autoApproveAfterGuardrails,
                                     builtinVeilMCP: agentRequest.builtinVeilMCP)
+        if thread.lifecycle == .done || thread.lifecycle == .archived {
+            request.status = .cancelled
+            request.cancelReason = thread.lifecycle == .archived ? "thread_archived" : "thread_done"
+            put(request)
+            enqueue(.deliverDecision(sessionID: envelope.sessionID, requestID: request.id, nativeRequestID: request.nativeID,
+                                     kind: request.kind, decision: RequestDecision(kind: .cancel)), lane: thread.id)
+            return
+        }
+        // A read-only role must not escape its native sandbox through a grant.
+        let reportApproval = agentRequest.kind == .mcpElicitation && agentRequest.builtinVeilMCP
+            && agentRequest.stageReportApproval && thread.delegation?.managed == true
+        let role = turnID.flatMap { state.turns[$0]?.role } ?? state.sessions[envelope.sessionID]?.roleBinding
+        if role?.readOnly == true, agentRequest.kind != .question, !reportApproval {
+            let decision = RequestDecision(kind: .decline)
+            request.status = .resolved
+            request.resolution = Resolution(decision: decision, resolvedAt: now, delivery: .pending)
+            put(request)
+            enqueue(.deliverDecision(sessionID: envelope.sessionID, requestID: request.id, nativeRequestID: request.nativeID,
+                                     kind: request.kind, decision: decision), lane: thread.id)
+            return
+        }
         // WS-01: branch switching is forbidden on the shared main checkout, in
         // every permission mode. The host declines it itself, with feedback
         // telling the agent how to reach the same goal; the turn never blocks.
@@ -286,7 +347,7 @@ extension DecisionContext {
            BranchGuard.switchesBranch(command: command) {
             let decision = RequestDecision(kind: .decline, feedback: BranchGuard.declineFeedback)
             request.status = .resolved
-            request.resolution = Resolution(decision: decision, deviceID: nil, resolvedAt: now)
+            request.resolution = Resolution(decision: decision, resolvedAt: now, delivery: .pending)
             put(request)
             enqueue(.deliverDecision(sessionID: envelope.sessionID, requestID: request.id, nativeRequestID: request.nativeID,
                                      kind: request.kind, decision: decision), lane: thread.id)
@@ -301,7 +362,7 @@ extension DecisionContext {
                                                     workspaceMode: thread.workspaceMode, rules: rules) {
                 let decision = RequestDecision(kind: .decline, feedback: hit.guidance)
                 request.status = .resolved
-                request.resolution = Resolution(decision: decision, deviceID: nil, resolvedAt: now)
+                request.resolution = Resolution(decision: decision, resolvedAt: now, delivery: .pending)
                 put(request)
                 var notice = newItem(thread: thread.id, turn: turnID, kind: .notice, status: .completed)
                 notice.notice = NoticeRecord(code: "guardrail.blocked",
@@ -312,14 +373,12 @@ extension DecisionContext {
                 return
             }
         }
-        let effectiveMode = state.sessions[envelope.sessionID]
-            .flatMap { state.instances[$0.instanceID]?.capabilities.effectiveMode(thread.runtimeMode) }
-            ?? thread.runtimeMode
+        let effectiveMode = approvalMode(request, parent: thread.runtimeMode)
         let autoApproved = (agentRequest.autoApproveAfterGuardrails && effectiveMode == .fullAccess)
             || (agentRequest.builtinVeilMCP && effectiveMode != .supervised)
         if autoApproved, let decision = autoApprovalDecision(for: request) {
             request.status = .resolved
-            request.resolution = Resolution(decision: decision, deviceID: nil, resolvedAt: now)
+            request.resolution = Resolution(decision: decision, resolvedAt: now, delivery: .pending)
             put(request)
             enqueue(.deliverDecision(sessionID: envelope.sessionID, requestID: request.id, nativeRequestID: request.nativeID,
                                      kind: request.kind, decision: decision), lane: thread.id)
@@ -361,9 +420,28 @@ extension DecisionContext {
         put(session)
     }
 
+    /// The agent no longer has the native session this record names, so
+    /// resuming it again would fail the same way on every turn. Closing the
+    /// record makes the next turn open a fresh one, and a fresh record has seen
+    /// nothing of the thread, so that turn carries the context over (§8.3).
+    mutating func forgetLostSession(_ record: SessionRecord) {
+        var session = record
+        state.liveSessions.remove(session.id)
+        state.sessionLastActivity.removeValue(forKey: session.id)
+        session.status = .closed
+        session.nativeSessionID = nil
+        session.context = nil
+        put(session)
+    }
+
     /// After a host restart (§6.6): running work is interrupted and settled,
     /// sessions become resumable, and queued work continues.
     mutating func recover() {
+        // The previous boot's process-bound outbox is discarded. We cannot
+        // tell which writes reached a subprocess before the host stopped.
+        for id in state.requests.values.filter({ $0.resolution?.delivery == .pending }).map(\.id).sorted() {
+            recordDelivery(id, .uncertain)
+        }
         for turn in state.turns.values.filter({ $0.status.isActive }).sorted(by: { $0.id < $1.id }) {
             complete(turn.id, .interrupted, requestCancelReason: "host_restart", interruptionError: DomainError(VPErrorCode.turnInterruptedByRestart))
         }
@@ -380,7 +458,9 @@ extension DecisionContext {
         for session in state.sessions.values.filter({ $0.status != .closed }).sorted(by: { $0.id < $1.id }) {
             markDisconnected(session)
         }
+        let budgetGates = recoverDelegationLimits()
         for var request in state.requests.values.filter({ $0.status == .open }).sorted(by: { $0.id < $1.id }) {
+            if budgetGates.contains(request.id) { continue }
             request.status = .cancelled
             request.cancelReason = "host_restart"
             put(request)
@@ -412,7 +492,10 @@ extension DecisionContext {
     // MARK: Derived state
 
     mutating func finish() -> Decision {
+        returnDelegations()
+        advancePipelines()
         if scheduleAfterSettlement { schedule() }
+        for project in radarProjects.sorted() { updateOverlaps(project) }
         var affected = bumped
         for key in order {
             switch key {
@@ -434,7 +517,7 @@ extension DecisionContext {
         for threadID in affected.sorted() {
             guard var thread = state.threads[threadID] else { continue }
             let before = thread
-            Self.derive(&thread, in: state)
+            Self.derive(&thread, in: state, at: now)
             if bumped.contains(threadID) { thread.updatedAt = now }
             if thread != before {
                 state.threads[threadID] = thread
@@ -468,11 +551,12 @@ extension DecisionContext {
                                               VPErrorCode.providerAuthModeNotAllowed]
 
     /// Thread status, group and counters (§5.3, requirements §5.11).
-    static func derive(_ thread: inout ThreadRecord, in state: EngineState) {
+    static func derive(_ thread: inout ThreadRecord, in state: EngineState, at now: Date) {
         // A one-shot route does not replace the composer's session. A newly
         // selected agent/model must not inherit the old window or percentage.
-        thread.context = nil
-        if let id = thread.activeSessionID, let session = state.sessions[id], let instance = state.instances[thread.selection.instance],
+        thread.context = chatContext(thread, in: state)
+        if thread.chat == nil, let id = thread.activeSessionID, let session = state.sessions[id],
+           let instance = state.instances[thread.selection.instance],
            let context = session.context, context.modelID == model(thread.selection, on: instance)?.id {
             var selection = thread.selection
             bindDefault(&selection, on: instance)
@@ -480,8 +564,13 @@ extension DecisionContext {
                 thread.context = context
             }
         }
-        let pending = state.openRequests(presentedIn: thread.id)
-        thread.pendingRequestCount = pending.count
+        // MA-31/53. A forwarded approval blocks its own task as well as
+        // appearing in the parent. Only the presenter contributes a badge.
+        let pending = state.requests.values.filter {
+            $0.status == .open && ($0.presentThreadID == thread.id || $0.threadID == thread.id)
+        }
+        thread.pendingRequestCount = pending.count { $0.presentThreadID == thread.id }
+        thread.delegation?.requestWait?.update(turnID: thread.activeTurnID, pending: pending, at: now)
         thread.statusError = nil
 
         let status: ThreadStatus
@@ -491,6 +580,8 @@ extension DecisionContext {
             status = .waitingAnswer
         } else if !pending.isEmpty {
             status = pending.contains(where: { $0.kind == .browserHandoff }) && pending.count == 1 ? .waitingHandback : .waitingApproval
+        } else if thread.pipeline?.isRunning == true && thread.workspace.isReady {
+            status = .running
         } else if let active = thread.activeTurnID.flatMap({ state.turns[$0] }) {
             // The thread only starts up for a real open/resume. The turn
             // itself must still wait for turnStarted before Stop or Steer.
@@ -520,17 +611,25 @@ extension DecisionContext {
                 status = .interrupted
                 thread.statusError = last.error
             default:
-                // A finished turn whose changes nobody has looked at yet (§5.11).
-                status = thread.unreviewedTurnID == last.id ? .needsReview : (Self.awaitsHandback(thread.id, state) ? .waitingHandback : .idle)
+                status = Self.awaitsHandback(thread.id, state) ? .waitingHandback : .idle
             }
         } else {
             status = Self.awaitsHandback(thread.id, state) ? .waitingHandback : .idle
         }
         thread.status = status
         let shown = thread.activeTurnID.flatMap { state.turns[$0] } ?? thread.lastTurnID.flatMap { state.turns[$0] }
+        // MA-50. While waiting for a slot, presence belongs to the next
+        // speaker. A queued message never displaces a member still running.
+        if thread.chat != nil || thread.delegation?.role.member != nil {
+            let queued = thread.queuedTurnIDs.first.flatMap { state.turns[$0] }
+            if let speaker = thread.activeTurnID.flatMap({ state.turns[$0] }) ?? queued ?? shown {
+                thread.lastMemberID = speaker.role?.member?.id
+            }
+        }
         thread.turnStartedAt = shown?.startedAt ?? thread.turnStartedAt
         thread.turnCompletedAt = shown.map { $0.status.isTerminal ? $0.completedAt : nil } ?? thread.turnCompletedAt
-        thread.weakAttention = status == .needsReview || status == .waitingHandback
+        thread.weakAttention = status == .waitingHandback
+            || (!pending.isEmpty && thread.pendingRequestCount == 0)
 
         thread.group = switch thread.lifecycle {
         case .archived: .archived
@@ -545,7 +644,7 @@ extension DecisionContext {
 extension ThreadStatus {
     public var needsYou: Bool {
         switch self {
-        case .waitingApproval, .waitingAnswer, .waitingGate, .needsReview, .failed, .limited, .cannotRun, .waitingHandback, .interrupted: true
+        case .waitingApproval, .waitingAnswer, .waitingGate, .failed, .limited, .cannotRun, .waitingHandback, .interrupted: true
         case .idle, .queued, .preparing, .starting, .running: false
         }
     }

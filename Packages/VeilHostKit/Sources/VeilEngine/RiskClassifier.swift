@@ -84,6 +84,11 @@ public enum RiskClassifier {
         }
         if arguments.contains(where: touchesSecrets) { return .high }
         if arguments.contains(where: { $0 == "-delete" || $0 == "-exec" || $0 == "-execdir" || $0 == "-ok" || $0 == "-okdir" }) { return .high }
+        // `fd` runs a command per match with `-x`/`--exec` and per batch with `-X`/`--exec-batch`;
+        // `rg` pipes every match through the `--pre` binary. Both turn a read-only search
+        // into execution of whatever the arguments name.
+        if tool == "fd", arguments.contains(where: { $0 == "-x" || $0 == "-X" || $0 == "--exec" || $0 == "--exec-batch" || $0.hasPrefix("--exec=") || $0.hasPrefix("--exec-batch=") }) { return .high }
+        if tool == "rg", arguments.contains(where: { $0 == "--pre" || $0.hasPrefix("--pre=") }) { return .high }
         let outside = arguments.contains { isOutside($0, workspace) }
 
         if tool == "git" {
@@ -283,21 +288,33 @@ enum ShellLexer {
     }
 
     static func segments(_ line: String) -> [Segment]? {
+        // Private-use sentinels mark unquoted braces inside words so brace
+        // expansion can tell them apart from quoted/literal braces.
+        guard !line.contains("\u{E000}"), !line.contains("\u{E001}") else { return nil }
         var segments: [Segment] = []
         var current = Segment()
         var word = ""
         var inWord = false
         var pendingRedirect = false
+        var expansionFailed = false
+        var expansionBudget = 64
         var quote: Character?
+        var ansiCQuote = false
         var characters = Array(line)[...]
 
         func finishWord() {
             guard inWord else { return }
+            guard let expanded = expandBraces(word, budget: &expansionBudget) else {
+                expansionFailed = true
+                word = ""
+                inWord = false
+                return
+            }
             if pendingRedirect {
-                if !word.hasPrefix("&") { current.redirections.append(word) }
+                for piece in expanded where !piece.hasPrefix("&") { current.redirections.append(piece) }
                 pendingRedirect = false
             } else {
-                current.words.append(word)
+                current.words.append(contentsOf: expanded)
             }
             word = ""
             inWord = false
@@ -309,11 +326,22 @@ enum ShellLexer {
         }
 
         while let character = characters.popFirst() {
+            if ansiCQuote {
+                if character == "'" {
+                    ansiCQuote = false
+                } else if character == "\\" {
+                    guard let decoded = decodeANSICEscape(&characters) else { return nil }
+                    word.append(decoded)
+                } else {
+                    word.append(character)
+                }
+                continue
+            }
             if let open = quote {
                 if character == open {
                     quote = nil
                 } else if open == "\"", character == "\\", let next = characters.popFirst() {
-                    word.append(next)
+                    if next != "\n" { word.append(next) }
                 } else if open == "\"", character == "`" || (character == "$" && characters.first == "(") {
                     return nil
                 } else {
@@ -327,19 +355,34 @@ enum ShellLexer {
                 inWord = true
             case "\\":
                 guard let next = characters.popFirst() else { return nil }
-                word.append(next)
+                // Backslash-newline is a line continuation: both characters vanish
+                // before the shell tokenizes, so `r\\<newline>m` is the word `rm`.
+                if next != "\n" { word.append(next) }
                 inWord = true
             case "`":
                 return nil
             case "$" where characters.first == "(":
                 return nil
+            case "$" where characters.first == "'":
+                // ANSI-C quoting: `$'\\x2f'` is the character `/`; decode escapes so
+                // downstream matching sees what the shell would execute.
+                characters.removeFirst()
+                ansiCQuote = true
+                inWord = true
+            case "$" where characters.first == "\"":
+                // Locale quoting `$"..."` behaves as double quoting in the C locale;
+                // translations cannot invent attacker-controlled content.
+                inWord = true
             case " ", "\t":
                 finishWord()
             case "\n", ";":
                 finishSegment()
-            case "(", ")", "{", "}":
+            case "(", ")":
                 finishWord()
                 current.words.append(String(character))
+            case "{", "}":
+                word.append(character == "{" ? "\u{E000}" : "\u{E001}")
+                inWord = true
             case "&", "|":
                 if characters.first == character {
                     characters.removeFirst()
@@ -363,9 +406,194 @@ enum ShellLexer {
                 inWord = true
             }
         }
-        guard quote == nil, !pendingRedirect || inWord else { return nil }
+        guard quote == nil, !ansiCQuote else { return nil }
         finishSegment()
+        guard !expansionFailed, !pendingRedirect else { return nil }
         return segments
+    }
+
+    /// Expands unquoted brace groups (marked with private-use sentinels) the way
+    /// zsh/bash would: comma lists and numeric/letter ranges, cartesian-producted.
+    /// Expansion deliberately over-approximates (quoted commas count as separators),
+    /// so the output is a superset of what the shell can produce — safe for scanning.
+    /// Returns nil when the expansion exceeds the budget.
+    private static func expandBraces(_ word: String, budget: inout Int) -> [String]? {
+        guard word.contains("\u{E000}") else { return [word] }
+        // Literal and unmatched groups also recurse, without consuming output budget.
+        guard word.utf8.count <= 16_384, word.lazy.filter({ $0 == "\u{E000}" }).prefix(65).count <= 64 else { return nil }
+        guard let expanded = expandBraceWord(word, budget: &budget) else { return nil }
+        return expanded.map { piece in
+            piece.replacingOccurrences(of: "\u{E000}", with: "{").replacingOccurrences(of: "\u{E001}", with: "}")
+        }
+    }
+
+    private static func expandBraceWord(_ word: String, budget: inout Int) -> [String]? {
+        let characters = Array(word)
+        guard let openIndex = characters.firstIndex(of: "\u{E000}") else { return [word] }
+        var depth = 0
+        var closeIndex: Int?
+        var index = openIndex
+        while index < characters.count {
+            if characters[index] == "\u{E000}" { depth += 1 }
+            if characters[index] == "\u{E001}" {
+                depth -= 1
+                if depth == 0 { closeIndex = index; break }
+            }
+            index += 1
+        }
+        guard let close = closeIndex else {
+            // Unmatched open brace: literal per shell rules; keep scanning the rest.
+            let head = String(characters[0 ..< openIndex]) + "{"
+            guard let rest = expandBraceWord(String(characters[(openIndex + 1)...]), budget: &budget) else { return nil }
+            return rest.map { head + $0 }
+        }
+        let inner = Array(characters[(openIndex + 1) ..< close])
+        let alternatives = braceAlternatives(inner)
+        let prefix = String(characters[0 ..< openIndex])
+        let suffix = String(characters[(close + 1)...])
+        guard let suffixExpanded = expandBraceWord(suffix, budget: &budget) else { return nil }
+        guard let alternatives else {
+            // No comma or range: the group is literal; continue after it.
+            let literal = prefix + "{" + String(inner).replacingOccurrences(of: "\u{E000}", with: "{").replacingOccurrences(of: "\u{E001}", with: "}") + "}"
+            return suffixExpanded.map { literal + $0 }
+        }
+        // An empty range signals an invalid or unrepresentable expansion.
+        guard !alternatives.isEmpty, alternatives.count <= budget else { return nil }
+        var output: [String] = []
+        for alternative in alternatives {
+            guard let alternativeExpanded = expandBraceWord(alternative, budget: &budget) else { return nil }
+            for piece in alternativeExpanded {
+                for tail in suffixExpanded {
+                    budget -= 1
+                    guard budget >= 0 else { return nil }
+                    output.append(prefix + piece + tail)
+                }
+            }
+        }
+        return output
+    }
+
+    /// Splits brace-group content into alternatives at depth-zero commas, or expands
+    /// a numeric/letter range. Returns nil when the content is neither (literal group).
+    private static func braceAlternatives(_ inner: [Character]) -> [String]? {
+        var depth = 0
+        var parts: [String] = []
+        var currentPart = ""
+        var hasComma = false
+        for character in inner {
+            if character == "\u{E000}" { depth += 1; currentPart.append(character); continue }
+            if character == "\u{E001}" { depth -= 1; currentPart.append(character); continue }
+            if character == ",", depth == 0 {
+                parts.append(currentPart)
+                currentPart = ""
+                hasComma = true
+                continue
+            }
+            currentPart.append(character)
+        }
+        if hasComma {
+            parts.append(currentPart)
+            return parts
+        }
+        let content = String(inner)
+        if let range = braceRange(content) { return range }
+        return nil
+    }
+
+    private static func braceRange(_ content: String) -> [String]? {
+        let pattern = #"^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$|^([a-zA-Z])\.\.([a-zA-Z])(?:\.\.(-?\d+))?$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)) else { return nil }
+        func group(_ index: Int) -> String? {
+            let range = match.range(at: index)
+            guard range.location != NSNotFound, let swiftRange = Range(range, in: content) else { return nil }
+            return String(content[swiftRange])
+        }
+        let numeric = group(1) != nil
+        let start: Int, end: Int
+        var width = 0
+        if let a = group(1), let b = group(2) {
+            guard let from = Int(a), let to = Int(b) else { return [] }
+            start = from
+            end = to
+            if [a, b].contains(where: { $0.hasPrefix("-0") || ($0.hasPrefix("0") && $0.count > 1) }) {
+                width = max(a.count, b.count)
+            }
+        } else {
+            guard let a = group(4)?.first?.asciiValue, let b = group(5)?.first?.asciiValue else { return [] }
+            start = Int(a)
+            end = Int(b)
+        }
+        guard let step = Int(group(numeric ? 3 : 6) ?? "1"), step != 0, step != .min else { return [] }
+        let (distance, overflow) = end.subtractingReportingOverflow(start)
+        guard !overflow, distance.magnitude < 1024 else { return [] }
+        let stride = abs(step)
+        let count = abs(distance) / stride + 1
+        guard count <= 64 else { return [] }
+        // Every value lies between the endpoints. Never step past the last value.
+        return (0..<count).map { index in
+            let value = start + index * (distance >= 0 ? stride : -stride)
+            if !numeric { return String(Unicode.Scalar(UInt8(value))) }
+            let sign = value < 0 ? "-" : ""
+            let digits = String(value.magnitude)
+            return sign + String(repeating: "0", count: max(0, width - sign.count - digits.count)) + digits
+        }
+    }
+
+    /// Decodes one escape sequence after a backslash inside `$'...'`.
+    /// Only hex/octal/unicode escapes can produce attacker-chosen printable bytes;
+    /// unknown escapes decode to the character itself, which is never worse.
+    private static func decodeANSICEscape(_ characters: inout ArraySlice<Character>) -> Character? {
+        guard let escaped = characters.popFirst() else { return nil }
+        switch escaped {
+        case "a": return "\u{7}"
+        case "b": return "\u{8}"
+        case "e", "E": return "\u{1b}"
+        case "f": return "\u{c}"
+        case "n": return "\n"
+        case "r": return "\r"
+        case "t": return "\t"
+        case "v": return "\u{b}"
+        case "\\", "'", "\"", "?": return escaped
+        case "x":
+            var hex = ""
+            while hex.count < 2, let digit = characters.first, digit.isHexDigit {
+                hex.append(characters.popFirst()!)
+            }
+            guard !hex.isEmpty, let value = UInt32(hex, radix: 16), let scalar = Unicode.Scalar(value) else { return nil }
+            return Character(scalar)
+        case "u", "U":
+            var hex = ""
+            if characters.first == "{" {
+                characters.removeFirst()
+                while let digit = characters.first, digit != "}" {
+                    hex.append(characters.popFirst()!)
+                    guard hex.count <= 8 else { return nil }
+                }
+                guard characters.popFirst() == "}" else { return nil }
+            } else {
+                let limit = escaped == "u" ? 4 : 8
+                while hex.count < limit, let digit = characters.first, digit.isHexDigit {
+                    hex.append(characters.popFirst()!)
+                }
+            }
+            guard !hex.isEmpty, let value = UInt32(hex, radix: 16), let scalar = Unicode.Scalar(value) else { return nil }
+            return Character(scalar)
+        case "c":
+            guard let control = characters.popFirst(), let ascii = control.asciiValue else { return nil }
+            let value: UInt32 = control == "?" ? 0x7f : UInt32(ascii & 0x1f)
+            guard let scalar = Unicode.Scalar(value) else { return nil }
+            return Character(scalar)
+        case "0"..."7":
+            var octal = String(escaped)
+            while octal.count < 3, let digit = characters.first, digit >= "0", digit <= "7" {
+                octal.append(characters.popFirst()!)
+            }
+            guard let value = UInt32(octal, radix: 8), let scalar = Unicode.Scalar(value) else { return nil }
+            return Character(scalar)
+        default:
+            return escaped
+        }
     }
 }
 

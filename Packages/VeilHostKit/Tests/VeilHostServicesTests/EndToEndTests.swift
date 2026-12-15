@@ -33,8 +33,7 @@ struct Fixture {
 
     func client() async throws -> VPClient {
         let client = VPClient(transport: try UnixSocketConnector.connect(path: socket))
-        let hello = try await client.handshake(kind: .cli, appVersion: "test")
-        #expect(hello.scope == .full)
+        _ = try await client.handshake(kind: .cli, appVersion: "test")
         return client
     }
 
@@ -83,6 +82,27 @@ private func replayInstance(_ client: VPClient) async throws -> String {
 }
 
 @Suite(.serialized) struct EndToEndTests {
+    @Test func hostAcceptsOnlyItsOwnSchema() async throws {
+        let fixture = Fixture()
+        let host = try await fixture.start()
+        defer { Task { await host.shutdown() } }
+        let other = String(repeating: "0", count: 64)
+        for fingerprint in ["", other, VPProtocol.schemaFingerprint] {
+            let connection = try UnixSocketConnector.connect(path: fixture.socket)
+            var frames = connection.inbound.makeAsyncIterator()
+            connection.send(.with { $0.hello = .with { $0.version = VPProtocol.current; $0.schemaFingerprint = fingerprint; $0.kind = .cli } })
+            let response = try #require(try await frames.next())
+            if fingerprint == VPProtocol.schemaFingerprint {
+                #expect(!response.hello.hasError)
+                #expect(response.hello.schemaFingerprint == VPProtocol.schemaFingerprint)
+            } else {
+                #expect(response.hello.error.code == VPErrorCode.protocolUnsupportedVersion)
+                #expect(response.hello.error.args["client"] == VPProtocol.shortFingerprint(fingerprint))
+            }
+            connection.close()
+        }
+    }
+
     @Test func sessionContextSurvivesReconnectAndRestart() async throws {
         let fixture = Fixture()
         let reading = ContextUsage(usedTokens: 31415, windowTokens: 100000, autoCompactTokens: 85000)
@@ -204,7 +224,10 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         let resumed = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: waiting.cursor)
         let finished = try await follow(resumed.items, into: waiting, apply: { model, item in
             model.apply(try VPThreadUpdate(serializedBytes: item.payload), seq: item.seq)
-        }, until: { $0.thread?.status == .idle && $0.turns.values.allSatisfy { $0.status == .completed } })
+        }, until: {
+            $0.thread?.status == .idle && $0.turns.values.allSatisfy { $0.status == .completed }
+                && $0.recentDecisions.first?.delivery == .confirmed
+        })
         let timeline = finished.timeline
         #expect(timeline.first?.kind == .userMessage)
         #expect(timeline.first?.text == "Tidy up the README")
@@ -213,6 +236,12 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         #expect(timeline.contains { $0.kind == .command && $0.status == .completed && $0.command.exitCode == 0 })
         #expect(timeline.allSatisfy { $0.status != .inProgress })
         #expect(finished.openRequests.isEmpty)
+        #expect(finished.recentDecisions.first?.requestID == request.id)
+        let audit: VPAuditPage = try await client.call(.auditList, VPAuditQuery())
+        let first = try #require(audit.entries.first { $0.requestID == request.id })
+        #expect(first.threadID == created.threadID && first.source == "cli" && first.outcome == "accept")
+        #expect(first.commandSummary == "ls" && audit.entries.filter { $0.requestID == request.id }.count == 1)
+        #expect(finished.recentDecisions.first?.delivery == .confirmed)
 
         // A fresh snapshot agrees with the incrementally built model.
         let fresh = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID })
@@ -221,6 +250,8 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         }, until: { $0.hasSnapshot })
         #expect(snapshot.timeline.map(\.text) == timeline.map(\.text))
         #expect(snapshot.timeline.map(\.status) == timeline.map(\.status))
+        #expect(snapshot.recentDecisions == finished.recentDecisions)
+        #expect(snapshot.openRequests.isEmpty)
 
         let page: VPThreadPageResponse = try await client.call(.threadPage, VPThreadPageRequest.with {
             $0.threadID = created.threadID
@@ -255,9 +286,9 @@ private func replayInstance(_ client: VPClient) async throws -> String {
             model.apply(try VPThreadUpdate(serializedBytes: item.payload), seq: item.seq)
         }
         let stream = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID })
-        let review = try await follow(stream.items, into: ThreadModel(), apply: apply, until: { $0.thread?.status == .needsReview })
-        #expect(review.thread?.weakAttention == true)
-        #expect(review.thread?.group == .needsYou)
+        let review = try await follow(stream.items, into: ThreadModel(), apply: apply, until: { $0.thread?.status == .idle && $0.turns.values.contains { $0.hasChangeStats } })
+        #expect(review.thread?.weakAttention == false)
+        #expect(review.thread?.group == .inProgress)
         #expect(review.thread?.turnStartedAtMs ?? 0 > 0)
         #expect(review.thread?.turnCompletedAtMs ?? 0 >= review.thread?.turnStartedAtMs ?? 0)
         let turn = try #require(review.turns.values.first)
@@ -284,20 +315,15 @@ private func replayInstance(_ client: VPClient) async throws -> String {
             let _: VPDiffReadResponse = try await client.call(.diffRead, VPDiffReadRequest.with { $0.threadID = created.threadID })
         }
 
-        let _: VPEmpty = try await client.call(.threadMarkReviewed, VPThreadMarkReviewedRequest.with { $0.threadID = created.threadID })
-        let resumed = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: review.cursor)
-        let settled = try await follow(resumed.items, into: review, apply: apply, until: { $0.thread?.status == .idle })
-        #expect(settled.thread?.group == .inProgress)
-
         // Removing one of two new lines is -1 for this turn, +1 for the
         // thread. Subsequent edits outside the thread belong to neither.
         let _: VPTurnSendResponse = try await client.call(.turnSend, VPTurnSendRequest.with {
             $0.threadID = created.threadID
             $0.message = .with { $0.text = "Keep just the first line" }
         })
-        let updates = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: settled.cursor)
-        let edited = try await follow(updates.items, into: settled, apply: apply, until: {
-            $0.turns.count == 2 && $0.thread?.status == .needsReview
+        let updates = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with { $0.threadID = created.threadID }, resume: review.cursor)
+        let edited = try await follow(updates.items, into: review, apply: apply, until: {
+            $0.turns.count == 2 && $0.thread?.status == .idle && $0.turns.values.allSatisfy { $0.hasChangeStats }
         })
         let summary = try #require(edited.thread)
         try "unrelated\n".write(toFile: summary.workspacePath + "/external.txt", atomically: true, encoding: .utf8)
@@ -388,7 +414,11 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         let again: VPAttachment = try await client.call(.blobPut, VPBlobPutRequest.with { $0.fileName = "Screen Shot.png"; $0.data = png })
         #expect(again.blobID == uploaded.blobID)
 
-        let referenced = "\(fixture.directory)/notes.md"
+        // A file elsewhere on the host; the data directory itself is never attachable.
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("veil-notes-\(UUID().uuidString.prefix(8))").path
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: outside) }
+        let referenced = "\(outside)/notes.md"
         try "# Notes\n".write(toFile: referenced, atomically: true, encoding: .utf8)
         let created: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
             $0.selection = .with { $0.instanceID = instance }
@@ -479,32 +509,22 @@ private func replayInstance(_ client: VPClient) async throws -> String {
         again.close()
     }
 
-    @Test func callsAreAuthorizedOneByOne() async throws {
+    @Test func callsNeedTheHandshakeFirst() async throws {
         let fixture = Fixture()
         let host = try await fixture.start()
         defer { Task { await host.shutdown() } }
 
         let (hostSide, clientSide) = InMemoryTransport.pair()
-        host.serve(hostSide, origin: .device(DeviceID.make()), scope: .readOnly)
+        host.serve(hostSide)
         let client = VPClient(transport: clientSide)
 
         await #expect(throws: VPRemoteError(code: VPErrorCode.protocolHelloRequired)) {
             let _: VPHostInfo = try await client.call(.hostInfo)
         }
-        let hello = try await client.handshake(kind: .iosApp, appVersion: "test")
-        #expect(hello.scope == .readOnly)
+        let hello = try await client.handshake(kind: .cli, appVersion: "test")
         #expect(!hello.hostID.isEmpty)
         let info: VPHostInfo = try await client.call(.hostInfo)
         #expect(info.hostID == hello.hostID)
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "turn.send"])) {
-            let _: VPTurnSendResponse = try await client.call(.turnSend, VPTurnSendRequest.with { $0.threadID = "thr_x" })
-        }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "request.respond"])) {
-            let _: VPEmpty = try await client.call(.requestRespond)
-        }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": "surface.prewarm"])) {
-            let _: VPEmpty = try await client.call(.surfacePrewarm)
-        }
         client.close()
     }
 
@@ -604,33 +624,6 @@ private func replayInstance(_ client: VPClient) async throws -> String {
                 $0.mediaType = "text/plain"
             }])
         }
-    }
-
-    @Test func remoteDeviceIsDeniedLocalOnlyHostOperations() async throws {
-        let fixture = Fixture()
-        let host = try await fixture.start()
-        defer { Task { await host.shutdown() } }
-        let (hostSide, clientSide) = InMemoryTransport.pair()
-        host.serve(hostSide, origin: .device(DeviceID.make()), scope: .full)
-        let remote = VPClient(transport: clientSide)
-        _ = try await remote.handshake(kind: .iosApp, appVersion: "test")
-
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": VPOperation.projectAdd.rawValue])) {
-            let _: VPProjectAddResponse = try await remote.call(.projectAdd, VPProjectAddRequest.with { $0.path = fixture.directory })
-        }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": VPOperation.projectUpdate.rawValue])) {
-            let _: VPProjectUpdateResponse = try await remote.call(.projectUpdate, VPProjectUpdateRequest.with {
-                $0.projectID = "prj_01jf3q6z9ve2s8x4tqk5m7c0zz"
-                $0.name = "Remote Rename"
-            })
-        }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": VPOperation.projectDelete.rawValue])) {
-            let _: VPEmpty = try await remote.call(.projectDelete, VPProjectDeleteRequest.with { $0.projectID = "prj_01jf3q6z9ve2s8x4tqk5m7c0zz" })
-        }
-        await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": VPOperation.settingsPut.rawValue])) {
-            let _: VPHostSettings = try await remote.call(.settingsPut, VPSettingsPutRequest())
-        }
-        remote.close()
     }
 
     @Test func shellSubscriptionCatchUpFiltersUnrelatedEvents() async throws {

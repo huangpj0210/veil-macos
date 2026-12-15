@@ -68,6 +68,8 @@ struct Harness {
 extension Effect {
     var name: String {
         switch self {
+        case .summarize: "summarize"
+        case .verifyPipeline: "verifyPipeline"
         case .prepareWorkspace: "prepareWorkspace"
         case let .captureCheckpoint(effect): "checkpoint.\(effect.phase.rawValue)"
         case .preserveWorktreeRecovery: "preserveWorktreeRecovery"

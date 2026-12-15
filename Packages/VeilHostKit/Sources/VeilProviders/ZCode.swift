@@ -265,7 +265,7 @@ final class ZCodeAppServer: PooledServer, Sendable {
             throw ProviderFailure(VPErrorCode.providerProcessExited, ["driver": "zcode", "reason": "spawn"])
         }
         request.processObserver?.started(process.stamp, kind: "zcode", owner: request.sessionID.rawValue)
-        let trace = ProtocolTrace.open(in: request.traceDirectory, driver: "zcode", owner: request.sessionID.rawValue)
+        let trace = ProtocolTrace.open(in: request.traceDirectory, diagnostics: request.diagnostics, driver: "zcode", owner: request.sessionID.rawValue)
         return ZCodeAppServer(rpc: JSONRPCConnection(process: process, trace: trace), process: process, observer: request.processObserver, plans: installation.standaloneCatalog?.activated(in: request.environment))
     }
 
@@ -275,15 +275,17 @@ final class ZCodeAppServer: PooledServer, Sendable {
         self.rpc = rpc
         self.process = process
         self.exitReporter = exitReporter ?? ProcessExitReporter(observer: observer, process: process)
+        if let process {
+            stderrTail.drain(process.stderr)
+        }
         Task.detached { [self] in
             for await message in rpc.incoming { route(message) }
             let status = await process?.wait()
             self.exitReporter?.report()
-            let error = DomainError(VPErrorCode.providerProcessExited, ["driver": "zcode", "status": status.map(String.init) ?? "closed"])
+            await stderrTail.settle()
+            let error = ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": "zcode", "status": status.map(String.init) ?? "closed"]))
             for session in lifecycle.allSessions { session.exited(error) }
-        }
-        if let process {
-            stderrTail.drain(process.stderr)
         }
     }
 
@@ -602,7 +604,7 @@ final class ZCodeSession: ProviderSession {
     }
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
-        guard let pending = state.withLock({ $0.pending.removeValue(forKey: nativeRequestID) }) else { return }
+        guard let pending = state.withLock({ $0.pending.removeValue(forKey: nativeRequestID) }) else { throw DecisionSendError.notPending }
         let result: JSONValue? = switch pending.method {
         case "interaction/requestPermission":
             ZCodeMapping.permissionResponse(options: pending.params["options"]?.array ?? [], decision: decision)
@@ -611,7 +613,7 @@ final class ZCodeSession: ProviderSession {
         default:
             nil
         }
-        guard let result else { return }
+        guard let result, !pending.ids.isEmpty else { throw DecisionSendError.notPending }
         state.withLock { state in
             if state.settledRequests[nativeRequestID] == nil {
                 state.settledOrder.append(nativeRequestID)
@@ -622,9 +624,11 @@ final class ZCodeSession: ProviderSession {
             }
             state.settledRequests[nativeRequestID] = result
         }
-        for reqID in pending.ids {
-            server.rpc.respond(id: reqID, result: result)
+        var written = true
+        for reqID in pending.ids where !server.rpc.writeResponse(id: reqID, result: result) {
+            written = false
         }
+        guard written else { throw DecisionSendError.incompleteWrite }
         if decision.kind == .cancel {
             try? await interrupt()
         }

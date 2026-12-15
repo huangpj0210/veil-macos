@@ -27,7 +27,7 @@ import VeilSurfaces
         #expect(await harness.threadStatus() == .waitingApproval)
         #expect(await harness.turnStatus() == .waitingRequest)
 
-        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "allow"), signatureVerified: false))
+        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "allow")))
         let result = await call.value
         #expect(result.json["error"]?["code"]?.string == "engine_unavailable", "\(result.json)")
         #expect(harness.hasGrant)
@@ -43,7 +43,7 @@ import VeilSurfaces
         defer { Task { await harness.shutdown() } }
         let call = Task { await harness.call("veil_browser_open", ["url": "about:blank"]) }
         let request = try await harness.waitForAccessRequest()
-        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline, optionID: "deny"), signatureVerified: false))
+        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline, optionID: "deny")))
         let result = await call.value
         #expect(result.json["error"]?["code"]?.string == "surface_not_allowed", "\(result.json)")
         #expect(!harness.hasGrant)
@@ -73,7 +73,7 @@ import VeilSurfaces
         #expect(request.risk == .medium)
         #expect(await harness.turnStatus() == .waitingRequest)
 
-        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "allow"), signatureVerified: false))
+        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .accept, optionID: "allow")))
         let result = await call.value
         #expect(result.json["error"]?["code"]?.string == "engine_unavailable", "\(result.json)")
         #expect(await harness.allowedSites().contains("example.com"))
@@ -98,7 +98,7 @@ import VeilSurfaces
         let openCall = Task { await harness.call("veil_browser_open", ["url": "https://127.evil.com/"]) }
         let request = try await harness.waitForSiteRequest("127.evil.com")
         #expect(request.kind == .browserSite)
-        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline, optionID: "deny"), signatureVerified: false))
+        try await harness.processor.submit(.respondToRequest(requestID: request.id, decision: RequestDecision(kind: .decline, optionID: "deny")))
         let result = await openCall.value
         #expect(result.json["error"]?["code"]?.string == "site_not_allowed", "\(result.json)")
 

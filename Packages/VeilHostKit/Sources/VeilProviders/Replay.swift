@@ -338,7 +338,14 @@ final class ReplaySession: ProviderSession {
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
         let waiter = state.withLock { $0.waiting.removeValue(forKey: nativeRequestID) }
-        waiter?.resume(returning: decision)
+        guard let waiter else { throw DecisionSendError.notPending }
+        waiter.resume(returning: decision)
+    }
+
+    func deliverDecision(requestID: RequestID, nativeRequestID: String, kind: RequestKind,
+                         decision: RequestDecision) async throws -> DecisionDelivery {
+        try await respond(nativeRequestID: nativeRequestID, kind: kind, decision: decision)
+        return .confirmed
     }
 
     func close() async {

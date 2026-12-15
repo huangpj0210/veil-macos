@@ -26,7 +26,7 @@ struct InboundMCPTests {
         return (status, parsed)
     }
 
-    @Test func disabledByDefaultAndLocalOnlyManagementAndReadOnlyGating() async throws {
+    @Test func disabledByDefaultAndReadOnlyGating() async throws {
         let fixture = Fixture()
         defer { try? FileManager.default.removeItem(atPath: fixture.directory) }
         var config = fixture.configuration()
@@ -53,18 +53,6 @@ struct InboundMCPTests {
             body: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"]
         )
         #expect(disabledProbe.status == 403)
-
-        // Remote device with .full scope cannot inspect or mutate inbound MCP config
-        let (a, b) = InMemoryTransport.pair()
-        host.serve(a, origin: .device(DeviceID.make()), scope: .full)
-        let remoteClient = VPClient(transport: b)
-        _ = try await remoteClient.handshake(kind: .macApp, appVersion: "test")
-        for op: VPOperation in [.mcpInboundGet, .mcpInboundPut, .mcpInboundRotate] {
-            await #expect(throws: VPRemoteError(code: VPErrorCode.notAuthorized, args: ["op": op.rawValue])) {
-                let _: VPInboundMcpStatus = try await remoteClient.call(op, VPInboundMcpRequest())
-            }
-        }
-        remoteClient.close()
 
         // Enable Read-only locally -> mints token
         let readOnly: VPInboundMcpStatus = try await localClient.call(.mcpInboundPut, VPInboundMcpRequest.with {

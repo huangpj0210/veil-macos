@@ -151,7 +151,13 @@ import Testing
         <!doctype html><html><head><title>Inspector</title>
         <style>body{margin:0}#host{position:fixed;left:40px;top:40px;width:160px;height:48px}</style>
         </head><body>
-          <div id="host"></div>
+          <div id="host" data-v-inspector="Button.vue:2:5"></div>
+          <div style="position:fixed;left:40px;top:120px;width:160px">
+            <div style="height:40px" data-astro-source-file="Header.astro" data-astro-source-loc="1:4">Astro</div>
+            <div style="height:40px" data-insp-path="Link.tsx:1:8:div">Link</div>
+            <div style="height:40px" data-insp-path="../outside.tsx:2:3:div">Outside</div>
+            <div style="height:40px">Plain</div>
+          </div>
           <script>
             const sr = document.getElementById('host').attachShadow({ mode: 'open' });
             sr.innerHTML = '<button aria-label="Shadow Trigger" style="width:160px;height:48px">Go Shadow</button>';
@@ -170,6 +176,7 @@ import Testing
         let opened = await harness.call("veil_browser_open", ["url": JSON(base + "/")])
         #expect(opened.isError == false, "\(opened.json.text)")
 
+        try "<template>\n<button/>\n</template>".write(toFile: harness.directory + "/project/Button.vue", atomically: true, encoding: .utf8)
         let inspected = await harness.call("veil_browser_inspect", [
             "x": 100,
             "y": 64,
@@ -178,6 +185,8 @@ import Testing
         #expect(inspected.isError == false, "\(inspected.json.text)")
         #expect(inspected.image?.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]))
         let first = inspected.json["elements"]?[0]
+        #expect(first?["sourceMarker"] == nil)
+        #expect(!inspected.json.text.contains("Button.vue"))
         #expect(first?["ariaName"]?.string == "Shadow Trigger", "\(inspected.json.text)")
         #expect((first?["candidates"]?.array?.isEmpty == false), "\(inspected.json.text)")
 
@@ -193,7 +202,20 @@ import Testing
             includeCrop: true
         )
         #expect(point.name == "Shadow Trigger")
+        #expect(point.sourceLocation == "Button.vue:2:5")
         #expect(point.cropPNG?.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]))
+        for path in ["project/Header.astro", "project/Link.tsx", "outside.tsx"] {
+            try Data().write(to: URL(fileURLWithPath: harness.directory + "/" + path))
+        }
+        let expected: [String?] = ["Header.astro:1:4", "Link.tsx:1:8", nil, nil]
+        for (i, location) in expected.enumerated() {
+            let pick = try await harness.service.inspectPointForPerson(
+                surface, normalizedX: 100.0 / Double(liveSize.width),
+                normalizedY: Double(140 + 40 * i) / Double(liveSize.height), includeCrop: false
+            )
+            #expect(pick.sourceLocation == location)
+            #expect(!pick.selector.isEmpty && pick.cropPNG == nil)
+        }
         await harness.shutdown()
     }
 
@@ -429,6 +451,54 @@ import Testing
             harness.service.ackCursorArrival(surface, moveSeq: seq)
         }
         await harness.service.waitForCursorArrival(surface: surface, moveSeq: seq)
+        await harness.shutdown()
+    }
+
+    @Test func openDefaultsToPresentAndRejectsInvalidShowAndHandoffPresents() async throws {
+        guard let app = Kernel.appPath else { return }
+        let server = try LoopbackHTTPServer { _ in
+            .text(200, "<!doctype html><title>Auto Present</title><p>Ready</p>", type: "text/html")
+        }
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+
+        let harness = try await Harness(app: app)
+        defer { Task { await harness.shutdown() } }
+
+        // Omitting `show` defaults to presenting the newly opened page immediately.
+        let opened = await harness.call("veil_browser_open", ["url": JSON(base + "/")])
+        #expect(opened.isError == false, "\(opened.json.text)")
+        let surface = try #require(await harness.processor.read { state in
+            state.browserPages.values.first { $0.threadID == harness.thread && $0.status == .open }?.id
+        })
+        let stateAfterOpen = harness.service.presentState(for: harness.thread)
+        #expect(stateAfterOpen.visible == true)
+        #expect(stateAfterOpen.seq >= 1)
+        #expect(stateAfterOpen.surfaceID == surface)
+
+        // Invalid non-boolean `show` argument is rejected.
+        let badShow = await harness.call("veil_browser_open", ["url": JSON(base + "/"), "show": "yes"])
+        #expect(badShow.isError == true)
+        #expect(badShow.json["error"]?["code"]?.string == "invalid_argument")
+
+        // Hide the panel via veil_browser_present, then verify veil_browser_handoff surfaces it again.
+        let hidden = await harness.call("veil_browser_present", ["visible": false])
+        #expect(hidden.isError == false)
+        #expect(harness.service.presentState(for: harness.thread).visible == false)
+
+        let handoffTask = Task {
+            await harness.call("veil_browser_handoff", ["reason": "signin", "note": "Sign in"])
+        }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if harness.service.presentState(for: harness.thread).visible { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(harness.service.presentState(for: harness.thread).visible == true)
+        #expect(harness.service.presentState(for: harness.thread).surfaceID == surface)
+
+        _ = try? await harness.service.control(thread: harness.thread, action: "return", activePage: surface)
+        _ = await handoffTask.value
         await harness.shutdown()
     }
 }

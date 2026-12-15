@@ -349,10 +349,6 @@ enum ClaudeMapping {
         fullResultText(value).map { String($0.prefix(1000)) }
     }
 
-    static func structuredResultSummary(_ value: JSONValue?) -> String? {
-        fullStructuredResult(value).map { String($0.prefix(1000)) }
-    }
-
     static func fileChange(path fallbackPath: String?, result: JSONValue?) -> FileChangeRecord {
         let path = result?["filePath"]?.string ?? fallbackPath ?? ""
         let type = result?["type"]?.string

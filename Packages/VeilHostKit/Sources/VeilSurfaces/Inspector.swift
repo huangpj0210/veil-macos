@@ -19,6 +19,7 @@ public struct InspectedPointElement: Sendable {
     public var boxWidth: Double
     public var boxHeight: Double
     public var cropPNG: Data?
+    public var sourceLocation: String?
 }
 
 extension BrowserService {
@@ -63,7 +64,9 @@ extension BrowserService {
         let size = page.size
         let x = min(max(normalizedX, 0), 1) * Double(size.width)
         let y = min(max(normalizedY, 0), 1) * Double(size.height)
-        let elements = try await inspectCoordinates(live: page, x: x, y: y, includeNonInteractable: true)
+        guard let frame = await committedMainFrame(page) else { throw StepFailure("page_unresponsive") }
+        let elements = try await inspectCoordinates(live: page, x: x, y: y, includeNonInteractable: true,
+                                                    sourceFrame: frame)
         let primary = elements.first?.object ?? [:]
         let box = primary["boundingBox"]?.object ?? [:]
         let bx = box["x"]?.double ?? max(0, x - 24)
@@ -78,6 +81,13 @@ extension BrowserService {
                 cropPNG = Self.cropPNG(raw, rect: CGRect(x: bx, y: by, width: bw, height: bh).insetBy(dx: -8, dy: -8), scale: size.scale)
             }
         }
+        var sourceLocation: String?
+        if let marker = primary["sourceMarker"]?.string,
+           let root = await processor.read({ state in
+               state.browserPages[surface]?.threadID.flatMap { state.threads[$0]?.workspace.path }
+           }), live(surface) === page, page.driver.mainFrame == frame {
+            sourceLocation = BrowserSourceLocation.resolve(marker, workspace: root)
+        }
         return InspectedPointElement(
             role: primary["role"]?.string ?? "",
             name: primary["ariaName"]?.string ?? "",
@@ -90,13 +100,17 @@ extension BrowserService {
             boxY: by / Double(max(1, size.height)),
             boxWidth: bw / Double(max(1, size.width)),
             boxHeight: bh / Double(max(1, size.height)),
-            cropPNG: cropPNG
+            cropPNG: cropPNG,
+            sourceLocation: sourceLocation
         )
     }
 
-    private func inspectCoordinates(live: LivePage, x: Double, y: Double, includeNonInteractable: Bool) async throws -> [JSON] {
-        guard let main = live.driver.mainFrame else { throw StepFailure("page_unresponsive") }
-        let rawItems = try await live.driver.helper("inspectPoint", frame: main.id, [JSON(x), JSON(y), JSON(includeNonInteractable)])
+    private func inspectCoordinates(live: LivePage, x: Double, y: Double, includeNonInteractable: Bool,
+                                    sourceFrame: FrameRecord? = nil) async throws -> [JSON] {
+        guard let main = await committedMainFrame(live) else { throw StepFailure("page_unresponsive") }
+        let includeSource = sourceFrame == main && BrowserSourceLocation.eligible(main.url)
+        let rawItems = try await live.driver.helper("inspectPoint", frame: main.id,
+                                                    [JSON(x), JSON(y), JSON(includeNonInteractable), JSON(includeSource)])
         var items = rawItems.array ?? []
 
         // If top hit is an iframe, inspect inside that child frame and prepend frame=... selector candidates.
@@ -111,8 +125,10 @@ extension BrowserService {
                 if let src = firstObj["iframeSrc"]?.string, !src.isEmpty, !frame.url.contains(src), !src.contains(frame.url) {
                     continue
                 }
-                if let childRaw = try? await live.driver.helper("inspectPoint", frame: frame.id, [JSON(localX), JSON(localY), JSON(includeNonInteractable)]),
-                   var childItems = childRaw.array, !childItems.isEmpty {
+                let childSource = includeSource && BrowserSourceLocation.eligible(frame.url)
+                if let childRaw = try? await live.driver.helper("inspectPoint", frame: frame.id,
+                                                               [JSON(localX), JSON(localY), JSON(includeNonInteractable), JSON(childSource)]),
+                   live.driver.frame(frame.id) == frame, var childItems = childRaw.array, !childItems.isEmpty {
                     childItems = childItems.map { item in
                         var obj = item.object ?? [:]
                         if let boxObj = obj["boundingBox"]?.object,

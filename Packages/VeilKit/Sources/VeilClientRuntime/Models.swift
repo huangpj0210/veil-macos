@@ -58,12 +58,16 @@ public struct ShellModel: Sendable, Equatable {
     }
 
     /// Threads in sidebar order: group, then most recently updated first.
-    public func threads(in group: VPThreadGroup) -> [VPThreadSummary] {
-        threads.values.filter { $0.group == group }.sorted { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
+    public func threads(in group: VPThreadGroup) -> [VPThreadSummary] { Self.threads(threads.values, in: group) }
+
+    public var readyProviders: [VPProviderInstance] { Self.ready(providers.values) }
+
+    static func threads(_ threads: some Sequence<VPThreadSummary>, in group: VPThreadGroup) -> [VPThreadSummary] {
+        threads.filter { $0.group == group }.sorted { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
     }
 
-    public var readyProviders: [VPProviderInstance] {
-        providers.values
+    static func ready(_ providers: some Sequence<VPProviderInstance>) -> [VPProviderInstance] {
+        providers
             .filter { $0.state == .ready || $0.state == .updateAvailable || $0.state == .cannotAutoUpdate }
             .sorted { ($0.driver, $0.isDefault ? 0 : 1, $0.displayName.localizedLowercase, $0.id) < ($1.driver, $1.isDefault ? 0 : 1, $1.displayName.localizedLowercase, $1.id) }
     }
@@ -92,10 +96,32 @@ public struct ThreadModel: Sendable, Equatable {
     public var order: [String] = []
     public var requests: [String: VPRuntimeRequest] = [:]
     public var resolvedQuestions: [VPRuntimeRequest] = []
+    public private(set) var recentDecisions: [VPDecisionReceipt] = []
+    public var browserSpace: VPBrowserSpace?
     public var hasMoreBefore = false
     public var hasSnapshot = false
 
     public init() {}
+
+    /// Providers generally touch updatedAt on each token. Keep the real
+    /// metadata/cursor in the model but coalesce the corresponding UI writes.
+    public func isTextStream(_ delta: VPThreadDelta) -> Bool {
+        guard !delta.hasThread, !delta.hasBrowserSpace, delta.turns.isEmpty, delta.requests.isEmpty,
+              !delta.appends.isEmpty, !delta.appends.contains(where: \.replace) else { return false }
+        return delta.items.allSatisfy { item in
+            guard item.kind == .assistantMessage || item.kind == .reasoning,
+                  var prior = items[item.id], delta.appends.contains(where: { $0.itemID == item.id }) else { return false }
+            prior.text = item.text
+            prior.textTruncated = item.textTruncated
+            prior.updatedAtMs = item.updatedAtMs
+            return prior == item
+        }
+    }
+
+    public func completeText(for id: String) -> String? {
+        guard let item = items[id], !item.textTruncated else { return nil }
+        return item.text
+    }
 
     public mutating func apply(_ update: VPThreadUpdate, seq: UInt64) {
         switch update.kind {
@@ -106,6 +132,8 @@ public struct ThreadModel: Sendable, Equatable {
             subagents = Dictionary(snapshot.earlierSubagents.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             for item in snapshot.items where item.toolCall.hasSubagent { subagents[item.id] = item }
             requests = Dictionary(snapshot.requests.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+            recentDecisions = []
+            for receipt in snapshot.recentDecisions { recordReceipt(receipt) }
             resolvedQuestions = Array(
                 snapshot.requests
                     .filter { $0.kind == .question && $0.status != .open }
@@ -113,6 +141,7 @@ public struct ThreadModel: Sendable, Equatable {
                     .suffix(20)
             )
             hasMoreBefore = snapshot.hasMoreBefore_p
+            browserSpace = snapshot.hasBrowserSpace ? snapshot.browserSpace : nil
             order = snapshot.items.map(\.id)
             if order.count != items.count || !zip(snapshot.items, snapshot.items.dropFirst()).allSatisfy({ $0.ordinal < $1.ordinal }) {
                 reorder()
@@ -122,6 +151,7 @@ public struct ThreadModel: Sendable, Equatable {
         case let .delta(delta):
             guard !hasSnapshot || seq == 0 || seq > cursor else { return }
             if delta.hasThread { thread = delta.thread }
+            if delta.hasBrowserSpace { browserSpace = delta.browserSpace }
             for turn in delta.turns { turns[turn.id] = turn }
             var outOfOrder = false
             for item in delta.items {
@@ -148,7 +178,8 @@ public struct ThreadModel: Sendable, Equatable {
                 if append.replace {
                     item.text = append.text
                     item.textTruncated = false
-                } else {
+                } else if !item.textTruncated {
+                    // A preview lacks the middle of the body. Only replacement can restore continuity.
                     item.text += append.text
                 }
                 items[append.itemID] = item
@@ -160,6 +191,7 @@ public struct ThreadModel: Sendable, Equatable {
                     resolvedQuestions.removeAll { $0.id == request.id }
                 } else {
                     requests[request.id] = nil
+                    if request.resolution.hasReceipt { recordReceipt(request.resolution.receipt) }
                     if isQuestion { recordResolvedQuestion(request) }
                 }
             }
@@ -171,7 +203,11 @@ public struct ThreadModel: Sendable, Equatable {
     }
 
     /// Prepends an older page from `thread.page`.
-    public mutating func prepend(_ page: VPThreadPageResponse) {
+    /// Returns the new prefix, or nil if the existing layout needs rebuilding.
+    @discardableResult
+    public mutating func prepend(_ page: VPThreadPageResponse) -> [VPItem]? {
+        // A subscribed turn may have progressed while the page was in flight.
+        for turn in page.turns where turns[turn.id] == nil { turns[turn.id] = turn }
         var added: [String] = []
         let first = order.first.flatMap { items[$0]?.ordinal } ?? UInt64.max
         var prior: UInt64?
@@ -185,7 +221,21 @@ public struct ThreadModel: Sendable, Equatable {
             added.append(item.id)
         }
         hasMoreBefore = page.hasMoreBefore_p
-        if outOfOrder { reorder() } else { order.insert(contentsOf: added, at: 0) }
+        if outOfOrder {
+            reorder()
+            return nil
+        }
+        order.insert(contentsOf: added, at: 0)
+        guard added.count == page.items.count else { return nil }
+        return added.compactMap { items[$0] }
+    }
+
+    private mutating func recordReceipt(_ receipt: VPDecisionReceipt) {
+        guard !receipt.requestID.isEmpty, receipt.delivery != .unspecified else { return }
+        recentDecisions.removeAll { $0.requestID == receipt.requestID }
+        recentDecisions.append(receipt)
+        recentDecisions.sort { ($0.resolvedAtMs, $0.requestID) > ($1.resolvedAtMs, $1.requestID) }
+        if recentDecisions.count > 20 { recentDecisions.removeLast() }
     }
 
     private mutating func recordResolvedQuestion(_ request: VPRuntimeRequest) {

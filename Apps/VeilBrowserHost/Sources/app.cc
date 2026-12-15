@@ -12,6 +12,12 @@ void App::OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr
   // occluded and muted explicitly via VeilPageWindow.veilVisible = NO.
   command_line->AppendSwitch("disable-renderer-backgrounding");
   command_line->AppendSwitch("disable-component-update");
+  // Pages surface through Veil's own attention system, so chromium must not
+  // register for macOS notification delivery: the registration makes macOS
+  // launch "veil-browser Helper (Alerts).app" directly as an app (parented to
+  // launchd, no --type arguments), and the generic helper main then dies in
+  // browser-process initialization inside a bundle that cannot support it.
+  command_line->AppendSwitchWithValue("disable-features", "SystemNotifications");
   // Pages from the same site (e.g. multiple routes on one local dev server) share one Renderer process.
   command_line->AppendSwitch("process-per-site");
 }

@@ -63,8 +63,9 @@ struct WorkspaceCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
+                let projectID = try await resolveProjectTarget(client, project)
                 let response: VPWorkspaceWorktreesResponse = try await client.call(.workspaceWorktrees, VPWorkspaceWorktreesRequest.with {
-                    $0.projectID = project ?? ""
+                    $0.projectID = projectID
                     $0.path = path.map(resolveCLIPath) ?? (project == nil ? FileManager.default.currentDirectoryPath : "")
                 })
                 try emit(response, options) {
@@ -244,8 +245,9 @@ struct TaskCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
+                let projectID = try await resolveProjectTarget(client, project)
                 let response: VPTaskListResponse = try await client.call(.taskList, VPTaskListRequest.with {
-                    $0.projectID = project ?? ""
+                    $0.projectID = projectID
                     $0.parentID = parent ?? ""
                     $0.readyOnly = ready
                     $0.includeFinished = all
@@ -274,10 +276,11 @@ struct TaskCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
+                let projectID = try await resolveProjectTarget(client, project)
                 let response: VPTaskItemResponse = try await client.call(.taskCreate, VPTaskCreateRequest.with {
                     $0.title = title
                     $0.body = body
-                    $0.projectID = project ?? ""
+                    $0.projectID = projectID
                     $0.parentID = parent ?? ""
                     $0.priority = priority
                     $0.blockedBy = blockedBy

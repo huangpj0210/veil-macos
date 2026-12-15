@@ -14,6 +14,7 @@ struct BrowserClearDataSheet: View {
     @State private var clearSiteData = true
     @State private var clearDownloads = false
     @State private var clearing = false
+    @State private var siteDataFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -33,20 +34,33 @@ struct BrowserClearDataSheet: View {
             }
             .toggleStyle(.checkbox)
 
+            if siteDataFailed {
+                Text("settings.browser.clear_sheet.site_data_failed")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Spacer(minLength: 0)
                 Button("settings.browser.sheet.cancel") { dismiss() }
                     .buttonStyle(SecondaryCapsuleStyle())
                 Button("settings.browser.data.clear_btn") {
                     clearing = true
+                    siteDataFailed = false
                     Task {
-                        _ = await host.clearBrowserData(
+                        let result = await host.clearBrowserData(
                             clearHistory: clearHistory,
                             clearDownloads: clearDownloads,
                             clearSiteData: clearSiteData
                         )
-                        await onChanged()
                         clearing = false
+                        if clearSiteData, result?.clearedSiteData != true {
+                            siteDataFailed = true
+                            return
+                        }
+                        guard result != nil else { return }
+                        await onChanged()
                         dismiss()
                     }
                 }
@@ -143,7 +157,7 @@ struct BrowserHistorySheet: View {
                 .font(.system(size: 11))
                 .foregroundStyle(VeilTheme.tertiaryText)
             Button {
-                if let url = URL(string: entry.url) { NSWorkspace.shared.open(url) }
+                if let url = URL(string: entry.url) { SafeExternalOpen.open(url) }
             } label: {
                 Image(systemName: "arrow.up.right.square")
                     .font(.system(size: 12))

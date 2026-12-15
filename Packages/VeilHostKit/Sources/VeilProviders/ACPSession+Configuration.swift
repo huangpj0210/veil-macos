@@ -33,8 +33,10 @@ extension ACPSession {
         let revision = state.withLock(\.configRevision)
         let result: JSONValue
         do {
+            // Apply preceding config notifications before checking the refreshed mode.
             result = try await rpc.request("session/set_config_option",
-                                           ["sessionId": sessionID, "configId": .string(id), "value": .string(value)], timeout: .seconds(30))
+                                           ["sessionId": sessionID, "configId": .string(id), "value": .string(value)],
+                                           timeout: .seconds(30), orderedReply: true)
         } catch let error as JSONRPCConnection.RemoteError {
             if ignoreRefusal { return }
             throw ProviderFailure(ACPMapping.failure(error, driver: profile.kind, instance: instanceID))
@@ -161,7 +163,14 @@ extension ACPSession {
                 if fallbackModeID != nil { return }
                 throw ProviderFailure(VPErrorCode.providerUnsupportedMode, ["driver": profile.kind, "mode": modeID])
             }
-            return try await setConfig(option, value: modeID)
+            try await setConfig(option, value: modeID)
+            // A successful RPC can still report the previous permissive mode.
+            // Do not send a supervised prompt until the session confirms the switch.
+            if effective == .supervised,
+               state.withLock({ ACPMapping.configOption($0.configOptions, category: "mode")?["currentValue"]?.string }) != modeID {
+                throw ProviderFailure(VPErrorCode.providerUnsupportedMode, ["driver": profile.kind, "mode": modeID])
+            }
+            return
         }
         let (modes, current) = state.withLock { ($0.legacyModeIDs, $0.legacyModeCurrent) }
         guard current != modeID else { return }

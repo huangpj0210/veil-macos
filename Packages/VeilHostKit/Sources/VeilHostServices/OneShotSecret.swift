@@ -208,10 +208,10 @@ actor OneShotSecretService {
             throw DomainError(VPErrorCode.hostInternal)
         }
 
-        let decision = await waitForDecision(requestID: requestID, stream: sub.stream, timeout: approvalTimeout)
+        let decision = await processor.waitForDecision(requestID: requestID, stream: sub.stream, timeout: approvalTimeout)
         if decision == nil {
             _ = try? await processor.submit(
-                .respondToRequest(requestID: requestID, decision: RequestDecision(kind: .cancel), signatureVerified: false),
+                .respondToRequest(requestID: requestID, decision: RequestDecision(kind: .cancel)),
                 origin: .system
             )
         }
@@ -279,36 +279,6 @@ actor OneShotSecretService {
         closed = true
     }
 
-    private func waitForDecision(requestID: RequestID, stream: AsyncStream<CommitNotification>, timeout: Duration) async -> DecisionKind? {
-        if let resolved = await currentDecision(requestID) { return resolved }
-        return await withTaskGroup(of: DecisionKind?.self) { group in
-            group.addTask {
-                for await note in stream {
-                    for event in note.events {
-                        if case let .request(record) = event.payload, record.id == requestID, record.status != .open {
-                            return record.resolution?.decision.kind
-                        }
-                    }
-                }
-                return nil
-            }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
-    }
-
-    private func currentDecision(_ requestID: RequestID) async -> DecisionKind? {
-        await processor.read { state in
-            guard let req = state.requests[requestID], req.status != .open else { return nil }
-            return req.resolution?.decision.kind
-        }
-    }
-
     private static func redact(_ text: String, secret: String) -> String {
         guard !secret.isEmpty else { return text }
         return text.replacingOccurrences(of: secret, with: "[REDACTED]")
@@ -343,5 +313,34 @@ actor OneShotSecretService {
         drainDeadline.cancel()
         let combined = err.isEmpty ? out : (out.isEmpty ? err : out + "\n" + err)
         return (code, combined)
+    }
+}
+
+extension CommandProcessor {
+    func waitForDecision(requestID: RequestID, stream: AsyncStream<CommitNotification>, timeout: Duration) async -> DecisionKind? {
+        let already = await read { state -> DecisionKind? in
+            guard let req = state.requests[requestID], req.status != .open else { return nil }
+            return req.resolution?.decision.kind
+        }
+        if let already { return already }
+        return await withTaskGroup(of: DecisionKind?.self) { group in
+            group.addTask {
+                for await note in stream {
+                    for event in note.events {
+                        if case let .request(record) = event.payload, record.id == requestID, record.status != .open {
+                            return record.resolution?.decision.kind
+                        }
+                    }
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
     }
 }

@@ -20,6 +20,45 @@ private func codexInstance() -> InstanceRecord {
 }
 
 @Suite struct ProcessorTests {
+    @Test func snapshotOverflowSignalsGapEvenWhenProducerStops() async {
+        let bus = EventBus()
+        let subscriber = bus.subscribeForCatchUp(bufferLimit: 2)
+        for seq in UInt64(1)...3 {
+            bus.publish(.init(events: [.init(seq: seq, payload: .instance(codexInstance()))]))
+        }
+        bus.unsubscribe(subscriber.id)
+        var received: [UInt64] = []
+        for await commit in subscriber.stream { received.append(commit.lastSeq) }
+        #expect(received == [2, 3])
+    }
+
+    @Test func privatePagesStayLiveButNeverPersistNavigationOrRestoreAfterRestart() async throws {
+        let (store, _) = try temporaryStore()
+        let processor = try CommandProcessor(store: store, config: config, bootID: "boot", effects: nil)
+        let page = SurfaceID.make(), normal = SurfaceID.make()
+        try await processor.submit(.browser(.pageOpened(BrowserPageSeed(id: normal, threadID: nil, origin: .user, url: "https://example.org"))))
+        try await processor.submit(.browser(.pageOpened(BrowserPageSeed(id: page, threadID: nil, origin: .user,
+                                                                         url: "https://private.invalid/initial", incognito: true))))
+        try await processor.submit(.browser(.pageUpdated(page: page, url: "https://private.invalid/next", title: "Secret title")))
+        let current = await processor.read { $0.browserPages[page] }
+        #expect(current?.title == "Secret title")
+        #expect(current?.url == "https://private.invalid/next")
+        let restarted = try CommandProcessor(store: store, config: config, bootID: "restart", effects: nil)
+        #expect(await restarted.read { $0.browserPages[page] == nil })
+        #expect(await restarted.read { $0.browserPages[normal]?.url } == "https://example.org")
+        try await processor.submit(.browser(.pageClosed(page: page)))
+        #expect(await processor.read { $0.browserPages[page]?.title } == "")
+        let rows = try await store.pool.read { db in
+            try Data.fetchAll(db, sql: "SELECT payload FROM event WHERE kind = 'browser_page' UNION ALL SELECT data FROM browser_page")
+        }
+        #expect(rows.count == 5)
+        for row in rows {
+            let text = String(decoding: row, as: UTF8.self)
+            #expect(!text.contains("private.invalid"))
+            #expect(!text.contains("Secret title"))
+        }
+    }
+
     @Test func commitsSurviveReloadAndProcessBoundEffectsAreDropped() async throws {
         let (store, _) = try temporaryStore()
         let processor = try CommandProcessor(store: store, config: config, bootID: "boot-1", effects: nil)

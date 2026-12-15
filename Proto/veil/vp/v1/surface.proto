@@ -58,13 +58,14 @@ message BrowserPage {
   double viewport_override_scale = 14;
   bool recording = 15;
   int64 recording_started_at_ms = 16;
+  bool incognito = 17;
+  string profile = 18;
 }
 
 message BrowserSpace {
   string thread_id = 1;
   Controller controller = 2;
-  // Set when a person holds it.
-  string device_id = 3;
+  reserved 3;
   BrowserHold hold = 4;
   uint64 epoch = 5;
   int64 since_ms = 6;
@@ -91,6 +92,7 @@ message SurfaceListResponse {
   VeilError kernel_error = 2;
   repeated BrowserSpace spaces = 3;
   repeated BrowserPage user_pages = 4;
+  repeated string profiles = 5;
 }
 
 // surface.open: a person opens a page; in a thread's task space when set (origin user).
@@ -100,6 +102,8 @@ message SurfaceOpenRequest {
   uint32 width = 3;
   uint32 height = 4;
   double scale = 5;
+  bool incognito = 6;
+  string profile = 7;
 }
 
 message SurfaceOpenResponse {
@@ -156,13 +160,36 @@ message SurfaceDialogRequest {
   string text = 4;
 }
 
-// surface.configure: viewport size in CSS pixels, device scale, zoom level.
+// surface.configure: viewport size in CSS pixels, device scale, zoom level, and environment emulation.
 message SurfaceConfigureRequest {
   string surface_id = 1;
   uint32 width = 2;
   uint32 height = 3;
   double scale = 4;
   double zoom = 5;
+  bool has_zoom = 6;
+  string color_scheme = 7;
+  bool touch_emulation = 8;
+  bool has_touch_emulation = 9;
+  string timezone_id = 10;
+  string locale = 11;
+  bool reduced_motion = 12;
+  bool has_reduced_motion = 13;
+}
+
+// surface.find (BRW-01)
+message SurfaceFindRequest {
+  string surface_id = 1;
+  string query = 2;
+  bool forward = 3;
+  bool match_case = 4;
+  bool find_next = 5;
+  bool stop = 6;
+}
+
+// surface.profile.delete (BRW-06)
+message SurfaceProfileDeleteRequest {
+  string profile = 1;
 }
 
 // surface.snapshot: a screenshot for people (SRF-07). Never shows the overlay.
@@ -233,7 +260,7 @@ message SurfaceOverlay {
   uint64 epoch = 1;
   Controller controller = 2;
   string agent_ref = 3;
-  string device_ref = 4;
+  reserved 4;
   BrowserHold hold = 5;
   OverlayPhase phase = 6;
   oneof update {
@@ -274,6 +301,8 @@ message SurfaceInspectPointResponse {
   float box_y = 10;
   float box_width = 11;
   float box_height = 12;
+  // Verified workspace-relative location supplied by a local dev server, when available.
+  string source_location = 13;
 }
 
 // surface.input: an ordered input stream. The client opens it with
@@ -390,4 +419,34 @@ message SurfaceDataClearResponse {
   uint32 removed_history = 1;
   uint32 removed_downloads = 2;
   bool cleared_site_data = 3;
+}
+
+// surface.diagnostics (BRW-09)
+message SurfaceDiagnosticsRequest {
+  string surface_id = 1;
+  string kind = 2;
+  uint32 since_seq = 3;
+  bool enable_capture = 4;
+}
+
+message SurfaceDiagnosticEntry {
+  uint32 seq = 1;
+  string kind = 2;
+  string level = 3;
+  string text = 4;
+  string method = 5;
+  string url = 6;
+  int32 status = 7;
+  int64 timestamp_ms = 8;
+}
+
+message SurfaceDiagnosticsResponse {
+  repeated SurfaceDiagnosticEntry entries = 1;
+  bool console_capture_enabled = 2;
+}
+
+// surface.devtools (BRW-09): human-only native Chromium DevTools window (no TCP CDP).
+message SurfaceDevToolsWindowRequest {
+  string surface_id = 1;
+  bool open = 2;
 }

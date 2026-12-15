@@ -81,6 +81,8 @@ actor ExecutionWindowCoordinator {
         self.diskPath = diskPath
     }
 
+    var hasActiveJobs: Bool { !activeHeavy.isEmpty || activeQuiet != nil }
+
     func status() -> ExecutionWindowSnapshot {
         ExecutionWindowSnapshot(
             maxHeavySlots: maxHeavySlots,

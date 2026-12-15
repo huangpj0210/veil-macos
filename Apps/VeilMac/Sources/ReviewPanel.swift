@@ -102,7 +102,6 @@ struct ReviewPanel: View {
     @State private var prBody = ""
     @State private var prDraft = false
     @State private var commentingLine: DiffLineTarget?
-    @State private var commentText = ""
     @AppStorage("review.layout") private var layoutRaw = DiffLayout.unified.rawValue
 
     init(thread: VPThreadSummary, turns: [VPTurn], fileChanges: Int,
@@ -143,6 +142,15 @@ struct ReviewPanel: View {
             VStack(spacing: 0) {
                 header(proxy)
                 Rectangle().fill(VeilTheme.separator).frame(height: 1)
+                if store.source == .thread, !thread.parentThreadID.isEmpty, thread.workspaceMode == .worktree,
+                   let response = store.response, !response.delegationCheckpoint.isEmpty {
+                    DelegationReviewBar(thread: thread, checkpoint: response.delegationCheckpoint) {
+                        refreshes += 1
+                    }
+                    .id(response.delegationCheckpoint)
+                    .disabled(store.loading || store.error != nil || thread.status.isActive)
+                    Rectangle().fill(VeilTheme.separator).frame(height: 1)
+                }
                 sourceControlBar
                 Rectangle().fill(VeilTheme.separator).frame(height: 1)
                 content
@@ -166,20 +174,9 @@ struct ReviewPanel: View {
         }
         .popover(isPresented: Binding(get: { commentingLine != nil }, set: { if !$0 { commentingLine = nil } })) {
             if let target = commentingLine {
-                commentPopover(target)
+                InlineCommentEditor(target: target, reviewComments: $reviewComments) { commentingLine = nil }
             }
         }
-        .onAppear(perform: acknowledge)
-        .onChange(of: isActive) { _, nowActive in
-            if nowActive { acknowledge() }
-        }
-        .onChange(of: thread.status) { acknowledge() }
-    }
-
-    /// Looking at the review panel is looking at the changes (§5.11).
-    private func acknowledge() {
-        guard isActive, thread.status == .needsReview else { return }
-        Task { await host.markReviewed(thread: thread.id) }
     }
 
     private func applyFocusedTurn() {
@@ -371,7 +368,6 @@ struct ReviewPanel: View {
                                     fileMenu: { file in AnyView(FileMenu(path: absolute(file.path))) },
                                     onCommentLine: { target in
                                         commentingLine = target
-                                        commentText = ""
                                     })
                             .id(row.id)
                     }
@@ -431,6 +427,18 @@ struct ReviewPanel: View {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.triangle.pull").font(.system(size: 10.5))
                             Text(verbatim: "#\(status.pr.number)")
+                            switch status.pr.checksState {
+                            case "failure":
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(VeilTheme.danger)
+                                    .accessibilityLabel(Text("review.checks.failed"))
+                            case "pending":
+                                Image(systemName: "clock").foregroundStyle(VeilTheme.warning)
+                                    .accessibilityLabel(Text("review.checks.pending"))
+                            case "success":
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(VeilTheme.added)
+                                    .accessibilityLabel(Text("review.checks.passed"))
+                            default: EmptyView()
+                            }
                         }
                         .font(.system(size: 11.5, weight: .medium))
                     }
@@ -520,44 +528,6 @@ struct ReviewPanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(prTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || gitBusy)
-            }
-        }
-        .padding(14)
-    }
-
-    private func commentPopover(_ target: DiffLineTarget) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: target.lineNumber > 0 ? "\(target.path):\(target.lineNumber)" : target.path)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.head)
-            if !target.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(verbatim: target.text)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(VeilTheme.secondaryText)
-                    .lineLimit(2)
-                    .padding(6)
-                    .frame(maxWidth: 300, alignment: .leading)
-                    .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 6))
-            }
-            TextField("review.comment.placeholder", text: $commentText, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(2...5)
-                .frame(width: 300)
-            HStack {
-                Spacer()
-                Button("action.cancel") { commentingLine = nil }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                Button("review.comment.add") {
-                    let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    reviewComments.append(ReviewComment(path: target.path, lineNumber: target.lineNumber, side: target.side,
-                                                        snippet: target.text, body: trimmed))
-                    commentingLine = nil
-                    commentText = ""
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(14)

@@ -52,10 +52,17 @@ public enum AttentionRules {
         return request.reason
     }
 
+    /// MA-31. The parent owns the alert. A delegated turn interrupted for
+    /// a budget decision can already have a completion timestamp.
+    static func waitingOnParent(_ thread: VPThreadSummary) -> Bool {
+        !thread.parentThreadID.isEmpty && thread.weakAttention && thread.pendingRequests == 0
+            && [.waitingApproval, .waitingAnswer, .waitingGate, .waitingHandback].contains(thread.status)
+    }
+
     /// Threads whose turn finished between two sidebar states.
     public static func finishedTurns(from old: ShellModel, to new: ShellModel) -> [VPThreadSummary] {
         new.threads.values.filter { thread in
-            guard let before = old.threads[thread.id] else { return false }
+            guard let before = old.threads[thread.id], !waitingOnParent(thread) else { return false }
             return thread.turnCompletedAtMs > 0 && thread.turnCompletedAtMs != before.turnCompletedAtMs
         }
         .sorted { $0.id < $1.id }

@@ -218,7 +218,7 @@ struct DiffFileHeader: View {
     /// Directory dimmed, file name emphasized.
     private var pathText: some View {
         let directory = (file.path as NSString).deletingLastPathComponent
-        let name = (file.path as NSString).lastPathComponent
+        let name = HiddenControlVisuals.visualize((file.path as NSString).lastPathComponent)
         return (Text(verbatim: directory.isEmpty ? "" : directory + "/").foregroundColor(VeilTheme.secondaryText)
             + Text(verbatim: name).foregroundColor(VeilTheme.primaryText).fontWeight(.medium))
             .font(.system(size: 12.5))
@@ -355,12 +355,40 @@ struct SplitDiffSide: View {
 }
 
 /// The text of a line, verbatim; agent-written code is never interpreted (SEC-06).
+public enum HiddenControlVisuals {
+    /// Directional-formatting and zero-width characters central to Trojan-Source
+    /// style deception (CVE-2021-42574): invisible in rendered text, so a reviewer
+    /// sees different code than the compiler does. Diff rendering swaps each one
+    /// for a visible ASCII tag; everything else passes through untouched.
+    static let replacements: [Character: String] = [
+        "\u{202A}": "<LRE>", "\u{202B}": "<RLE>", "\u{202C}": "<PDF>",
+        "\u{202D}": "<LRO>", "\u{202E}": "<RLO>",
+        "\u{2066}": "<LRI>", "\u{2067}": "<RLI>", "\u{2068}": "<FSI>", "\u{2069}": "<PDI>",
+        "\u{200E}": "<LRM>", "\u{200F}": "<RLM>", "\u{200B}": "<ZWSP>",
+        "\u{2060}": "<WJ>", "\u{FEFF}": "<BOM>",
+    ]
+
+    public static func visualize(_ text: String) -> String {
+        guard text.contains(where: { replacements[$0] != nil }) else { return text }
+        var output = ""
+        output.reserveCapacity(text.count)
+        for character in text {
+            if let replacement = replacements[character] {
+                output.append(replacement)
+            } else {
+                output.append(character)
+            }
+        }
+        return output
+    }
+}
+
 struct LineText: View {
     let line: VPDiffLine
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(verbatim: line.text.isEmpty ? " " : line.text)
+            Text(verbatim: line.text.isEmpty ? " " : HiddenControlVisuals.visualize(line.text))
                 .foregroundStyle(VeilTheme.primaryText)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

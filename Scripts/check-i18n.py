@@ -10,7 +10,7 @@
 import json, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-LANGUAGES = ["en", "zh-Hans"]
+LANGUAGES = ["en", "zh-Hans", "zh-Hant", "ja", "ko"]
 # catalog -> source folders whose literal keys resolve against it
 CATALOGS = {
     "Apps/VeilCLI/Sources/veil/Localizable.xcstrings": ["Apps/VeilCLI/Sources"],
@@ -36,7 +36,7 @@ LETTERS = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 # (`mcpBadge`, `LocalizedStringKey` enum properties, transport labels, …), where
 # the constructor-oriented KEY_CALL scan cannot see the localization use.
 KEY_SCAN_IGNORE_CONTEXT = re.compile(
-    r"accessibilityIdentifier|@AppStorage|\.code\s*==|static let \w+Key\b|ChromeButton\(|VeilLabels\.dynamic"
+    r"accessibilityIdentifier|@AppStorage|static let \w+Key\b|ChromeButton\(|VeilLabels\.dynamic"
 )
 KEY_SCAN_DYNAMIC_TEMPLATES = {
     # Settings navigation keys are intentionally composed from the enum rawValue;
@@ -178,6 +178,13 @@ for catalog, folders in CATALOGS.items():
                     if (line, key) in checked_keys:
                         continue
                     source_line = source_lines[line - 1]
+                    # Error codes compared with the wire value are not localization keys.
+                    column = match.start() - source.rfind("\n", 0, match.start()) - 1
+                    if re.search(r"\.code\s*(?:==|!=)\s*$", source_line[:column]):
+                        continue
+                    # Only the icon is an SF Symbol. Check the help key on the same line.
+                    if re.search(r"\bRoundToolbarButton\(\s*icon:\s*$", source_line[:column]):
+                        continue
                     if KEY_SCAN_IGNORE_CONTEXT.search(source_line) or key in KEY_SCAN_DYNAMIC_TEMPLATES:
                         continue
                     if key not in catalog_keys[catalog]:
@@ -219,13 +226,21 @@ builtin_tools = set()
 for src in BUILTIN_TOOL_SOURCES:
     builtin_tools.update(re.findall(r'Tool\(\s*name:\s*"(veil_[a-z0-9_]+)"', src.read_text()))
 
-mcp_workspace_path = ROOT / "Apps/VeilMac/Sources/MCPWorkspace.swift"
-mapped_tools = set(re.findall(r'case\s+"(veil_[a-z0-9_]+)"\s*:\s*String\(localized:', mcp_workspace_path.read_text()))
+mcp_labels = pathlib.Path("Apps/VeilMac/Sources/MCPPresentation.swift")
+label_entries = re.findall(
+    r'"(veil_[a-z0-9_]+)"\s*:\s*\.init\(\s*"(mcp\.builtin\.tool\.[a-z0-9_]+)\.title"\s*,\s*"\2"\s*\)',
+    (ROOT / mcp_labels).read_text(),
+)
+# The literal-key scan above checks both strings in the Mac catalog. Also check
+# coverage against the actual host catalogs and guard against duplicate IDs.
+mapped_tools = {name for name, _ in label_entries}
+if len(mapped_tools) != len(label_entries):
+    errors.append(f"{mcp_labels}: duplicate built-in MCP tool ID")
 if not builtin_tools:
     errors.append("check-i18n: found 0 built-in MCP tools in Catalog.swift / HostTools.swift")
 else:
     for tool in sorted(builtin_tools - mapped_tools):
-        errors.append(f"{mcp_workspace_path.relative_to(ROOT)}: missing localized description for built-in MCP tool '{tool}'")
+        errors.append(f"{mcp_labels}: missing localized title or description for built-in MCP tool '{tool}'")
 
 if errors:
     print("\n".join(errors), file=sys.stderr)

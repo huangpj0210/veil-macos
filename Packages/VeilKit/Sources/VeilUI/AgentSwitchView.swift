@@ -100,12 +100,17 @@ public struct AgentSwitchRowView: View {
         case .completed: break
         default: return nil
         }
+        return Self.handoffSummary(args)
+    }
+
+    nonisolated static func handoffSummary(_ args: [String: String]) -> String {
         func count(_ key: String) -> Int? { Int(args[key] ?? "").flatMap { $0 > 0 ? $0 : nil } }
         var parts: [String] = []
         if args["request"] == "1" { parts.append(VeilLabels.string("switch.part.request")) }
         if args["plan"] == "1" { parts.append(VeilLabels.string("switch.part.plan")) }
         if let messages = count("messages") { parts.append(VeilLabels.string("switch.part.messages \(messages)")) }
         if let commands = count("commands") { parts.append(VeilLabels.string("switch.part.commands \(commands)")) }
+        if let errors = count("errors") { parts.append(VeilLabels.string("switch.part.errors \(errors)")) }
         if let files = count("files") { parts.append(VeilLabels.string("switch.part.files \(files)")) }
         let list = VeilLabels.list(parts)
         var text = switch (args["mode"] == "resumed", parts.isEmpty) {

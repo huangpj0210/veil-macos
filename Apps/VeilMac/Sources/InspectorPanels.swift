@@ -55,6 +55,7 @@ struct InspectorPanel: View {
     let settledEdits: Int
     let reportedChanges: [ReportedFileChange]
     let nativeChildren: [VPItem]
+    let browserSpace: VPBrowserSpace?
     let isFullWidth: Bool
     let onToggleSidebar: () -> Void
     @Binding var reviewComments: [ReviewComment]
@@ -89,11 +90,15 @@ struct InspectorPanel: View {
                         window.updateInspectorDeck(for: thread.id) { $0.openNewTab() }
                     }
                 },
+                onAddNewIncognitoTab: {
+                    openIncognitoBrowserInInspector("about:blank")
+                },
                 onMentionPage: { page in
                     browser.mention(page, threadID: thread.id, host: host, window: window)
                 },
                 onToggleSidebar: onToggleSidebar
             )
+            .guide(GuideTopic.inspector(deck.activeTab?.content))
             Rectangle().fill(VeilTheme.separator).frame(height: 1)
             tabsBody(children: children, changedFiles: changedFiles, running: running, deck: deck, activeTabID: activeTabID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -107,17 +112,29 @@ struct InspectorPanel: View {
         .task(id: thread.id) {
             browser.reset()
             terminal.reset()
+            if let browserSpace {
+                browser.applySpace(browserSpace, client: host.surfaceClient)
+                syncBrowserPages(browserSpace.pages)
+            }
             if let pending = window.pendingBrowserURL, pending.threadID == thread.id {
                 window.pendingBrowserURL = nil
                 openBrowserURLInInspector(pending.url)
             }
-            await terminal.sync(threadID: thread.id, host: host) { list in
-                syncTerminals(list)
-            }
-            fulfillPendingTerminalFocusIfNeeded()
-            await browser.poll(threadID: thread.id, host: host) { pages in
+            async let terminalBoot: Void = { @MainActor in
+                await terminal.sync(threadID: thread.id, host: host) { list in
+                    syncTerminals(list)
+                }
+                fulfillPendingTerminalFocusIfNeeded()
+            }()
+            async let browserBoot: Void = browser.poll(threadID: thread.id, host: host) { pages in
                 syncBrowserPages(pages)
             }
+            _ = await (terminalBoot, browserBoot)
+        }
+        .onChange(of: browserSpace) { _, nextSpace in
+            guard let nextSpace else { return }
+            browser.applySpace(nextSpace, client: host.surfaceClient)
+            syncBrowserPages(nextSpace.pages)
         }
         .onChange(of: window.pendingBrowserURL) { _, pending in
             guard let pending, pending.threadID == thread.id else { return }
@@ -126,6 +143,14 @@ struct InspectorPanel: View {
         }
         .onChange(of: deck.pendingBrowserFocus) { _, pending in
             guard pending else { return }
+            Task {
+                await browser.refresh(threadID: thread.id, host: host) { pages in
+                    syncBrowserPages(pages)
+                }
+            }
+        }
+        .onChange(of: deck.pendingBrowserSurfaceID) { _, _ in
+            guard deck.pendingBrowserFocus else { return }
             Task {
                 await browser.refresh(threadID: thread.id, host: host) { pages in
                     syncBrowserPages(pages)
@@ -239,8 +264,14 @@ struct InspectorPanel: View {
                 onOpenURL: { url in
                     openBrowser(url: url, replacing: tab.id)
                 },
+                onOpenURLIncognito: { url in
+                    openBrowser(url: url, incognito: true, replacing: tab.id)
+                },
                 onOpenBrowser: {
                     openBrowser(url: "about:blank", replacing: tab.id)
+                },
+                onOpenBrowserIncognito: {
+                    openBrowser(url: "about:blank", incognito: true, replacing: tab.id)
                 },
                 onOpenTerminal: {
                     openTerminal(replacing: tab.id)
@@ -273,6 +304,7 @@ struct InspectorPanel: View {
         case .tool(.files):
             FilesPanel(
                 thread: thread,
+                reviewComments: $reviewComments,
                 isActive: isActive,
                 initialQuery: deck.pendingFileQuery,
                 initialFilePath: deck.pendingFilePath,
@@ -283,21 +315,27 @@ struct InspectorPanel: View {
                     window.updateInspectorDeck(for: thread.id) { $0.pendingFilePath = "" }
                 }
             )
-        case let .browserOpening(url):
+            .id(thread.id)
+        case let .browserOpening(url, incognito):
             BrowserPanel(
                 threadID: thread.id,
                 surfaceID: nil,
                 openingURL: url,
+                openingIncognito: incognito,
                 agentName: VeilLabels.driver(thread.driver),
                 browser: browser,
                 isActive: isActive,
                 onClose: { closeTab(tab) },
+                onOpenIncognito: { openIncognitoBrowserInInspector($0) },
+                onOpenWithProfile: { url, profile in openBrowserURLInInspector(url, profile: profile) },
                 onRefresh: {
                     await browser.refresh(threadID: thread.id, host: host) { pages in
                         syncBrowserPages(pages)
                     }
                 }
             )
+        case let .browser(surfaceID) where window.surfaceWindows.contains(.browser(thread.id, surfaceID)):
+            DetachedSurface(target: .browser(thread.id, surfaceID))
         case let .browser(surfaceID):
             BrowserPanel(
                 threadID: thread.id,
@@ -306,6 +344,11 @@ struct InspectorPanel: View {
                 browser: browser,
                 isActive: isActive,
                 onClose: { closeTab(tab) },
+                onDetach: {
+                    window.surfaceWindows.browser(surfaceID, space: browser.space, thread: thread, host: host, owner: window)
+                },
+                onOpenIncognito: { openIncognitoBrowserInInspector($0) },
+                onOpenWithProfile: { url, profile in openBrowserURLInInspector(url, profile: profile) },
                 onRefresh: {
                     await browser.refresh(threadID: thread.id, host: host) { pages in
                         syncBrowserPages(pages)
@@ -320,7 +363,7 @@ struct InspectorPanel: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .tool(.subagents):
-            SubagentsPanel(children: children, nativeChildren: nativeChildren)
+            SubagentsPanel(children: children, nativeChildren: nativeChildren, turns: turns, isActive: isActive)
         case .terminalOpening, .tool(.terminal):
             TerminalPanel(
                 thread: thread,
@@ -350,9 +393,17 @@ struct InspectorPanel: View {
                 }
             )
         case .tool(.devices):
-            InspectorMessage(icon: "iphone", title: "inspector.devices.unavailable.title", message: "inspector.devices.unavailable.message")
+            if host.isConnected {
+                MobilePanel(threadID: thread.id, isActive: isActive).id(thread.id)
+            } else {
+                InspectorMessage(icon: "iphone", title: "inspector.devices.unavailable.title", message: "inspector.devices.unavailable.message")
+            }
         case .tool(.pipelines):
-            InspectorMessage(icon: "arrow.triangle.branch", title: "inspector.pipelines.unavailable.title", message: "inspector.pipelines.unavailable.message")
+            if host.isConnected {
+                PipelineInspector(thread: thread, isGit: isGit).id(thread.id)
+            } else {
+                InspectorMessage(icon: "arrow.triangle.branch", title: "inspector.pipelines.unavailable.title", message: "inspector.pipelines.unavailable.message")
+            }
         }
     }
 
@@ -379,13 +430,13 @@ struct InspectorPanel: View {
         if BrowserPreferences.shouldOpenInBuiltInBrowser(url) {
             openBrowserURLInInspector(raw)
         } else {
-            NSWorkspace.shared.open(url)
+            SafeExternalOpen.open(url)
         }
     }
 
-    private func openBrowserURLInInspector(_ url: String) {
+    private func openBrowserURLInInspector(_ url: String, profile: String = "") {
         if !browser.available {
-            NSWorkspace.shared.open(URL(string: url) ?? URL(fileURLWithPath: "/"))
+            SafeExternalOpen.open(URL(string: url) ?? URL(fileURLWithPath: "/"))
             return
         }
         var targetTabID: UUID?
@@ -398,19 +449,37 @@ struct InspectorPanel: View {
             }
         }
         if let targetTabID {
-            openBrowser(url: url, replacing: targetTabID)
+            openBrowser(url: url, profile: profile, replacing: targetTabID)
         }
     }
 
-    private func openBrowser(url: String, replacing tabID: UUID) {
+    private func openIncognitoBrowserInInspector(_ url: String) {
+        var targetTabID: UUID?
+        window.updateInspectorDeck(for: thread.id) { deck in
+            if let existingNewTab = deck.tabs.first(where: \.isNewTab) {
+                targetTabID = existingNewTab.id
+            } else {
+                deck.openNewTab()
+                targetTabID = deck.activeTab?.id
+            }
+        }
+        if let targetTabID {
+            openBrowser(url: url, incognito: true, replacing: targetTabID)
+        }
+    }
+
+    private func openBrowser(url: String, incognito: Bool = false, profile: String = "", replacing tabID: UUID) {
         if !browser.available {
             window.updateInspectorDeck(for: thread.id) { $0.replaceTabWithBrowserUnavailable(tabID) }
             return
         }
+        let resolvedProfile = incognito
+            ? "default"
+            : (profile.isEmpty ? (UserDefaults.standard.string(forKey: BrowserPreferences.selectedProfileKey) ?? "default") : profile)
         var began = false
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
             window.updateInspectorDeck(for: thread.id) { deck in
-                began = deck.beginBrowserOpen(inTabID: tabID, url: url)
+                began = deck.beginBrowserOpen(inTabID: tabID, url: url, incognito: incognito)
             }
         }
         guard began else { return }
@@ -424,6 +493,8 @@ struct InspectorPanel: View {
             let surfaceID = await browser.openPage(
                 threadID: threadID,
                 url: url,
+                incognito: incognito,
+                profile: resolvedProfile,
                 viewportSize: viewport,
                 displayScale: displayScale,
                 host: host
@@ -468,6 +539,7 @@ struct InspectorPanel: View {
         }
         terminal.openErrors.removeValue(forKey: tab.id)
         if let surfaceID = result.closedSurfaceID {
+            window.surfaceWindows.close(.browser(thread.id, surfaceID))
             Task {
                 await browser.closePage(surfaceID: surfaceID, threadID: thread.id, host: host) { pages in
                     syncBrowserPages(pages)
@@ -598,54 +670,9 @@ struct InspectorMessage: View {
 }
 
 /// Native children report to their parent. Only Veil child threads can be opened.
-struct SubagentsPanel: View {
-    @Environment(HostStore.self) private var host
-    @Environment(WindowModel.self) private var window
-    let children: [VPThreadSummary]
-    let nativeChildren: [VPItem]
-
-    var body: some View {
-        if children.isEmpty && nativeChildren.isEmpty {
-            InspectorMessage(icon: "person.2", title: "inspector.subagents.empty.title", message: "inspector.subagents.empty.message")
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(nativeChildren, id: \.id) { item in
-                        NativeSubagentRow(item: item) { before in
-                            try await host.request(.itemBody, VPItemBodyRequest.with {
-                                $0.itemID = item.id
-                                $0.subagentContext = true
-                                $0.beforeStep = before
-                            })
-                        }
-                        Divider().padding(.leading, 14)
-                    }
-                    ForEach(children, id: \.id) { child in
-                        Button { window.go(.thread(child.id)) } label: {
-                            HStack(spacing: 9) {
-                                AgentLogo(child.driver, size: 18)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(verbatim: VeilLabels.title(child)).font(.system(size: 12.5)).foregroundStyle(VeilTheme.primaryText).lineLimit(1)
-                                    Text(verbatim: VeilLabels.status(child.status)).font(.system(size: 11)).foregroundStyle(VeilTheme.tertiaryText)
-                                }
-                                Spacer(minLength: 6)
-                                Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(VeilTheme.tertiaryText)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(HoverHighlightStyle())
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-        }
-    }
-}
-
-private struct NativeSubagentRow: View {
+struct NativeSubagentRow: View {
     let item: VPItem
+    let band: SubagentBand?
     let read: @MainActor (UInt64) async throws -> VPItemBodyResponse
     @State private var expanded = false
 
@@ -706,7 +733,23 @@ private struct NativeSubagentRow: View {
                         }
                     }
                     .foregroundStyle(VeilTheme.secondaryText)
-                    if !expanded, !preview.isEmpty {
+                    if let band {
+                        band.tintColor(status.2)
+                    }
+                    if child.hasReportedTokens || (band != nil && !child.model.isEmpty) {
+                        HStack(spacing: 4) {
+                            if band != nil && !child.model.isEmpty {
+                                Text(verbatim: child.model).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer(minLength: 2)
+                            if child.hasReportedTokens {
+                                Text("subagents.timeline.tokens \(TokenFormat.compact(child.reportedTokens))")
+                                    .monospacedDigit().fixedSize()
+                            }
+                        }
+                        .foregroundStyle(VeilTheme.secondaryText)
+                    }
+                    if !expanded, !preview.isEmpty, band == nil {
                         Text(verbatim: preview).lineLimit(2).multilineTextAlignment(.leading)
                             .font(.system(size: 12)).foregroundStyle(VeilTheme.primaryText)
                     }

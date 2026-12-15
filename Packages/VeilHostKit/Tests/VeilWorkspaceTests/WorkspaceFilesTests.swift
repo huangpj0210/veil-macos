@@ -198,6 +198,34 @@ import Testing
         }
     }
 
+    @Test func readAndWriteRejectFIFOsInsteadOfBlocking() throws {
+        let (service, root, outside) = try makeWorkspace()
+        defer {
+            try? FileManager.default.removeItem(atPath: root)
+            try? FileManager.default.removeItem(atPath: outside)
+        }
+        let fifo = "\(root)/pipe"
+        #expect(mkfifo(fifo, 0o600) == 0)
+
+        // A writer parked on the FIFO: a blocking reader would consume the byte
+        // and fail these expectations by returning instead of throwing.
+        let writer = Process()
+        writer.executableURL = URL(fileURLWithPath: "/bin/sh")
+        writer.arguments = ["-c", "printf x > '\(fifo)'"]
+        try writer.run()
+        defer {
+            writer.terminate()
+            writer.waitUntilExit()
+        }
+
+        #expect(throws: WorkspaceFileError.notRegularFile) {
+            _ = try service.readFile(workspace: root, path: "pipe")
+        }
+        #expect(throws: WorkspaceFileError.notRegularFile) {
+            _ = try service.writeFile(workspace: root, path: "pipe", content: "x", expectedSHA256: nil)
+        }
+    }
+
     @Test func gitProtectionBlocksCaseVariantsAndInWorkspaceSymlinks() throws {
         let (service, root, outside) = try makeWorkspace()
         defer {

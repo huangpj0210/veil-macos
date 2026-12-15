@@ -59,8 +59,7 @@ struct ModelPickerButton: View {
 
 /// Three columns in a floating panel: agents, the chosen agent's models, and
 /// the selected model's options, with the speed tier and permission mode
-/// below. Choices apply at once and the panel stays open; Return, a
-/// double-click, Esc or a click outside closes it.
+/// below. Permission changes are confirmed before applying the choice.
 struct ModelPickerPanel: View {
     static let size = CGSize(width: 712, height: 408)
     static let minHeight: CGFloat = 280
@@ -90,8 +89,7 @@ struct ModelPickerPanel: View {
     @State private var highlighted: String?
     /// Set by keyboard moves and on opening; hovering never scrolls the list.
     @State private var scrollTarget: String?
-    /// The agent the thread ran on when the panel opened.
-    @State private var openedOn = ""
+    @State private var pendingSwitch: PendingSwitch?
     @Namespace private var railSelection
 
     private static let shortcutCount = 9
@@ -134,6 +132,29 @@ struct ModelPickerPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let pendingSwitch {
+                confirmation(pendingSwitch)
+            } else {
+                picker
+            }
+        }
+        .frame(width: Self.size.width)
+        .frame(minHeight: Self.minHeight, maxHeight: Self.size.height)
+        .onAppear(perform: prepare)
+        .onChange(of: selection) {
+            pendingSwitch = nil
+            current = selection
+        }
+        .onChange(of: mode) { pendingSwitch = nil }
+        .onChange(of: query) { reveal(rows.first?.id) }
+        .onChange(of: modelProviderID) { reveal(rows.first { $0.isSelected(current) }?.id ?? rows.first?.id) }
+        .onChange(of: modelProviders) {
+            if !modelProviders.contains(where: { $0.id == modelProviderID }) { modelProviderID = "" }
+        }
+    }
+
+    private var picker: some View {
+        VStack(spacing: 0) {
             HStack(spacing: 0) {
                 rail.frame(width: 172)
                 modelColumn.frame(width: 300)
@@ -143,15 +164,6 @@ struct ModelPickerPanel: View {
             .frame(maxHeight: .infinity)
             Divider()
             footer
-        }
-        .frame(width: Self.size.width)
-        .frame(minHeight: Self.minHeight, maxHeight: Self.size.height)
-        .onAppear(perform: prepare)
-        .onChange(of: selection) { current = selection }
-        .onChange(of: query) { reveal(rows.first?.id) }
-        .onChange(of: modelProviderID) { reveal(rows.first { $0.isSelected(current) }?.id ?? rows.first?.id) }
-        .onChange(of: modelProviders) {
-            if !modelProviders.contains(where: { $0.id == modelProviderID }) { modelProviderID = "" }
         }
     }
 
@@ -648,7 +660,6 @@ struct ModelPickerPanel: View {
 
     private func prepare() {
         current = selection
-        openedOn = selection.instanceID
         if providers.contains(where: { $0.id == selection.instanceID }) {
             browse = .agent(selection.instanceID)
         } else if let first = providers.first {
@@ -688,10 +699,76 @@ struct ModelPickerPanel: View {
         change(next)
     }
 
-    private func choose(_ row: ModelPickerRow, close: Bool) {
+    private struct PendingSwitch: Equatable {
+        let rowID: String
+        let model: String
+        let message: String
+        let mode: VPRuntimeMode
+        let close: Bool
+    }
+
+    /// Clicks, double clicks, Return and numbered shortcuts all pass through
+    /// this gate. A refreshed catalog or default can invalidate the confirmation.
+    private func choose(_ row: ModelPickerRow, close: Bool, approved: PendingSwitch? = nil) {
+        guard pendingSwitch == approved else { return }
+        let diff = ModelPickerSwitchDiff.compare(from: selectedProvider, to: row.provider, mode: mode, inThread: inThread)
+        if let nextMode = diff.fallbackMode {
+            let request = PendingSwitch(rowID: row.id, model: row.model.map(VeilLabels.model) ?? String(localized: "composer.model.default"),
+                                        message: modeNotice(row.provider, nextMode: nextMode, native: diff.nativeModeLabel),
+                                        mode: nextMode, close: close)
+            guard request == approved else {
+                pendingSwitch = request
+                return
+            }
+        }
+        pendingSwitch = nil
         update(ModelCatalog.choose(row.model, of: row.provider, from: current))
         highlighted = row.id
         if close { finish() }
+    }
+
+    /// The picker is a transient NSPanel. Presenting another window would
+    /// dismiss it, so replace its contents until the user explicitly chooses.
+    private func confirmation(_ request: PendingSwitch) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("picker.switch.confirm_title", systemImage: "lock.shield")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(VeilTheme.primaryText)
+            Text(verbatim: request.model)
+                .font(.headline)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            Text(verbatim: request.message)
+                .font(.body)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Spacer()
+                Button("action.cancel", role: .cancel) { pendingSwitch = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("picker.switch.confirm") {
+                    guard let row = rows.first(where: { $0.id == request.rowID }) else {
+                        pendingSwitch = nil
+                        return
+                    }
+                    choose(row, close: request.close, approved: request)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("picker.switch.confirm")
+            }
+            .padding(.top, 6)
+        }
+        .frame(width: 460)
+        .padding(24)
+    }
+
+    private func modeNotice(_ target: VPProviderInstance, nextMode: VPRuntimeMode, native: String?) -> String {
+        let name = VeilLabels.instance(target)
+        let source = VeilLabels.mode(mode)
+        let destination = ModeChangeConfirmation.label(nextMode, native: native)
+        if !inThread, target.preferences.defaultRuntimeMode == nextMode, target.capabilities.permissionModes.contains(nextMode) {
+            return String(localized: "picker.switch.default \(name) \(source) \(destination)")
+        }
+        return String(localized: "picker.switch.mode \(name) \(source) \(destination)")
     }
 
     private func finish() {
@@ -700,19 +777,30 @@ struct ModelPickerPanel: View {
     }
 
     /// Before a thread moves to another agent (MA-21, MA-25): it gets the
-    /// thread's context, and modes it lacks change.
+    /// thread's context, and modes, tools, attachments, or slash commands it lacks are disclosed.
     private var switchNote: String? {
-        guard inThread, let target = browsedProvider ?? highlightedRow?.provider ?? selectedProvider, target.isReady, target.id != openedOn else { return nil }
+        guard let target = showsAgentNames ? highlightedRow?.provider : browsedProvider,
+              target.isReady, target.id != current.instanceID else { return nil }
         let name = VeilLabels.instance(target)
-        var note = String(localized: "picker.switch.context \(name)")
-        let modes = target.capabilities.permissionModes
-        if !modes.isEmpty, !modes.contains(mode) {
-            let fallback = target.capabilities.modeSupport.fallbackMode(for: mode) ?? .supervised
-            var fallbackLabel = VeilLabels.mode(fallback)
-            if let native = target.capabilities.modeSupport.nativeModeLabel(for: fallback) { fallbackLabel += " (\(native))" }
-            note += " " + String(localized: "picker.switch.mode \(name) \(VeilLabels.mode(mode)) \(fallbackLabel)")
+        let diff = ModelPickerSwitchDiff.compare(from: selectedProvider, to: target, mode: mode, inThread: inThread)
+        var parts: [String] = []
+        if let fallback = diff.fallbackMode {
+            parts.append(modeNotice(target, nextMode: fallback, native: diff.nativeModeLabel))
         }
-        return note
+        guard inThread else { return parts.first }
+        parts.append(String(localized: "picker.switch.context \(name)"))
+        if diff.losesMCP {
+            parts.append(String(localized: "picker.switch.no_mcp \(name)"))
+        }
+        if diff.losesImageInput {
+            parts.append(String(localized: "picker.switch.no_images \(name)"))
+        }
+        if diff.losesSlashCommands {
+            parts.append(String(localized: "picker.switch.no_slash \(name)"))
+        } else if diff.losesCompaction {
+            parts.append(String(localized: "picker.switch.no_compact \(name)"))
+        }
+        return parts.joined(separator: " ")
     }
 
     private func railCaption(for provider: VPProviderInstance) -> String? {
@@ -740,228 +828,40 @@ struct ModelPickerPanel: View {
     }
 }
 
-// MARK: - Pieces
+/// APR-08 for entry points outside the floating model picker. Keep the
+/// proposed action separate from the draft until the user accepts it.
+@MainActor
+struct ModeChangeConfirmation {
+    let message: String
+    let apply: () -> Void
 
-/// An agent (or Favorites) in the picker's left column. Agents appear by
-/// name only (requirements §7.3 C6); the dot shows whether they can run.
-private struct RailRow<Icon: View>: View {
-    let title: String
-    let caption: String?
-    /// Its models are on show.
-    let selected: Bool
-    /// The current selection runs on it.
-    let active: Bool
-    let namespace: Namespace.ID
-    @ViewBuilder let icon: Icon
-    let action: () -> Void
-    @State private var hovering = false
+    init(from current: VPRuntimeMode, to next: VPRuntimeMode, target: VPProviderInstance, selection: VPModelSelection,
+         apply: @escaping () -> Void) {
+        let model = VeilLabels.selectionModel(selection, in: target)
+        let name = [VeilLabels.instance(target), model].filter { !$0.isEmpty }.joined(separator: " · ")
+        let destination = Self.label(next, native: target.capabilities.modeSupport.nativeModeLabel(for: next))
+        message = String(localized: "picker.switch.permission \(name) \(VeilLabels.mode(current)) \(destination)")
+        self.apply = apply
+    }
 
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                icon.frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: title)
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let caption { Text(verbatim: caption).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
-                }
-                Spacer(minLength: 4)
-                if active { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.accentColor) }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minHeight: 32)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.09))
-                        .matchedGeometryEffect(id: "selection", in: namespace)
-                } else if hovering {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045))
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(Text(verbatim: [title, caption].compactMap { $0 }.joined(separator: " · ")))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    static func label(_ mode: VPRuntimeMode, native: String?) -> String {
+        let label = VeilLabels.mode(mode)
+        // Keep the adapter's full configuration string in the mode details.
+        guard let native, !native.isEmpty, native != label, !native.contains("="), !native.contains(";"),
+              native.count <= 40 else { return label }
+        return "\(label) (\(native))"
     }
 }
 
-/// A picker row: a rounded highlight on hover or keyboard focus, as in the
-/// system's lists and menus.
-private struct PickerRowStyle: ButtonStyle {
-    static let trailing: CGFloat = 8
-    var highlighted = false
-    var tracksHover = true
-
-    func makeBody(configuration: Configuration) -> some View {
-        PickerRowLabel(configuration: configuration, highlighted: highlighted, tracksHover: tracksHover)
-    }
-}
-
-private struct PickerRowLabel: View {
-    let configuration: ButtonStyleConfiguration
-    let highlighted: Bool
-    let tracksHover: Bool
-    @State private var hovering = false
-
-    var body: some View {
-        configuration.label
-            .background(Color.primary.opacity(configuration.isPressed ? 0.12 : highlighted || (tracksHover && hovering) ? 0.075 : 0),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .onHover { hovering = $0 }
-    }
-}
-
-private struct StarButton: View {
-    static let size: CGFloat = 18
-    let on: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: on ? "star.fill" : "star")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(on ? AnyShapeStyle(Color.yellow) : AnyShapeStyle(.secondary))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: Self.size, height: Self.size)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(Text(on ? "picker.favorite.remove" : "picker.favorite.add"))
-        .accessibilityLabel(Text(on ? "picker.favorite.remove" : "picker.favorite.add"))
-    }
-}
-
-/// A key-equivalent hint such as ⌘1.
-private struct Keycap: View {
-    static let width: CGFloat = 30
-    let text: String
-
-    var body: some View {
-        Text(verbatim: text)
-            .font(.system(size: 11, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .frame(width: Self.width, height: 18)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .accessibilityHidden(true)
-    }
-}
-
-/// The system text field, so typing and input methods behave as anywhere on
-/// the Mac. ↑↓ move the highlight, Return picks it, Esc clears, then closes,
-/// ⌘1–⌘9 pick a row.
-private struct PickerSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let move: (Int) -> Void
-    let submit: () -> Void
-    let cancel: () -> Void
-    /// ⌘ and a digit; returns whether a row was there.
-    let shortcut: (Int) -> Bool
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSTextField {
-        let field = FocusingTextField()
-        field.placeholderString = String(localized: "picker.search")
-        field.font = .systemFont(ofSize: 13)
-        field.isBordered = false
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.usesSingleLineMode = true
-        field.cell?.isScrollable = true
-        field.cell?.wraps = false
-        field.stringValue = text
-        field.delegate = context.coordinator
-        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return field
-    }
-
-    func updateNSView(_ field: NSTextField, context: Context) {
-        context.coordinator.parent = self
-        (field as? FocusingTextField)?.onShortcut = shortcut
-        let editor = field.currentEditor() as? NSTextView
-        guard field.stringValue != text, editor?.hasMarkedText() != true else { return }
-        field.stringValue = text
-        if let editor, editor.string != text { editor.string = text }
-    }
-
-    @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
-        var parent: PickerSearchField
-
-        init(_ parent: PickerSearchField) { self.parent = parent }
-
-        func controlTextDidChange(_ notification: Notification) {
-            guard let field = notification.object as? NSTextField else { return }
-            parent.text = field.stringValue
-        }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-            switch selector {
-            case #selector(NSResponder.moveUp(_:)): parent.move(-1)
-            case #selector(NSResponder.moveDown(_:)): parent.move(1)
-            case #selector(NSResponder.insertNewline(_:)):
-                guard !textView.hasMarkedText() else { return false }
-                parent.submit()
-            case #selector(NSResponder.cancelOperation(_:)):
-                guard !textView.hasMarkedText() else { return false }
-                if textView.string.isEmpty {
-                    parent.cancel()
-                } else {
-                    control.stringValue = ""
-                    parent.text = ""
-                }
-            default:
-                return false
-            }
-            return true
-        }
-    }
-}
-
-/// Takes keyboard focus as soon as the picker opens, and ⌘1–⌘9 while its
-/// window is key. Key equivalents do not reach views inside the floating
-/// panel, so a local monitor takes them before the menus do.
-private final class FocusingTextField: NSTextField {
-    var onShortcut: ((Int) -> Bool)?
-    private nonisolated(unsafe) var monitor: Any?
-
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        guard window != nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  let digit = event.charactersIgnoringModifiers.flatMap(Int.init), (1...9).contains(digit), self.onShortcut?(digit) == true
-            else { return event }
-            return nil
-        }
-        Task { @MainActor [weak self] in
-            guard let self, let window = self.window else { return }
-            window.makeFirstResponder(self)
-        }
-    }
-}
-
-extension VPProviderInstance {
-    /// Ready, busy, or in need of the user.
-    var statusTint: Color {
-        switch state {
-        case .ready, .updateAvailable: VeilTheme.added
-        case .error: VeilTheme.danger
-        case .checking, .installing, .loggingIn: VeilTheme.secondaryText
-        default: VeilTheme.warning
+extension View {
+    func confirmModeChange(_ pending: Binding<ModeChangeConfirmation?>) -> some View {
+        alert("picker.switch.permission_title",
+              isPresented: Binding(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }),
+              presenting: pending.wrappedValue) { change in
+            Button("action.cancel", role: .cancel) {}
+            Button("picker.switch.apply") { change.apply() }
+        } message: { change in
+            Text(verbatim: change.message)
         }
     }
 }

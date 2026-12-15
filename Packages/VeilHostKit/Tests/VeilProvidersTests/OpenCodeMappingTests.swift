@@ -184,6 +184,10 @@ import VeilProtocol
         ]
         let mcpItem = try #require(OpenCodeMapping.toolItem(part: mcpPart, cwd: "/tmp/w"))
         #expect(mcpItem.toolCall?.server == "veil")
+
+        let parsedDouble = OpenCodeMapping.parseMCPToolName("veil_veil_browser_act")
+        #expect(parsedDouble.server == "veil")
+        #expect(parsedDouble.tool == "veil_browser_act")
     }
 
     @Test func sseParserPreservesBlankLineDelimitersAndMultiLineData() {
@@ -286,4 +290,53 @@ import VeilProtocol
             _ = try await OpenCodeAccountUsage.fetch(context) { _ in (401, Data()) }
         }
     }
+
+    @Test func readableErrorMessageStripsBunVerboseFetchHint() {
+        let raw = "Cannot connect to API: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"
+        let cleaned = OpenCodeMapping.readableErrorMessage(message: raw, status: nil, body: nil)
+        #expect(cleaned == "Cannot connect to API: ECONNRESET: The socket connection was closed unexpectedly.")
+
+        let outcome = OpenCodeMapping.turnOutcome(
+            error: ["name": "APIError", "data": ["message": .string(raw)]],
+            aborted: false,
+            instance: InstanceID("ins_oc"),
+            model: "opencode/deepseek-v4.1-flash-free"
+        )
+        #expect(outcome == .failed(DomainError(VPErrorCode.providerTurnFailed, [
+            "driver": "opencode",
+            "reason": "Cannot connect to API: ECONNRESET: The socket connection was closed unexpectedly.",
+        ])))
+    }
+}
+
+@Test func sseEventAccumulationIsBounded() {
+    var parser = OpenCodeSSEParser()
+    // Each data line is small but the stream never terminates the event:
+    // accumulation must cap out instead of growing without bound.
+    let line = "data: " + String(repeating: "x", count: 1024) + "\n"
+    var events: [String] = []
+    for _ in 0 ..< 20_000 {
+        events.append(contentsOf: parser.feed(Data(line.utf8)))
+    }
+    events.append(contentsOf: parser.feed(Data("\n".utf8)))
+    // The oversized event is dropped wholesale; nothing accumulates.
+    #expect(events.isEmpty)
+    // The parser recovers: a well-formed small event afterwards parses fine.
+    var recovered: [String] = []
+    recovered.append(contentsOf: parser.feed(Data("data: ok\n\n".utf8)))
+    #expect(recovered == ["ok"])
+}
+
+@Test func sseSmallMultiLineEventStillJoins() {
+    var parser = OpenCodeSSEParser()
+    let events = parser.feed(Data("data: first\ndata: second\n\n".utf8))
+    #expect(events == ["first\nsecond"])
+}
+
+@Test func oversizedSingleLineDropsAllPartsOfTheEventAndResumesAtBlankLine() {
+    var parser = OpenCodeSSEParser()
+    #expect(parser.feed(Data("data: earlier\ndata: ".utf8)).isEmpty)
+    #expect(parser.feed(Data(repeating: 97, count: (16 << 20) + 1)).isEmpty)
+    #expect(parser.feed(Data("\r\ndata: later\r\n\r\ndata: ok\n\n".utf8)) == ["ok"])
+    #expect(parser.finish().isEmpty)
 }

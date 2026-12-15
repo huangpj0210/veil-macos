@@ -7,6 +7,11 @@ import GRDB
 public final class EngineStore: Sendable {
     let pool: DatabasePool
 
+    /// The host database. Host services that keep their own tables (tasks,
+    /// shares, schedules, the team) migrate them here under their own
+    /// migration identifiers, so all host state is one file with one writer.
+    public var database: DatabasePool { pool }
+
     public init(path: String) throws {
         var configuration = Configuration()
         configuration.prepareDatabase { db in
@@ -19,6 +24,10 @@ public final class EngineStore: Sendable {
     }
 
     static let childCandidate = "json_type(CAST(data AS TEXT), '$.toolCall.subagent') = 'object'"
+
+    static let receiptPredicate = "status = 'resolved' AND json_type(CAST(data AS TEXT), '$.resolution.delivery') = 'text'"
+    static let receiptTime = "json_extract(CAST(data AS TEXT), '$.resolution.resolvedAt')"
+    static let pendingDecision = "status = 'resolved' AND json_extract(CAST(data AS TEXT), '$.resolution.delivery') = 'pending'"
 
     static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
@@ -76,7 +85,18 @@ public final class EngineStore: Sendable {
                     created_at REAL NOT NULL,
                     PRIMARY KEY (op, command_id)
                 ) WITHOUT ROWID;
+                CREATE TABLE thread_draft (thread_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+                                          command_id TEXT NOT NULL, data BLOB) WITHOUT ROWID;
+                CREATE TRIGGER remove_thread_draft AFTER DELETE ON thread
+                    BEGIN DELETE FROM thread_draft WHERE thread_id = OLD.id; END;
+                CREATE INDEX request_delivery_pending ON request(id) WHERE \(Self.pendingDecision);
+                CREATE INDEX request_delivery_presented ON request(present_thread_id, \(Self.receiptTime) DESC, id DESC)
+                    WHERE \(Self.receiptPredicate);
+                CREATE INDEX request_delivery_owned ON request(thread_id, \(Self.receiptTime) DESC, id DESC)
+                    WHERE \(Self.receiptPredicate) AND present_thread_id <> thread_id;
+                CREATE TABLE audit_entry (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
                 """)
+            try installThreadSearch(in: db)
         }
         return migrator
     }
@@ -108,13 +128,22 @@ public final class EngineStore: Sendable {
             stored.reserveCapacity(decision.events.count)
             let createdAt = envelope.issuedAt.timeIntervalSince1970
             for payload in decision.events {
+                // Live subscribers need the current page. Durable replay gets only
+                // its closed, redacted identity and can never reopen a private URL.
+                let durable: EventPayload
+                if case let .browserPage(page) = payload, page.incognito {
+                    durable = .browserPage(page.retiredIncognitoPage)
+                } else {
+                    durable = payload
+                }
                 try db.execute(sql: "INSERT INTO event (kind, payload, created_at) VALUES (?, ?, ?)",
-                               arguments: [payload.kindName, try Self.encode(payload), createdAt])
+                               arguments: [durable.kindName, try Self.encode(durable), createdAt])
                 let seq = UInt64(db.lastInsertedRowID)
                 for threadID in payload.threadIDs {
                     try db.execute(sql: "INSERT OR IGNORE INTO event_thread (thread_id, seq) VALUES (?, ?)", arguments: [threadID.rawValue, seq])
                 }
-                try Self.project(payload, into: db)
+                try Self.audit(durable, seq: seq, envelope: envelope, db: db)
+                try Self.project(durable, into: db)
                 stored.append(StoredEvent(seq: seq, payload: payload))
             }
             let seq = try stored.last?.seq ?? Self.maxSeq(db)
@@ -222,8 +251,11 @@ public final class EngineStore: Sendable {
         case let .browserSpace(record):
             try db.execute(sql: "INSERT OR REPLACE INTO browser_space (thread_id, data) VALUES (?, ?)", arguments: [record.threadID.rawValue, try encode(record)])
         case let .browserPage(record):
+            guard !record.incognito else { return }
             try db.execute(sql: "INSERT OR REPLACE INTO browser_page (id, thread_id, status, data) VALUES (?, ?, ?, ?)",
                            arguments: [record.id.rawValue, record.threadID?.rawValue, record.status.rawValue, try encode(record)])
+        case .mobileControl:
+            break
         }
     }
 
@@ -250,8 +282,8 @@ public final class EngineStore: Sendable {
     /// to processes of an earlier boot (§6.2).
     func load(config: EngineConfig, bootID: String) throws -> Loaded {
         try pool.write { db in
-            try db.execute(sql: "DELETE FROM outbox WHERE process_bound = 1 AND boot_id != ?", arguments: [bootID])
             var state = EngineState(config: config, bootID: bootID)
+            try db.execute(sql: "DELETE FROM outbox WHERE process_bound = 1 AND boot_id != ?", arguments: [bootID])
             for data in try Data.fetchAll(db, sql: "SELECT data FROM project") {
                 let record = try Self.decode(ProjectRecord.self, data)
                 state.projects[record.id] = record
@@ -306,7 +338,13 @@ public final class EngineStore: Sendable {
             }
             for data in try Data.fetchAll(db, sql: "SELECT data FROM browser_page WHERE status = 'open'") {
                 let record = try Self.decode(BrowserPageRecord.self, data)
-                state.browserPages[record.id] = record
+                if !record.incognito { state.browserPages[record.id] = record }
+            }
+            // Recover from the projection, even if another restart happened between
+            // discarding the old outbox and committing recoverAfterRestart.
+            for data in try Data.fetchAll(db, sql: "SELECT data FROM request WHERE \(Self.pendingDecision)") {
+                let record = try Self.decode(RequestRecord.self, data)
+                state.requests[record.id] = record
             }
             for data in try Data.fetchAll(db, sql: "SELECT data FROM request WHERE status = 'open'") {
                 let record = try Self.decode(RequestRecord.self, data)
@@ -329,24 +367,31 @@ public final class EngineStore: Sendable {
         }
     }
 
+    public static func saveHostReceipt(op: String, commandID: String, response: [UInt8], in db: Database) throws {
+        guard !commandID.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        let cutoff = now - 86_400
+        try db.execute(
+            sql: "INSERT OR IGNORE INTO host_receipt (op, command_id, response, created_at) VALUES (?, ?, ?, ?)",
+            arguments: [op, commandID, Data(response), now]
+        )
+        try db.execute(sql: "DELETE FROM host_receipt WHERE created_at < ?", arguments: [cutoff])
+    }
+
     public func saveHostReceipt(op: String, commandID: String, response: [UInt8]) throws {
         guard !commandID.isEmpty else { return }
-        let cutoff = Date().addingTimeInterval(-86_400).timeIntervalSince1970
         try pool.write { db in
-            try db.execute(
-                sql: "INSERT OR IGNORE INTO host_receipt (op, command_id, response, created_at) VALUES (?, ?, ?, ?)",
-                arguments: [op, commandID, Data(response), Date().timeIntervalSince1970]
-            )
-            try db.execute(sql: "DELETE FROM host_receipt WHERE created_at < ?", arguments: [cutoff])
+            try Self.saveHostReceipt(op: op, commandID: commandID, response: response, in: db)
         }
     }
 
     /// Loads cold records a command refers to before `decide` runs.
     func hydrate(_ state: inout EngineState, turns: [TurnID], requests: [RequestID],
-                 threadTurnsFrom: [(threadID: ThreadID, fromTurnID: TurnID)] = []) throws {
+                 items: [ItemID] = [], threadTurnsFrom: [(threadID: ThreadID, fromTurnID: TurnID)] = []) throws {
         var missingTurns = Array(Set(turns.filter { state.turns[$0] == nil }))
         let missingRequests = Array(Set(requests.filter { state.requests[$0] == nil }))
-        guard !missingTurns.isEmpty || !missingRequests.isEmpty || !threadTurnsFrom.isEmpty else { return }
+        let missingItems = Array(Set(items.filter { state.items[$0] == nil }))
+        guard !missingTurns.isEmpty || !missingRequests.isEmpty || !missingItems.isEmpty || !threadTurnsFrom.isEmpty else { return }
         var loadedTurns: [TurnRecord] = []
         var loadedItems: [ItemRecord] = []
         var loadedRequests: [RequestRecord] = []
@@ -389,6 +434,10 @@ public final class EngineStore: Sendable {
             for chunk in missingRequests.chunked(500) {
                 loadedRequests += try Data.fetchAll(db, sql: "SELECT data FROM request WHERE id IN (\(Self.placeholders(chunk.count)))",
                                                     arguments: StatementArguments(chunk.map(\.rawValue))).map { try Self.decode(RequestRecord.self, $0) }
+            }
+            for chunk in missingItems.chunked(500) {
+                loadedItems += try Data.fetchAll(db, sql: "SELECT data FROM item WHERE id IN (\(Self.placeholders(chunk.count)))",
+                                                 arguments: StatementArguments(chunk.map(\.rawValue))).map { try Self.decode(ItemRecord.self, $0) }
             }
         }
         for turn in loadedTurns where state.turns[turn.id] == nil { state.turns[turn.id] = turn }

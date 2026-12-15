@@ -55,6 +55,49 @@ import VeilProtocol
         #expect(resolved.map(\.kind) == [.accept, .acceptForSession, .cancel])
     }
 
+    @Test func nativeScopesRemainDistinctAndSubmitTheExactChoiceInOrder() {
+        let scopes = [
+            ("allow_session", "Allow this tool for this session"),
+            ("allow_always", "Always allow this tool"),
+            ("allow_server_session", "Allow all tools on this server for this session"),
+            ("allow_server_always", "Always allow all tools on this server"),
+            ("switch_bypass", "Yes, switch to bypass mode"),
+        ]
+        let request = VPRuntimeRequest.with {
+            $0.kind = .permissionApproval
+            $0.options = [.with { $0.id = "allow_once"; $0.kind = .accept }]
+                + scopes.map { id, label in
+                    .with { $0.id = id; $0.kind = .acceptForSession; $0.label = label }
+                }
+                + [.with { $0.id = "reject_once"; $0.kind = .decline }]
+        }
+        let choices = ApprovalCardPresentation.choices(for: request)
+        #expect(choices.dropFirst().dropLast().map(\.label) == scopes.map { $0.1 })
+        #expect(choices.map { ApprovalCardPresentation.decision(for: $0.option, feedback: "").optionID }
+                == request.options.map(\.id))
+        #expect(choices.map(\.option) == ApprovalCardPresentation.options(for: request))
+    }
+
+    @Test func repeatedOrMissingNativeTitlesUseDistinctIDsWithoutDroppingWarnings() {
+        let request = VPRuntimeRequest.with {
+            $0.kind = .commandApproval
+            $0.options = [
+                .with { $0.id = "once"; $0.kind = .accept; $0.label = "Allow — \u{202E}outside workspace" },
+                .with { $0.id = "a"; $0.kind = .acceptForSession; $0.label = "Always" },
+                .with { $0.id = "b"; $0.kind = .acceptForSession; $0.label = " Always\n" },
+                .with { $0.id = "c"; $0.kind = .acceptForSession; $0.label = "  " },
+                .with { $0.id = "d"; $0.kind = .acceptForSession },
+                .with { $0.id = "deny"; $0.kind = .decline },
+            ]
+        }
+        let labels = ApprovalCardPresentation.choices(for: request).map(\.label)
+        #expect(Set(labels).count == request.options.count)
+        #expect(labels.first == "Allow — <RLO>outside workspace")
+        #expect(labels.last == VeilLabels.string("decision.decline"))
+        #expect(labels[1].contains("Always") && labels[1].hasSuffix("a"))
+        #expect(labels[3].hasSuffix("c"))
+    }
+
     @Test func numericShortcutsDisabledForHighRiskCompactOrMenuBar() {
         let low = VPRuntimeRequest.with { $0.kind = .commandApproval; $0.risk = .low }
         let medium = VPRuntimeRequest.with { $0.kind = .commandApproval; $0.risk = .medium }
@@ -133,5 +176,31 @@ import VeilProtocol
         #expect(fallback.kind == .declineForSession)
         #expect(fallback.optionID == "always-reject")
         #expect(fallback.feedback == "Stop asking")
+    }
+
+    @Test func reviewableCommandIsFaithfulAtTheDecisionBoundary() {
+        // A multiline command must never be joined with " ; " in the approval
+        // card: after joining, a `#` comment on the first line would appear to
+        // comment out the following lines, and copying the compressed form into
+        // a shell behaves differently from the real execution.
+        let crafted = "ls # just listing files\nrm -rf ~/important"
+        let rendered = ApprovalCardPresentation.reviewableCommand(crafted)
+        #expect(rendered == crafted)
+        #expect(rendered.contains("\n"))
+        #expect(!rendered.contains(" ; "))
+
+        // Workspace paths are not stripped: what the user reads is what runs.
+        let rooted = "cd /workspace/root && cat /workspace/root/secret"
+        #expect(ApprovalCardPresentation.reviewableCommand(rooted) == rooted)
+
+        // Shell wrappers are not unwrapped either.
+        let wrapped = #"bash -c 'echo inner'"#
+        #expect(ApprovalCardPresentation.reviewableCommand(wrapped) == wrapped)
+
+        // Leading/trailing whitespace is trimmed; hidden controls visualize.
+        #expect(ApprovalCardPresentation.reviewableCommand("  ls  ") == "ls")
+        let hidden = "git push\u{200B} --force"
+        #expect(ApprovalCardPresentation.reviewableCommand(hidden) != hidden)
+        #expect(ApprovalCardPresentation.reviewableCommand(hidden).contains("--force"))
     }
 }

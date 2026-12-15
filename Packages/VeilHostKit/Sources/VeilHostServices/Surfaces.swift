@@ -24,101 +24,223 @@ extension HostContext {
         guard let id = ThreadID(validating: raw) else { throw DomainError(VPErrorCode.invalidArgument, ["field": "thread_id"]) }
         return id
     }
+}
 
-    func surfaceCall(_ op: VPOperation, payload: Data, origin: Origin) async throws -> [UInt8] {
-        let device = origin.device
-        switch op {
-        case .surfaceList:
-            let request = try VPSurfaceListRequest(serializedBytes: payload)
-            let filter: ThreadID? = request.threadID.isEmpty ? nil : try Self.threadID(request.threadID)
-            let (spaces, pages) = await processor.read { state in (Array(state.browserSpaces.values), Array(state.browserPages.values.filter { $0.status == .open })) }
-            let available = browser?.isAvailable ?? false
-            return try VPSurfaceListResponse.with {
-                $0.kernelAvailable = available
-                if !available { $0.kernelError = VPVeilError(code: "browser.not_installed") }
-                $0.spaces = spaces.filter { filter == nil || $0.threadID == filter }.sorted { $0.threadID < $1.threadID }.map { space in
-                    BrowserMap.space(space, pages: pages.filter { $0.threadID == space.threadID }, live: browser)
-                }
-                if filter == nil { $0.userPages = pages.filter { $0.threadID == nil }.map { BrowserMap.page($0, live: browser?.liveState($0.id)) } }
-            }.serializedBytes()
-        case .surfacePrewarm:
-            try browserService().prewarm()
-        case .surfaceOpen:
-            let request = try VPSurfaceOpenRequest(serializedBytes: payload)
-            let thread: ThreadID? = request.threadID.isEmpty ? nil : try Self.threadID(request.threadID)
-            let surface = try await browserService().openForPerson(
-                thread: thread,
-                url: request.url,
-                width: request.width == 0 ? nil : Int(request.width),
-                height: request.height == 0 ? nil : Int(request.height),
-                scale: request.scale == 0 ? nil : request.scale
-            )
-            return try VPSurfaceOpenResponse.with { $0.surfaceID = surface.rawValue }.serializedBytes()
-        case .surfaceClose:
-            try await browserService().closeForPerson(try Self.surfaceID(VPSurfaceCloseRequest(serializedBytes: payload).surfaceID))
-        case .surfaceNavigate:
-            let request = try VPSurfaceNavigateRequest(serializedBytes: payload)
-            let action = switch request.action {
-            case .back: "back"
-            case .forward: "forward"
-            case .reload: "reload"
-            case .stop: "stop"
-            default: "url"
+/// The VP calls of one feature, with exactly the host services they use.
+struct SurfaceRoutes {
+    let browser: BrowserService?
+    let processor: CommandProcessor
+
+    init(_ host: HostContext) {
+        browser = host.browser
+        processor = host.processor
+    }
+
+    func browserService() throws -> BrowserService {
+        guard let browser, browser.isAvailable else { throw DomainError("browser.not_installed") }
+        return browser
+    }
+
+    /// Routes for surfaceAdopt, surfaceClose, surfaceConfigure, surfaceControl, surfaceCursorAck, surfaceDevToolsWindow, surfaceDiagnostics, surfaceDialog, surfaceFind, surfaceInspectPoint, surfaceList, surfaceNavigate, surfaceOpen, surfacePrewarm, surfaceProfileDelete, surfaceSnapshot.
+    static func register(_ routes: inout HostRouter.Builder) {
+        routes.on(.surfaceList) { host, request, call in try await Self(host).handleSurfaceList(request, call) }
+        routes.on(.surfacePrewarm) { host, request, call in try await Self(host).handleSurfacePrewarm(request, call) }
+        routes.on(.surfaceOpen) { host, request, call in try await Self(host).handleSurfaceOpen(request, call) }
+        routes.on(.surfaceClose) { host, request, call in try await Self(host).handleSurfaceClose(request, call) }
+        routes.on(.surfaceNavigate) { host, request, call in try await Self(host).handleSurfaceNavigate(request, call) }
+        routes.on(.surfaceControl) { host, request, call in try await Self(host).handleSurfaceControl(request, call) }
+        routes.on(.surfaceAdopt) { host, request, call in try await Self(host).handleSurfaceAdopt(request, call) }
+        routes.on(.surfaceDialog) { host, request, call in try await Self(host).handleSurfaceDialog(request, call) }
+        routes.on(.surfaceConfigure) { host, request, call in try await Self(host).handleSurfaceConfigure(request, call) }
+        routes.on(.surfaceFind) { host, request, call in try await Self(host).handleSurfaceFind(request, call) }
+        routes.on(.surfaceProfileDelete) { host, request, call in try await Self(host).handleSurfaceProfileDelete(request, call) }
+        routes.on(.surfaceSnapshot) { host, request, call in try await Self(host).handleSurfaceSnapshot(request, call) }
+        routes.on(.surfaceCursorAck) { host, request, call in try await Self(host).handleSurfaceCursorAck(request, call) }
+        routes.on(.surfaceInspectPoint) { host, request, call in try await Self(host).handleSurfaceInspectPoint(request, call) }
+        routes.on(.surfaceDiagnostics) { host, request, call in try await Self(host).handleSurfaceDiagnostics(request, call) }
+        routes.on(.surfaceDevToolsWindow) { host, request, call in try await Self(host).handleSurfaceDevToolsWindow(request, call) }
+    }
+
+    func handleSurfaceList(_ request: VPSurfaceListRequest, _ call: CallContext) async throws -> VPSurfaceListResponse {
+        let filter: ThreadID? = request.threadID.isEmpty ? nil : try HostContext.threadID(request.threadID)
+        let (spaces, pages) = await processor.read { state in (Array(state.browserSpaces.values), Array(state.browserPages.values.filter { $0.status == .open })) }
+        let available = browser?.isAvailable ?? false
+        return VPSurfaceListResponse.with {
+            $0.kernelAvailable = available
+            if !available { $0.kernelError = VPVeilError(code: "browser.not_installed") }
+            $0.spaces = spaces.filter { filter == nil || $0.threadID == filter }.sorted { $0.threadID < $1.threadID }.map { space in
+                BrowserMap.space(space, pages: pages.filter { $0.threadID == space.threadID }, live: browser)
             }
-            try await browserService().navigateForPerson(try Self.surfaceID(request.surfaceID), action: action, url: request.url, device: device)
-        case .surfaceControl:
-            let request = try VPSurfaceControlRequest(serializedBytes: payload)
-            let action = switch request.action {
-            case .takeover: "takeover"
-            case .return: "return"
-            case .end: "end"
-            default: throw DomainError(VPErrorCode.invalidArgument, ["field": "action"])
-            }
-            try await browserService().control(thread: try Self.threadID(request.threadID), action: action,
-                                               activePage: request.surfaceID.isEmpty ? nil : try Self.surfaceID(request.surfaceID), device: device)
-        case .surfaceAdopt:
-            let request = try VPSurfaceAdoptRequest(serializedBytes: payload)
-            try await browserService().adopt(try Self.surfaceID(request.surfaceID), thread: try Self.threadID(request.threadID))
-        case .surfaceDialog:
-            let request = try VPSurfaceDialogRequest(serializedBytes: payload)
-            try await browserService().answerDialog(try Self.surfaceID(request.surfaceID), id: Int(request.dialogID), accept: request.accept, text: request.text)
-        case .surfaceConfigure:
-            let request = try VPSurfaceConfigureRequest(serializedBytes: payload)
-            try await browserService().configure(try Self.surfaceID(request.surfaceID), width: request.width == 0 ? nil : Int(request.width),
-                                                 height: request.height == 0 ? nil : Int(request.height), scale: request.scale == 0 ? nil : request.scale,
-                                                 zoom: request.zoom == 0 ? nil : request.zoom)
-        case .surfaceSnapshot:
-            let png = try await browserService().screenshotForPerson(try Self.surfaceID(VPSurfaceSnapshotRequest(serializedBytes: payload).surfaceID))
-            return try VPSurfaceSnapshotResponse.with { $0.png = png }.serializedBytes()
-        case .surfaceCursorAck:
-            let request = try VPSurfaceCursorAckRequest(serializedBytes: payload)
-            try browserService().ackCursorArrival(try Self.surfaceID(request.surfaceID), moveSeq: request.moveSeq)
-        case .surfaceInspectPoint:
-            let request = try VPSurfaceInspectPointRequest(serializedBytes: payload)
-            let inspected = try await browserService().inspectPointForPerson(
-                try Self.surfaceID(request.surfaceID),
-                normalizedX: Double(request.x),
-                normalizedY: Double(request.y),
-                includeCrop: request.includeCrop
-            )
-            return try VPSurfaceInspectPointResponse.with {
-                $0.role = inspected.role
-                $0.name = inspected.name
-                $0.tagName = inspected.tagName
-                $0.selector = inspected.selector
-                $0.candidates = inspected.candidates
-                $0.visibleText = inspected.visibleText
-                $0.imageURL = inspected.imageURL
-                if let crop = inspected.cropPNG { $0.cropPng = crop }
-                $0.boxX = Float(inspected.boxX)
-                $0.boxY = Float(inspected.boxY)
-                $0.boxWidth = Float(inspected.boxWidth)
-                $0.boxHeight = Float(inspected.boxHeight)
-            }.serializedBytes()
-        default:
-            throw DomainError(VPErrorCode.protocolWrongShape, ["op": op.rawValue])
+            if filter == nil { $0.userPages = pages.filter { $0.threadID == nil }.map { BrowserMap.page($0, live: browser?.liveState($0.id)) } }
+            $0.profiles = browser?.settingsStore.listProfiles() ?? ["default"]
         }
-        return try VPEmpty().serializedBytes()
+    }
+
+    func handleSurfacePrewarm(_ _: VPEmpty, _ call: CallContext) async throws -> VPEmpty {
+        try browserService().prewarm()
+        return VPEmpty()
+    }
+
+    func handleSurfaceOpen(_ request: VPSurfaceOpenRequest, _ call: CallContext) async throws -> VPSurfaceOpenResponse {
+        let thread: ThreadID? = request.threadID.isEmpty ? nil : try HostContext.threadID(request.threadID)
+        if !request.profile.isEmpty, request.profile != "default",
+           BrowserSettingsStore.sanitizeProfile(request.profile) == nil {
+            throw DomainError(VPErrorCode.invalidArgument, ["field": "profile"])
+        }
+        let surface = try await browserService().openForPerson(
+            thread: thread,
+            url: request.url,
+            incognito: request.incognito,
+            profile: request.profile.isEmpty ? nil : request.profile,
+            width: request.width == 0 ? nil : Int(request.width),
+            height: request.height == 0 ? nil : Int(request.height),
+            scale: request.scale == 0 ? nil : request.scale
+        )
+        return VPSurfaceOpenResponse.with { $0.surfaceID = surface.rawValue }
+    }
+
+    func handleSurfaceClose(_ request: VPSurfaceCloseRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().closeForPerson(try HostContext.surfaceID(request.surfaceID))
+        return VPEmpty()
+    }
+
+    func handleSurfaceNavigate(_ request: VPSurfaceNavigateRequest, _ call: CallContext) async throws -> VPEmpty {
+        let action = switch request.action {
+        case .back: "back"
+        case .forward: "forward"
+        case .reload: "reload"
+        case .stop: "stop"
+        default: "url"
+        }
+        try await browserService().navigateForPerson(try HostContext.surfaceID(request.surfaceID), action: action, url: request.url)
+        return VPEmpty()
+    }
+
+    func handleSurfaceControl(_ request: VPSurfaceControlRequest, _ call: CallContext) async throws -> VPEmpty {
+        let action = switch request.action {
+        case .takeover: "takeover"
+        case .return: "return"
+        case .end: "end"
+        default: throw DomainError(VPErrorCode.invalidArgument, ["field": "action"])
+        }
+        try await browserService().control(thread: try HostContext.threadID(request.threadID), action: action,
+                                           activePage: request.surfaceID.isEmpty ? nil : try HostContext.surfaceID(request.surfaceID))
+        return VPEmpty()
+    }
+
+    func handleSurfaceAdopt(_ request: VPSurfaceAdoptRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().adopt(try HostContext.surfaceID(request.surfaceID), thread: try HostContext.threadID(request.threadID))
+        return VPEmpty()
+    }
+
+    func handleSurfaceDialog(_ request: VPSurfaceDialogRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().answerDialog(try HostContext.surfaceID(request.surfaceID), id: Int(request.dialogID), accept: request.accept, text: request.text)
+        return VPEmpty()
+    }
+
+    func handleSurfaceConfigure(_ request: VPSurfaceConfigureRequest, _ call: CallContext) async throws -> VPEmpty {
+        let zoom: Double? = (request.hasZoom_p || request.zoom != 0) ? request.zoom : nil
+        let scheme: String? = switch request.colorScheme {
+        case "light", "dark": request.colorScheme
+        case "auto", "system": ""
+        default: nil
+        }
+        let emulation = BrowserService.EmulationOptions(
+            colorScheme: scheme,
+            touchEmulation: request.hasTouchEmulation_p ? request.touchEmulation : nil,
+            timezoneID: request.timezoneID.isEmpty ? nil : request.timezoneID,
+            locale: request.locale.isEmpty ? nil : request.locale,
+            reducedMotion: request.hasReducedMotion_p ? request.reducedMotion : nil
+        )
+        try await browserService().configure(
+            try HostContext.surfaceID(request.surfaceID),
+            width: request.width == 0 ? nil : Int(request.width),
+            height: request.height == 0 ? nil : Int(request.height),
+            scale: request.scale == 0 ? nil : request.scale,
+            zoom: zoom,
+            emulation: emulation.isEmpty ? nil : emulation
+        )
+        return VPEmpty()
+    }
+
+    func handleSurfaceFind(_ request: VPSurfaceFindRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().find(
+            try HostContext.surfaceID(request.surfaceID),
+            query: request.query,
+            forward: request.forward,
+            matchCase: request.matchCase,
+            findNext: request.findNext,
+            stop: request.stop
+        )
+        return VPEmpty()
+    }
+
+    func handleSurfaceProfileDelete(_ request: VPSurfaceProfileDeleteRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().deleteProfile(request.profile)
+        return VPEmpty()
+    }
+
+    func handleSurfaceSnapshot(_ request: VPSurfaceSnapshotRequest, _ call: CallContext) async throws -> VPSurfaceSnapshotResponse {
+        let png = try await browserService().screenshotForPerson(try HostContext.surfaceID(request.surfaceID))
+        return VPSurfaceSnapshotResponse.with { $0.png = png }
+    }
+
+    func handleSurfaceCursorAck(_ request: VPSurfaceCursorAckRequest, _ call: CallContext) async throws -> VPEmpty {
+        try browserService().ackCursorArrival(try HostContext.surfaceID(request.surfaceID), moveSeq: request.moveSeq)
+        return VPEmpty()
+    }
+
+    func handleSurfaceInspectPoint(_ request: VPSurfaceInspectPointRequest, _ call: CallContext) async throws -> VPSurfaceInspectPointResponse {
+        let inspected = try await browserService().inspectPointForPerson(
+            try HostContext.surfaceID(request.surfaceID),
+            normalizedX: Double(request.x),
+            normalizedY: Double(request.y),
+            includeCrop: request.includeCrop
+        )
+        return VPSurfaceInspectPointResponse.with {
+            $0.role = inspected.role
+            $0.name = inspected.name
+            $0.tagName = inspected.tagName
+            $0.selector = inspected.selector
+            $0.sourceLocation = inspected.sourceLocation ?? ""
+            $0.candidates = inspected.candidates
+            $0.visibleText = inspected.visibleText
+            $0.imageURL = inspected.imageURL
+            if let crop = inspected.cropPNG { $0.cropPng = crop }
+            $0.boxX = Float(inspected.boxX)
+            $0.boxY = Float(inspected.boxY)
+            $0.boxWidth = Float(inspected.boxWidth)
+            $0.boxHeight = Float(inspected.boxHeight)
+        }
+    }
+
+    func handleSurfaceDiagnostics(_ request: VPSurfaceDiagnosticsRequest, _ call: CallContext) async throws -> VPSurfaceDiagnosticsResponse {
+        let result = try await browserService().diagnosticsForPerson(
+            try HostContext.surfaceID(request.surfaceID),
+            kind: request.kind,
+            sinceSeq: Int(request.sinceSeq),
+            enableCapture: request.enableCapture
+        )
+        return VPSurfaceDiagnosticsResponse.with {
+            $0.consoleCaptureEnabled = result.consoleCaptureEnabled
+            $0.entries = result.entries.map { entry in
+                .with {
+                    $0.seq = UInt32(max(0, entry.seq))
+                    $0.kind = entry.kind.rawValue
+                    $0.level = entry.level
+                    $0.text = entry.text
+                    $0.method = entry.method ?? ""
+                    $0.url = entry.url ?? ""
+                    $0.status = Int32(entry.status ?? 0)
+                    $0.timestampMs = entry.timestampMs
+                }
+            }
+        }
+    }
+
+    func handleSurfaceDevToolsWindow(_ request: VPSurfaceDevToolsWindowRequest, _ call: CallContext) async throws -> VPEmpty {
+        try await browserService().setDevToolsWindow(try HostContext.surfaceID(request.surfaceID), open: request.open)
+        return VPEmpty()
     }
 }
 
@@ -136,6 +258,8 @@ enum BrowserMap {
             $0.canGoForward = live?.canGoForward ?? false
             $0.recording = live?.recording ?? false
             $0.recordingStartedAtMs = live?.recordingStartedAtMs ?? 0
+            $0.incognito = record.incognito
+            $0.profile = record.incognito ? "" : (record.profile ?? "default")
             $0.lifecycleMark = record.lifecycleMark?.rawValue ?? ""
             if let override {
                 $0.viewportOverrideWidth = UInt32(override.width)
@@ -160,9 +284,8 @@ enum BrowserMap {
             switch space.controller {
             case .none: $0.controller = .none
             case .agent: $0.controller = .agent
-            case let .human(device, hold):
+            case let .human(hold):
                 $0.controller = .human
-                $0.deviceID = device?.rawValue ?? ""
                 $0.hold = Self.hold(hold)
             }
             $0.epoch = space.epoch
@@ -197,9 +320,8 @@ enum BrowserMap {
             case let .agent(thread):
                 $0.controller = .agent
                 $0.agentRef = thread.rawValue
-            case let .human(device, hold):
+            case let .human(hold):
                 $0.controller = .human
-                $0.deviceRef = device?.rawValue ?? ""
                 $0.hold = Self.hold(hold)
             }
             $0.phase = state.ended ? .ended : (state.controller.isExplicitHuman ? .waitingHuman : (state.acting ? .acting : .idle))
@@ -256,7 +378,7 @@ final class SurfaceStreams: Sendable {
     private let host: HostContext
     private let queue: AsyncStream<(SurfaceID, Data)>.Continuation
 
-    init(host: HostContext, origin: Origin) {
+    init(host: HostContext) {
         self.host = host
         let (stream, continuation) = AsyncStream<(SurfaceID, Data)>.makeStream()
         queue = continuation
@@ -264,7 +386,7 @@ final class SurfaceStreams: Sendable {
         Task.detached { [weak host] in
             for await (surface, payload) in stream {
                 guard let host, let batch = try? VPSurfaceInputBatch(serializedBytes: payload) else { continue }
-                await host.browser?.input(surface, batch.events.compactMap(BrowserMap.input), device: origin.device)
+                await host.browser?.input(surface, batch.events.compactMap(BrowserMap.input))
             }
         }
     }
@@ -334,29 +456,27 @@ final class SurfaceStreams: Sendable {
     }
 
     /// `surface.watch`: video or the layer, overlay metadata and page state until the client stops.
-    func watch(transport: any FrameTransport, sid: UInt64, payload: Data, origin: Origin, send: @escaping StreamSender) async throws {
+    func watch(transport: any FrameTransport, sid: UInt64, payload: Data, send: @escaping StreamSender) async throws {
         let host = self.host
         let request = try VPSurfaceWatchRequest(serializedBytes: payload)
         let surface = try HostContext.surfaceID(request.surfaceID)
         let browser = try host.browserService()
-        // A layer is only meaningful to a viewer on this Mac.
-        let layer = request.layer && origin == .local
-        let events = try await browser.watch(surface, layer: layer)
-        let watchID = host.openWatch(surface: surface, device: origin.device)
+        let events = try await browser.watch(surface, layer: request.layer)
+        let watchID = host.openWatch(surface: surface)
         watches.withLock { $0[sid] = surface }
         var seq: UInt64 = 0
         defer {
             _ = watches.withLock { $0.removeValue(forKey: sid) }
-            let remaining = host.remainingWatches(closing: watchID, device: origin.device)
+            let remaining = host.remainingWatches(closing: watchID)
             Task.detached {
                 let (thread, others) = await host.processor.read { state -> (ThreadID?, Bool) in
                     let thread = state.browserPages[surface]?.threadID
-                    let others = remaining.contains { entry in
-                        entry.surface == surface || (thread != nil && state.browserPages[entry.surface]?.threadID == thread)
+                    let others = remaining.contains { watched in
+                        watched == surface || (thread != nil && state.browserPages[watched]?.threadID == thread)
                     }
                     return (thread, others)
                 }
-                if let thread, !others { await browser.viewerGone(thread: thread, device: origin.device) }
+                if let thread, !others { await browser.viewerGone(thread: thread) }
             }
         }
         for await event in events {
@@ -415,9 +535,4 @@ final class SurfaceStreams: Sendable {
             }
         }
     }
-}
-
-extension Origin {
-    /// The paired device behind a command, if any.
-    var device: DeviceID? { if case let .device(id) = self { id } else { nil } }
 }

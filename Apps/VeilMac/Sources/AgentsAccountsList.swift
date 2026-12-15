@@ -98,6 +98,15 @@ private struct AgentAccountCard: View {
 
     private var supportsAccounts: Bool { !provider.isSynthetic && provider.state != .unsupported }
     private var visibleModelsCount: Int { provider.models.filter { !$0.hidden }.count }
+    private var usageRecord: UsageRecord? { host.usage.record(for: provider) }
+    private var account: VPAccountInfo { usageRecord?.response?.account ?? provider.account }
+    private var pendingUsageLabel: LocalizedStringKey {
+        switch host.connection {
+        case .connecting: "host.connecting"
+        case .connected: "usage.loading"
+        case .unreachable: "settings.host_offline.title"
+        }
+    }
     private var configuredModelLabel: String? {
         let modelID = provider.preferences.defaultModel
         if !modelID.isEmpty, let match = provider.models.first(where: { $0.id == modelID }) {
@@ -123,6 +132,14 @@ private struct AgentAccountCard: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture(perform: onSelect)
+        .focusable()
+        .onKeyPress(.return) { onSelect(); return .handled }
+        .onKeyPress(.space) { onSelect(); return .handled }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(verbatim: VeilLabels.instance(provider)))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAction { onSelect() }
         .sheet(isPresented: $showRename) {
             RenameAccountSheet(provider: provider).environment(host)
         }
@@ -132,7 +149,11 @@ private struct AgentAccountCard: View {
             }
             Button("setup.confirm.cancel", role: .cancel) {}
         } message: {
-            Text("agents.account.delete.message \(VeilLabels.instance(provider))")
+            if siblingCount == 1 {
+                Text("agents.account.delete.last \(VeilLabels.instance(provider))")
+            } else {
+                Text("agents.account.delete.message \(VeilLabels.instance(provider))")
+            }
         }
     }
 
@@ -168,11 +189,9 @@ private struct AgentAccountCard: View {
                             Task { await host.setDefaultProvider(instance: provider.id) }
                         }
                     }
-                    if siblingCount > 1 {
-                        Divider()
-                        Button("agents.account.delete", role: .destructive) { confirmDelete = true }
-                            .disabled(setup.isRunning)
-                    }
+                    Divider()
+                    Button("agents.account.delete", role: .destructive) { confirmDelete = true }
+                        .disabled(setup.isRunning)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 15))
@@ -203,7 +222,8 @@ private struct AgentAccountCard: View {
     private var statusColor: Color {
         switch provider.state {
         case .ready, .updateAvailable, .cannotAutoUpdate:
-            return provider.account.usage.contains { $0.usedPercent >= 90 } ? VeilTheme.warning : VeilTheme.added
+            let windows = provider.canQueryUsage ? usageRecord?.response?.account.usage ?? [] : provider.account.usage
+            return windows.contains { UsageMetrics.remainingPercent($0) <= 10 } ? VeilTheme.warning : VeilTheme.added
         case .error: return VeilTheme.danger
         case .checking, .installing, .loggingIn: return VeilTheme.secondaryText
         default: return VeilTheme.warning
@@ -211,8 +231,8 @@ private struct AgentAccountCard: View {
     }
 
     private var accountSubtitle: String {
-        if provider.hasAccount {
-            let label = VeilLabels.account(provider.account)
+        if provider.hasAccount || usageRecord?.response != nil {
+            let label = VeilLabels.account(account)
             if !label.isEmpty { return label }
         }
         if provider.state == .notLoggedIn {
@@ -230,12 +250,30 @@ private struct AgentAccountCard: View {
                     Text(verbatim: text).font(.system(size: 12)).foregroundStyle(VeilTheme.primaryText).lineLimit(1)
                 }
             }
-        } else if !provider.account.usage.isEmpty {
+        } else if let failure = usageRecord?.failure {
+            Text(verbatim: failure.localizedMessage)
+                .font(.system(size: 12))
+                .foregroundStyle(VeilTheme.warning)
+        } else if usageRecord?.loading == true && usageRecord?.response == nil {
+            Text(pendingUsageLabel)
+                .font(.system(size: 12))
+                .foregroundStyle(VeilTheme.secondaryText)
+        } else if !(provider.canQueryUsage && usageRecord?.response == nil) && !account.usage.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(provider.account.usage.prefix(2).enumerated()), id: \.offset) { _, window in
+                ForEach(Array(account.usage.prefix(2).enumerated()), id: \.offset) { _, window in
                     CompactQuotaBar(window: window)
                 }
+                if UsageMetrics.showsFreeModelQuotaHint(account: account) {
+                    Text("agents.account.free_model_quota_hint")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+        } else if provider.canQueryUsage && usageRecord?.response == nil {
+            Text(pendingUsageLabel)
+                .font(.system(size: 12))
+                .foregroundStyle(VeilTheme.secondaryText)
         } else if provider.state == .ready || provider.state == .updateAvailable || provider.state == .cannotAutoUpdate {
             Text(provider.capabilities.accountUsage ? "agents.account.no_quota_windows" : "agents.account.usage_not_reported")
                 .font(.system(size: 12))

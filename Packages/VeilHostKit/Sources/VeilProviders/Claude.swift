@@ -24,7 +24,14 @@ public struct ClaudeDriver: ProviderDriver {
                                                   defaultDirectories: defaultDirectories,
                                                   minimumVersion: minimumVersion,
                                                   isolation: isolation,
-                                                  apiKeySupport: .environmentVariable("ANTHROPIC_API_KEY"))
+                                                  apiKeySupport: .environmentVariable("ANTHROPIC_API_KEY"),
+                                                  cloudProviderSupport: CloudProviderSupport(
+                                                      providers: ["bedrock", "vertex"],
+                                                      environmentFlags: [
+                                                          "bedrock": ["CLAUDE_CODE_USE_BEDROCK": "1"],
+                                                          "vertex": ["CLAUDE_CODE_USE_VERTEX": "1"],
+                                                      ]
+                                                  ))
     public var descriptor: DriverDescriptor { Self.descriptor }
 
     public init() {}
@@ -44,8 +51,11 @@ public struct ClaudeDriver: ProviderDriver {
         capabilities.usageReporting = true
         capabilities.accountUsage = true
         capabilities.compaction = true
+        capabilities.nativeCompactWindow = true
+        capabilities.toolFreeGeneration = true
         capabilities.nativeSubagents = true
         capabilities.apiKeyEnvVar = Self.descriptor.apiKeySupport?.environmentVariableLabel
+        capabilities.cloudProviders = Self.descriptor.cloudProviderSupport?.providers
         capabilities.declineFeedbackInApproval = true
         return capabilities
     }
@@ -60,8 +70,19 @@ public struct ClaudeDriver: ProviderDriver {
         let customBase = context.environment["ANTHROPIC_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let hasAPIKeyEnv = context.environment["ANTHROPIC_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             || context.environment["ANTHROPIC_AUTH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let cloudBackend: String? = if context.environment["CLAUDE_CODE_USE_BEDROCK"] == "1" {
+            "bedrock"
+        } else if context.environment["CLAUDE_CODE_USE_VERTEX"] == "1" {
+            "vertex"
+        } else {
+            nil
+        }
         guard let auth = try? await CommandRunner.run(cli.path, ["auth", "status", "--json"], environment: context.environment, timeout: .seconds(20)),
               let json = try? JSONValue.parse(Data(auth.stdout.utf8)) else {
+            if let cloudBackend {
+                return ProbeResult(state: .ready, version: cli.version.description, executablePath: cli.path,
+                                   capabilities: Self.capabilities, account: AccountInfo(kind: cloudBackend))
+            }
             if customBase && hasAPIKeyEnv {
                 return ProbeResult(state: .ready, version: cli.version.description, executablePath: cli.path,
                                    capabilities: Self.capabilities, account: AccountInfo(kind: "api_key"))
@@ -72,13 +93,16 @@ public struct ClaudeDriver: ProviderDriver {
         let apiProvider = json["apiProvider"]?.string
         let loggedIn = (auth.succeeded && json["loggedIn"]?.bool == true)
             || (apiProvider != nil && apiProvider != "firstParty")
+            || cloudBackend != nil
             || (customBase && hasAPIKeyEnv)
         guard loggedIn else {
             return ProbeResult(state: .notLoggedIn, version: cli.version.description, executablePath: cli.path, capabilities: Self.capabilities,
                                error: DomainError(VPErrorCode.providerNotLoggedIn, ["driver": kind], recovery: [setup]))
         }
         let rawAuthMethod = json["authMethod"]?.string
-        let accountKind: String = if ["api_key", "apiKey", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].contains(rawAuthMethod ?? "")
+        let accountKind: String = if let cloudBackend {
+            cloudBackend
+        } else if ["api_key", "apiKey", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].contains(rawAuthMethod ?? "")
             || (customBase && hasAPIKeyEnv) {
             "api_key"
         } else {
@@ -86,6 +110,12 @@ public struct ClaudeDriver: ProviderDriver {
         }
         let account = AccountInfo(kind: accountKind)
         return ProbeResult(state: .ready, version: cli.version.description, executablePath: cli.path, capabilities: Self.capabilities, account: account)
+    }
+
+    static func sessionEnvironment(_ request: SessionRequest) -> [String: String] {
+        var environment = request.environment
+        if let value = request.compactWindow { environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = String(value) }
+        return environment
     }
 
     public func openSession(_ request: SessionRequest) async throws -> any ProviderSession {
@@ -129,22 +159,38 @@ public struct ClaudeDriver: ProviderDriver {
 
         let process: ChildProcess
         do {
-            process = try ChildProcess(executable: path, arguments: arguments, environment: request.environment, directory: request.workspacePath)
+            process = try ChildProcess(executable: path, arguments: arguments, environment: Self.sessionEnvironment(request), directory: request.workspacePath)
         } catch {
             throw ProviderFailure(VPErrorCode.providerProcessExited, ["driver": kind, "reason": "spawn"])
         }
         request.processObserver?.started(process.stamp, kind: kind, owner: request.sessionID.rawValue)
-        Task.detached { for await _ in process.stderr {} }
-        let trace = ProtocolTrace.open(in: request.traceDirectory, driver: kind, owner: request.sessionID.rawValue)
+        let stderrTail = StderrTailBuffer()
+        stderrTail.drain(process.stderr)
+        let trace = ProtocolTrace.open(in: request.traceDirectory, diagnostics: request.diagnostics, driver: kind, owner: request.sessionID.rawValue)
         let connection = ClaudeConnection(process: process, trace: trace)
-        let session = ClaudeSession(connection: connection, process: process, nativeID: nativeID, request: request)
+        let session = ClaudeSession(connection: connection, process: process, nativeID: nativeID, request: request, stderrTail: stderrTail)
         do {
             try await session.initialize()
             return session
         } catch {
             await session.close()
-            throw error
+            await stderrTail.settle()
+            throw Self.initializeFailure(error, stderrTail: stderrTail, attemptedResume: request.resumeNativeSessionID != nil)
         }
+    }
+
+    /// Measured on 2.1.346: `--resume` with an id the CLI does not have exits
+    /// with status 1 before answering `initialize`, and stderr says
+    /// "No conversation found with session ID: …". Nothing ran, so the engine
+    /// may start a fresh session for this turn.
+    static func initializeFailure(_ error: any Error, stderrTail: StderrTailBuffer, attemptedResume: Bool) -> any Error {
+        guard let failure = error as? ProviderFailure, failure.error.code == VPErrorCode.providerProtocolError else { return error }
+        let attached = ProcessDiagnostics.attach(stderrTail, to: failure.error)
+        if attemptedResume, let detail = attached.args["detail"],
+           ProviderFailureClassifier.classify(detail, attemptedResume: true) == .sessionNotFound {
+            return ProviderFailure(VPErrorCode.providerSessionLost, ["driver": "claude", "message": detail])
+        }
+        return ProviderFailure(attached)
     }
 
     static func permissionMode(_ mode: RuntimeMode) -> String {
@@ -165,6 +211,7 @@ final class ClaudeConnection: Sendable {
     private let continuation: AsyncStream<JSONValue>.Continuation
     private let channel: NDJSONChannel
     private let requests = PendingRequestTable<String>(makeID: { "veil-\($0)" }, closedError: { Failure.closed })
+    let frameHealth = FrameHealth(driver: "claude")
 
     init(input: AsyncStream<Data>, writer: @escaping @Sendable (Data) -> Bool, trace: ProtocolTrace? = nil,
          onMaxLineExceeded: (@Sendable () -> Void)? = nil) {
@@ -184,7 +231,7 @@ final class ClaudeConnection: Sendable {
     }
 
     private func handle(_ line: Data) {
-        guard let frame = try? JSONValue.parse(line) else { return }
+        guard let frame = frameHealth.parse(line) else { return }
         if frame["type"]?.string == "control_response", let response = frame["response"], let id = response["request_id"]?.string {
             if response["subtype"]?.string == "success" { requests.resolve(id, returning: response["response"] ?? .object([:])) }
             else { requests.fail(id, throwing: Failure.remote(response["error"]?.string ?? "control_error")) }
@@ -213,7 +260,8 @@ final class ClaudeConnection: Sendable {
         }
     }
 
-    func controlResponse(requestID: String, response: JSONValue) {
+    @discardableResult
+    func controlResponse(requestID: String, response: JSONValue) -> Bool {
         write(["type": "control_response", "response": ["subtype": "success", "request_id": .string(requestID), "response": response]])
     }
 
@@ -286,7 +334,8 @@ final class ClaudeSession: ProviderSession {
     }
     let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(connection: ClaudeConnection, process: ChildProcess?, nativeID: String, request: SessionRequest) {
+    init(connection: ClaudeConnection, process: ChildProcess?, nativeID: String, request: SessionRequest,
+         stderrTail: StderrTailBuffer? = nil) {
         self.connection = connection
         self.process = process
         self.nativeID = nativeID
@@ -301,7 +350,9 @@ final class ClaudeSession: ProviderSession {
             for await frame in connection.frames { handle(frame) }
             let status = await process?.wait()
             exitReporter?.report()
-            exited(DomainError(VPErrorCode.providerProcessExited, ["driver": "claude", "status": status.map(String.init) ?? "closed"]))
+            await stderrTail?.settle()
+            exited(ProcessDiagnostics.attach(stderrTail, to: DomainError(
+                VPErrorCode.providerProcessExited, ["driver": "claude", "status": status.map(String.init) ?? "closed"])))
         }
     }
 
@@ -507,7 +558,7 @@ final class ClaudeSession: ProviderSession {
     }
 
     func respond(nativeRequestID: String, kind: RequestKind, decision: RequestDecision) async throws {
-        guard let pending = state.withLock({ $0.approvals.removeValue(forKey: nativeRequestID) }) else { return }
+        guard let pending = state.withLock({ $0.approvals.removeValue(forKey: nativeRequestID) }) else { throw DecisionSendError.notPending }
         if pending.subtype == "elicitation" {
             let response: JSONValue
             switch decision.kind {
@@ -526,7 +577,7 @@ final class ClaudeSession: ProviderSession {
             case .cancel:
                 response = ["action": "cancel"]
             }
-            connection.controlResponse(requestID: nativeRequestID, response: response)
+            guard connection.controlResponse(requestID: nativeRequestID, response: response) else { throw DecisionSendError.incompleteWrite }
             if decision.kind == .cancel {
                 try? await interrupt()
             }
@@ -561,7 +612,7 @@ final class ClaudeSession: ProviderSession {
             if decision.kind == .cancel { payload["interrupt"] = true }
         }
         if let toolUseID = pending.toolUseID { payload["toolUseID"] = .string(toolUseID) }
-        connection.controlResponse(requestID: nativeRequestID, response: .object(payload))
+        guard connection.controlResponse(requestID: nativeRequestID, response: .object(payload)) else { throw DecisionSendError.incompleteWrite }
     }
 
     func close() async {

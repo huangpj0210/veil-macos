@@ -103,9 +103,8 @@ extension BrowserService {
         live.state.withLock { state in
             state.videoSinks[recording.sinkID] = (fps: recording.options.fps, startedAtMs: recording.startedWallMs, sink: sink)
         }
-        let kernel = state.withLock { $0.kernel }
         reconcileViewers(live, joined: .video)
-        kernel?.control(["op": "invalidate", "page": JSON(live.kernelPage)])
+        kernel(for: live)?.control(["op": "invalidate", "page": JSON(live.kernelPage)])
         notifyRecordingStateChanged(live)
     }
 
@@ -278,7 +277,7 @@ extension BrowserService {
         recording.cancelAutoStop()
         let currentLive = live ?? self.live(recording.surfaceID)
         if let currentLive {
-            state.withLock { $0.kernel }?.control(["op": "invalidate", "page": JSON(currentLive.kernelPage)])
+            kernel(for: currentLive)?.control(["op": "invalidate", "page": JSON(currentLive.kernelPage)])
             if recording.recorder.currentFrameCount == 0 {
                 let startWait = ContinuousClock.now
                 let waitDeadline = startWait + .milliseconds(4000)
@@ -293,7 +292,7 @@ extension BrowserService {
                     let now = ContinuousClock.now
                     if now - lastRetry >= .milliseconds(700) {
                         lastRetry = now
-                        state.withLock { $0.kernel }?.control(["op": "invalidate", "page": JSON(currentLive.kernelPage)])
+                        kernel(for: currentLive)?.control(["op": "invalidate", "page": JSON(currentLive.kernelPage)])
                     }
                     try? await Task.sleep(for: .milliseconds(30))
                 }
@@ -444,30 +443,8 @@ extension BrowserService {
             return BrowserToolResult(["ok": true, "discarded": JSON(hadActive)])
 
         case "start":
-            if state.withLock({ $0.activeRecordings[thread] != nil }) {
-                throw StepFailure("recording_active")
-            }
             let (options, _, _) = try parseVideoOptions(arguments)
-            let (record, live) = try await target(thread, arguments)
-            let epoch = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
-            let id = makeClipID()
-            let outputURL = makeRecordingURL(thread: thread, id: id)
-            let recorder = try BrowserVideoRecorder(outputURL: outputURL, options: options)
-            let startMicros = Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)
-            let recording = ActiveRecording(
-                id: id,
-                threadID: thread,
-                surfaceID: record.id,
-                pageLabel: record.label ?? "",
-                sinkID: UUID(),
-                recorder: recorder,
-                startedUptimeMicros: startMicros,
-                startEpoch: epoch,
-                startDiagnosticSeq: live.driver.currentSeq,
-                options: options
-            )
-            state.withLock { $0.activeRecordings[thread] = recording }
-            attachRecordingSink(recording, to: live)
+            let (record, live, recording, _) = try await beginRecording(thread: thread, arguments: arguments, options: options)
 
             let maxMs = options.maxDurationMs
             let autoTask = Task.detached { [weak self, weak live] in
@@ -479,11 +456,11 @@ extension BrowserService {
             recording.setAutoStopTask(autoTask)
 
             let deadline = ContinuousClock.now + .milliseconds(450)
-            while recorder.currentFrameCount == 0, ContinuousClock.now < deadline {
+            while recording.recorder.currentFrameCount == 0, ContinuousClock.now < deadline {
                 if let reason = recording.abortedReason {
                     state.withLock { _ = $0.activeRecordings.removeValue(forKey: thread) }
                     detachRecordingSink(recording, from: live)
-                    recorder.abort()
+                    recording.recorder.abort()
                     throw await hardStopForReason(thread, reason: reason)
                 }
                 try? await Task.sleep(for: .milliseconds(30))
@@ -491,7 +468,7 @@ extension BrowserService {
             try await assertAgentMayReturn(thread)
             return BrowserToolResult([
                 "ok": true,
-                "recordingId": JSON(id),
+                "recordingId": JSON(recording.id),
                 "page": JSON(record.label ?? ""),
                 "status": "recording",
                 "fps": JSON(options.fps),
@@ -518,47 +495,25 @@ extension BrowserService {
             return BrowserToolResult(.object(out), resource: resource)
 
         default: // "capture"
-            if state.withLock({ $0.activeRecordings[thread] != nil }) {
-                throw StepFailure("recording_active")
-            }
             let (options, durationMs, delivery) = try parseVideoOptions(arguments, defaultDurationMs: 3_000)
-            let (record, live) = try await target(thread, arguments)
-            let epoch = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
-            let id = makeClipID()
-            let outputURL = makeRecordingURL(thread: thread, id: id)
-            let recorder = try BrowserVideoRecorder(outputURL: outputURL, options: options)
-            let startMicros = Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)
-            let recording = ActiveRecording(
-                id: id,
-                threadID: thread,
-                surfaceID: record.id,
-                pageLabel: record.label ?? "",
-                sinkID: UUID(),
-                recorder: recorder,
-                startedUptimeMicros: startMicros,
-                startEpoch: epoch,
-                startDiagnosticSeq: live.driver.currentSeq,
-                options: options
-            )
-            state.withLock { $0.activeRecordings[thread] = recording }
-            attachRecordingSink(recording, to: live)
+            let (_, live, recording, epoch) = try await beginRecording(thread: thread, arguments: arguments, options: options)
 
             let deadline = ContinuousClock.now + .milliseconds(durationMs)
             while ContinuousClock.now < deadline {
                 if let reason = recording.abortedReason {
                     state.withLock { _ = $0.activeRecordings.removeValue(forKey: thread) }
                     detachRecordingSink(recording, from: live)
-                    recorder.abort()
+                    recording.recorder.abort()
                     throw await hardStopForReason(thread, reason: reason)
                 }
                 if let current = await processor.read({ $0.browserSpaces[thread] }),
                    current.epoch != epoch || current.controller.isExplicitHuman || current.waitingHandback {
                     state.withLock { _ = $0.activeRecordings.removeValue(forKey: thread) }
                     detachRecordingSink(recording, from: live)
-                    recorder.abort()
+                    recording.recorder.abort()
                     throw await refuse(thread, "browser.control_taken", current)
                 }
-                if recorder.currentTruncatedReason != nil { break }
+                if recording.recorder.currentTruncatedReason != nil { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
 
@@ -572,6 +527,37 @@ extension BrowserService {
             out["ok"] = true
             return BrowserToolResult(.object(out), resource: resource)
         }
+    }
+
+    private func beginRecording(
+        thread: ThreadID,
+        arguments: JSON,
+        options: BrowserVideoOptions
+    ) async throws -> (record: BrowserPageRecord, live: LivePage, recording: ActiveRecording, epoch: UInt64) {
+        if state.withLock({ $0.activeRecordings[thread] != nil }) {
+            throw StepFailure("recording_active")
+        }
+        let (record, live) = try await target(thread, arguments)
+        let epoch = await processor.read { $0.browserSpaces[thread]?.epoch } ?? 1
+        let id = makeClipID()
+        let outputURL = makeRecordingURL(thread: thread, id: id)
+        let recorder = try BrowserVideoRecorder(outputURL: outputURL, options: options)
+        let startMicros = Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000)
+        let recording = ActiveRecording(
+            id: id,
+            threadID: thread,
+            surfaceID: record.id,
+            pageLabel: record.label ?? "",
+            sinkID: UUID(),
+            recorder: recorder,
+            startedUptimeMicros: startMicros,
+            startEpoch: epoch,
+            startDiagnosticSeq: live.driver.currentSeq,
+            options: options
+        )
+        state.withLock { $0.activeRecordings[thread] = recording }
+        attachRecordingSink(recording, to: live)
+        return (record, live, recording, epoch)
     }
 
     // MARK: - Scoped recording for veil_browser_act

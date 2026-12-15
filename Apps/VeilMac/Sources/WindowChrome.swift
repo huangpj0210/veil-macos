@@ -238,6 +238,64 @@ private struct HoverHighlightLabel: View {
     }
 }
 
+/// A localized action shared by the inspector and browser toolbars.
+struct RoundToolbarButton: View {
+    let icon: String
+    let help: LocalizedStringKey
+    var diameter: CGFloat = 28
+    var filled = false
+    var selected = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: diameter < 26 ? 11 : 12.5, weight: diameter < 28 ? .medium : .regular))
+                .frame(width: diameter, height: max(26, diameter))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(RoundToolbarButtonStyle(filled: filled, selected: selected))
+        .help(Text(help))
+        .accessibilityLabel(Text(help))
+    }
+}
+
+/// Round toolbar controls keep the same silhouette and hit area through
+/// hover, press and selection. Draw a single background behind the glyph.
+struct RoundToolbarButtonStyle: ButtonStyle {
+    var filled = false
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        RoundLabel(configuration: configuration, filled: filled, selected: selected)
+    }
+
+    private struct RoundLabel: View {
+        let configuration: ButtonStyleConfiguration
+        let filled: Bool
+        let selected: Bool
+        @Environment(\.isEnabled) private var enabled
+        @State private var hovering = false
+
+        private var fill: Color {
+            if selected { return VeilTheme.link.opacity(configuration.isPressed ? 0.22 : hovering ? 0.17 : 0.12) }
+            if enabled && configuration.isPressed { return VeilTheme.rowSelected }
+            if enabled && hovering { return VeilTheme.rowHover }
+            return filled ? VeilTheme.surface : .clear
+        }
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(selected ? VeilTheme.link : (hovering && enabled ? VeilTheme.primaryText : VeilTheme.secondaryText))
+                .background(fill, in: Circle())
+                .contentShape(.focusEffect, Circle())
+                .opacity(enabled ? 1 : 0.35)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
 /// A 1pt border-flush separator that smoothly illuminates with a layered halo
 /// when its resizable handle is hovered or dragged.
 struct GlowingBorderLine: View {

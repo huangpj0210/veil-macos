@@ -1,9 +1,5 @@
 import SwiftUI
-#if canImport(AppKit)
 import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 extension Image {
     /// Veil's symbol for agents in general: a robot head, drawn as a custom
@@ -16,6 +12,16 @@ extension Image {
 /// vendors' (from lobe-icons, see `Scripts/gen-agent-icons.py`): requirements
 /// §7.3 C6 asks for written permission before a release shows them.
 public struct AgentLogo: View {
+    public static let neutralIconsKey = "appearance.neutralAgentIcons"
+    public static let defaultNeutralIcons: Bool = {
+        #if VEIL_NEUTRAL_ICONS
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    @AppStorage(Self.neutralIconsKey) private var neutralIcons = Self.defaultNeutralIcons
     let driver: String
     let size: CGFloat
 
@@ -25,7 +31,7 @@ public struct AgentLogo: View {
     }
 
     public var body: some View {
-        if Self.hasMark(driver) {
+        if !neutralIcons && !Self.defaultNeutralIcons && Self.hasMark(driver) {
             Image("agent.\(driver)", bundle: .module)
                 .resizable()
                 .interpolation(.high)
@@ -44,11 +50,7 @@ public struct AgentLogo: View {
 
     @MainActor static func hasMark(_ driver: String) -> Bool {
         if let known = marks[driver] { return known }
-        #if canImport(AppKit)
         let found = Bundle.module.image(forResource: "agent.\(driver)") != nil
-        #elseif canImport(UIKit)
-        let found = UIImage(named: "agent.\(driver)", in: .module, with: nil) != nil
-        #endif
         marks[driver] = found
         return found
     }

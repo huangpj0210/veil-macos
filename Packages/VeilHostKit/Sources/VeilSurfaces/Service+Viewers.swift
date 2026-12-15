@@ -41,7 +41,7 @@ extension BrowserService {
     /// as long as only such viewers watch, nothing is encoded.
     public func watch(_ surface: SurfaceID, layer wantsLayer: Bool = false) async throws -> AsyncStream<WatchEvent> {
         let page = try await ensureLive(surface)
-        let kernel = state.withLock { $0.kernel }
+        let kernel = kernel(for: page)
         let layer = wantsLayer && kernel?.info["layer"]?.bool == true
         let id = UUID()
         let (stream, continuation) = AsyncStream<WatchEvent>.makeStream(bufferingPolicy: .bufferingNewest(240))
@@ -90,7 +90,7 @@ extension BrowserService {
     /// watcher decodes it, and occlude/mute offscreen pages when neither a
     /// human viewer, active human input, recording sink, nor active agent turn uses them.
     func reconcileViewers(_ page: LivePage, joined: ViewerKind? = nil) {
-        let (kernel, agentActive, humanControlled) = state.withLock { state -> (BrowserKernel?, Bool, Bool) in
+        let (agentActive, humanControlled) = state.withLock { state -> (Bool, Bool) in
             let active: Bool
             let human: Bool
             if let thread = page.threadID {
@@ -107,8 +107,9 @@ extension BrowserService {
                 active = false
                 human = false
             }
-            return (state.kernel, active, human)
+            return (active, human)
         }
+        let kernel = kernel(for: page)
         let plan = page.state.withLock { state -> (
             visibility: (visible: Bool, muted: Bool)?,
             present: Bool?,
@@ -181,8 +182,7 @@ extension BrowserService {
 
     /// Requests an immediate H.264 keyframe (with SPS/PPS config) when a video viewer falls behind.
     public func requestKeyframe(_ surface: SurfaceID) {
-        let (kernel, page) = state.withLock { ($0.kernel, $0.pages[surface]) }
-        guard let kernel, let page else { return }
+        guard let page = state.withLock({ $0.pages[surface] }), let kernel = kernel(for: page) else { return }
         enum DispatchPlan {
             case none
             case immediate
@@ -210,7 +210,7 @@ extension BrowserService {
             Task { [weak self, weak page] in
                 try? await Task.sleep(for: delay)
                 guard let self, let page else { return }
-                let currentKernel = self.state.withLock { $0.kernel }
+                let currentKernel = self.kernel(for: page)
                 let shouldSend = page.state.withLock { state -> Bool in
                     state.keyframeCoalescePending = false
                     guard !state.closed, state.streaming else { return false }

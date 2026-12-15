@@ -69,17 +69,17 @@ enum CodexMapping {
             let output = value["aggregatedOutput"]?.string
             let details = CommandDetails(command: value["command"]?.string ?? "", cwd: value["cwd"]?.string,
                                          exitCode: value["exitCode"]?.int.map { Int32(clamping: $0) }, durationMillis: value["durationMs"]?.int,
-                                         outputSummary: output.map { summarize($0) }, outputBytes: output.map { UInt64($0.utf8.count) })
+                                         outputSummary: output.map { ProviderMapping.summarize($0) }, outputBytes: output.map { UInt64($0.utf8.count) })
             return AgentItem(nativeID: id, kind: .command, status: status(value["status"]) ?? defaultStatus,
                              command: details, commandFullOutput: completed ? output : nil)
         case "fileChange":
             let changes = (value["changes"]?.array ?? []).compactMap(fileChange)
             return AgentItem(nativeID: id, kind: .fileChange, status: status(value["status"]) ?? defaultStatus, fileChanges: changes)
         case "mcpToolCall":
-            let errorMessage = value["error"]?["message"]?.string ?? value["error"].flatMap { $0.isNull ? nil : compactJSON($0) }
-            let resultSummary = errorMessage ?? value["result"].flatMap { $0.isNull ? nil : compactJSON($0) }
+            let errorMessage = value["error"]?["message"]?.string ?? value["error"].flatMap { $0.isNull ? nil : ProviderMapping.compactJSON($0) }
+            let resultSummary = errorMessage ?? value["result"].flatMap { $0.isNull ? nil : ProviderMapping.compactJSON($0) }
             let tool = ToolCallDetails(server: value["server"]?.string, tool: value["tool"]?.string ?? "",
-                                       argumentsSummary: value["arguments"].flatMap(compactJSON),
+                                       argumentsSummary: value["arguments"].flatMap(ProviderMapping.compactJSON),
                                        resultSummary: resultSummary)
             return AgentItem(nativeID: id, kind: .toolCall, status: status(value["status"]) ?? defaultStatus, toolCall: tool)
         case "dynamicToolCall":
@@ -91,14 +91,14 @@ enum CodexMapping {
                 default: return entry["text"]?.string
                 }
             }
-            let output = contentItems.isEmpty ? nil : summarize(contentItems.joined(separator: "\n"), keep: 5)
+            let output = contentItems.isEmpty ? nil : ProviderMapping.summarize(contentItems.joined(separator: "\n"), keep: 5)
             let itemStatus: ItemStatus = if let success = value["success"]?.bool {
                 success ? .completed : .failed
             } else {
                 status(value["status"]) ?? defaultStatus
             }
             let tool = ToolCallDetails(server: value["namespace"]?.string, tool: value["tool"]?.string ?? "",
-                                       argumentsSummary: value["arguments"].flatMap(compactJSON),
+                                       argumentsSummary: value["arguments"].flatMap(ProviderMapping.compactJSON),
                                        resultSummary: output)
             return AgentItem(nativeID: id, kind: .toolCall, status: itemStatus, toolCall: tool)
         case "imageView":
@@ -183,19 +183,6 @@ enum CodexMapping {
         return FileChangeRecord(path: path, kind: kind, movedFrom: movedFrom).withStats(value["diff"]?.string)
     }
 
-    /// First and last lines of command output (§6.4: the timeline keeps a summary only).
-    static func summarize(_ output: String, keep: Int = 5) -> String {
-        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
-        guard lines.count > keep * 2 + 1 else { return String(output.prefix(4000)) }
-        return (lines.prefix(keep) + ["…"] + lines.suffix(keep)).joined(separator: "\n")
-    }
-
-    static func compactJSON(_ value: JSONValue) -> String? {
-        guard !value.isNull, let data = try? value.serialized() else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-        return text.count > 400 ? String(text.prefix(399)) + "…" : text
-    }
-
     static func planSteps(_ value: JSONValue?) -> [PlanDetails.Step] {
         (value?.array ?? []).compactMap { step in
             guard let text = step["step"]?.string else { return nil }
@@ -250,10 +237,6 @@ enum CodexMapping {
                 return .failed(DomainError(VPErrorCode.providerTurnFailed, args))
             }
         }
-    }
-
-    static func isAutoApprovableElicitation(_ params: JSONValue) -> Bool {
-        CodexMcpElicitation.isAutoApprovable(params)
     }
 
     /// Server-initiated requests that need a human.
@@ -496,7 +479,7 @@ enum CodexMapping {
         return params
     }
 
-    /// Text, then skills (`UserInput.skill`) and attachments (`localImage` / `mention`).
+    /// Text, then skills (`UserInput.skill`) and attachments (local images or file references).
     /// Leading `/<skill>` (or `$<skill>`) matching an advertised Codex skill emits
     /// a structured `SkillUserInput` and rewrites `/<skill>` to `$<skill>`.
     static func input(_ items: [TurnInput], skills: [String: CodexSkillEntry] = [:]) -> JSONValue {
@@ -519,9 +502,14 @@ enum CodexMapping {
                 result.append(["type": "skill", "name": .string(matchedSkill.name), "path": .string(matchedSkill.path)])
             }
             result += item.attachments.compactMap { attachment -> JSONValue? in
-                guard let path = attachment.path else { return nil }
+                guard let path = attachment.path, !path.isEmpty else { return nil }
                 if attachment.isImage { return ["type": "localImage", "path": .string(path)] }
-                return ["type": "mention", "name": .string(attachment.fileName), "path": .string(path)]
+                // Codex 0.175.0 omits standalone mentions from model input.
+                // Encode the resolved path as user data, escaping quotes and line
+                // breaks. The CLI still reads the file under its own permissions.
+                let reference: JSONValue = ["attachment": ["name": .string(attachment.fileName), "path": .string(path)]]
+                guard let data = try? reference.serialized() else { return nil }
+                return ["type": "text", "text": .string(String(decoding: data, as: UTF8.self))]
             }
             return result
         })

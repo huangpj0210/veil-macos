@@ -1,8 +1,8 @@
-#if os(macOS)
 import AppKit
 import CoreVideo
 import SwiftUI
 import Testing
+import VeilTestSupport
 import VeilClientRuntime
 import VeilMedia
 import VeilProtocol
@@ -580,6 +580,28 @@ import VeilTransport
                 $0.key.phase == .up && $0.key.key == "Meta" && $0.key.code == "MetaLeft"
             }
         }
+
+        view.setMarkedText("你", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        let enter = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ))
+        view.keyDown(with: enter)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!batches.flatMap(\.events).contains { $0.key.nativeKeyCode == 36 })
+        view.unmarkText()
+        view.insertText("你", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await waitUntil {
+            batches.flatMap(\.events).contains { $0.text.text == "你" }
+        }
     }
 
     @Test func dragAndReleaseOutsideClampToTheNearestEdge() async throws {
@@ -648,6 +670,15 @@ import VeilTransport
             batches.flatMap(\.events).contains {
                 $0.pointer.phase == .up && abs(CGFloat($0.pointer.x) - 0) < 0.001 && abs(CGFloat($0.pointer.y) - 0.5) < 0.001
             }
+        }
+
+        view.rightMouseDragged(with: try mouseEvent(.rightMouseDragged))
+        try await waitUntil {
+            batches.flatMap(\.events).contains { $0.pointer.phase == .move && $0.pointer.button == 2 }
+        }
+        view.otherMouseDragged(with: try mouseEvent(.otherMouseDragged))
+        try await waitUntil {
+            batches.flatMap(\.events).contains { $0.pointer.phase == .move && $0.pointer.button == 1 }
         }
     }
 
@@ -882,11 +913,4 @@ import VeilTransport
         defer { viewerSession.stop(); vClient.close(); vPeer.close(); viewerHost.cancel() }
         try await waitUntil { viewerWatches >= 2 && !viewerSession.ended }
     }
-
-    private func waitUntil(_ ready: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(2)
-        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(ready())
-    }
 }
-#endif

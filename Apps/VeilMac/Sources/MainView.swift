@@ -1,3 +1,4 @@
+import CoreSpotlight
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
@@ -12,9 +13,12 @@ struct MainView: View {
     @State private var window = WindowModel()
     @State private var chrome = WindowChrome()
     @State private var showOnboarding = false
+    @AppStorage("guide.version") private var seenVersion = ""
 
     var body: some View {
         presentedContent
+            // The workspace and its overlays share this window's navigation state.
+            .environment(window)
             // Menu commands act on the key window; a notification click on the
             // frontmost one. Other windows stay where they are (MAC-01).
             .onReceive(NotificationCenter.default.publisher(for: .veilNewThread)) { _ in
@@ -42,7 +46,7 @@ struct MainView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .veilOpenThread)) { note in
                 guard let id = note.object as? String, WindowRegistry.frontmost === window else { return }
-                window.go(.thread(id))
+                window.go(host.team.chat(id: id) == nil ? .thread(id) : .chats(chatID: id))
             }
             .onReceive(NotificationCenter.default.publisher(for: .veilOpenPromptLink)) { note in
                 guard let link = note.object as? PromptLink, WindowRegistry.frontmost === window else { return }
@@ -60,7 +64,7 @@ struct MainView: View {
                 ResizeBenchmark.startIfRequested()
                 #if DEBUG
                 // Development and screenshots: `-VeilOpenThread thr_…` opens a thread at launch,
-                // `-VeilInspector review` opens the review panel, `-VeilRoute board|agents|usage|skills|mcp` a page,
+                // `-VeilInspector review` opens the review panel, `-VeilRoute board|agents|usage|skills|mcp|chats|members` a page,
                 // `-VeilSnapshot prefix` saves PNGs.
                 applyDebugLaunchDefaults()
                 #endif
@@ -88,7 +92,6 @@ struct MainView: View {
         .background(VeilTheme.background)
         .background(WindowChromeReader(chrome: $chrome))
         .environment(\.windowChrome, chrome)
-        .environment(window)
     }
 
     @ViewBuilder
@@ -144,14 +147,25 @@ struct MainView: View {
             UsagePage()
         case let .library(section):
             AgentLibraryPage(section: section).id(section)
+        case let .chats(chatID):
+            if host.isConnected { ChatsPage(chatID: chatID) }
+        case .members:
+            if host.isConnected { MembersPage() }
         }
     }
 
     private var presentedContent: some View {
         workspaceLayout
+            .overlay(alignment: .bottom) {
+                UndoToastBar()
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: host.pendingLifecycleUndo?.id)
+            }
             .overlay {
                 if host.connection != .connected {
-                    HostUnavailableView().environment(host)
+                    // Keep cached conversations interactive while the host reconnects.
+                    if !host.shell.hasSnapshot || window.selectedThread == nil {
+                        HostUnavailableView().environment(host)
+                    }
                 } else if showOnboarding {
                     ZStack {
                         Rectangle().fill(.black.opacity(0.4)).ignoresSafeArea().onTapGesture {}
@@ -161,6 +175,10 @@ struct MainView: View {
                     }
                     .transition(.opacity)
                 }
+            }
+            .sheet(isPresented: $window.showingWhatsNew) { WhatsNewSheet().environment(window) }
+            .sheet(isPresented: $window.showingCommands) {
+                CommandPalette().environment(window).environment(host)
             }
             .sheet(item: $window.providerSetup) { sheet in
                 Group {
@@ -183,10 +201,30 @@ struct MainView: View {
             // The guide opens once, in the first window, the first time the host answers.
             .onChange(of: host.shell.hasSnapshot) {
                 if host.shell.hasSnapshot, !Onboarding.isDone, host.claimOnboarding() { showOnboarding = true }
+                if host.shell.hasSnapshot, WindowRegistry.preferredOwner === window, seenVersion != WhatsNewSheet.version {
+                    if !seenVersion.isEmpty && Onboarding.isDone { window.showingWhatsNew = true }
+                    seenVersion = WhatsNewSheet.version
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .veilShowOnboarding)) { _ in
                 guard WindowRegistry.preferredOwner === window else { return }
                 showOnboarding = true
+            }
+            .onChange(of: host.shell.threads.count) {
+                SpotlightIndexer.index(threads: Array(host.shell.threads.values), projects: host.shell.projects)
+            }
+            .onChange(of: host.shell.projects.count) {
+                SpotlightIndexer.index(threads: Array(host.shell.threads.values), projects: host.shell.projects)
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                switch SpotlightIndexer.target(from: activity) {
+                case let .thread(threadID):
+                    window.go(.thread(threadID))
+                case let .project(projectID):
+                    window.go(.newThread(projectID: projectID))
+                case nil:
+                    break
+                }
             }
             .alert(
                 Text("alert.error.title"),
@@ -195,6 +233,12 @@ struct MainView: View {
                     set: { if !$0 { host.presentedError = nil } }
                 )
             ) {
+                if host.presentedError?.code == VPErrorCode.workspaceFolderDenied || host.presentedError?.code == VPErrorCode.workspaceFolderTimeout {
+                    Button("workspace.permissions.open_settings") {
+                        WorkspacePrivacy.openSettings()
+                        host.presentedError = nil
+                    }
+                }
                 Button("alert.ok") { host.presentedError = nil }
             } message: {
                 Text(verbatim: host.presentedError.map(ErrorText.describe) ?? "")
@@ -216,7 +260,7 @@ struct MainView: View {
 
     private func toggleSplitFromNotification() {
         guard WindowRegistry.key === window, let current = window.selectedThread else { return }
-        let plan = AttentionOverlayPlan.build(shell: host.shell, activeThreadID: current)
+        let plan = AttentionOverlayPlan.build(shell: host.shell.model, activeThreadID: current)
         let fallback = plan.compactItems(limit: 1).first?.threadID
             ?? host.shell.threads.values
                 .filter { $0.id != current }
@@ -259,6 +303,8 @@ struct MainView: View {
             window.go(section.map(Route.library) ?? .agents)
         case "skills": window.go(.library(.skills))
         case "mcp": window.go(.library(.mcp))
+        case "members": window.go(.members)
+        case "team", "chats": window.go(.chats(chatID: UserDefaults.standard.string(forKey: "VeilTeamChat")))
         case "onboarding": showOnboarding = true
         default: break
         }

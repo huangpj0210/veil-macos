@@ -42,7 +42,7 @@ extension VPRemoteError {
             default: break
             }
         }
-        return lines.joined(separator: "\n  ")
+        return terminalSanitized(lines.joined(separator: "\n  "))
     }
 }
 
@@ -55,16 +55,48 @@ func connect(_ options: GlobalOptions) async throws -> VPClient {
         throw CLIFailure(description: L("cli.host_not_running \(path)"))
     }
     let client = VPClient(transport: transport)
-    let hello = try await client.handshake(kind: .cli, appVersion: appVersion)
-    if hello.upgradeRequired { printError(L("cli.upgrade_required")) }
+    _ = try await client.handshake(kind: .cli, appVersion: appVersion)
     return client
 }
 
-func printError(_ text: String) { FileHandle.standardError.write(Data((text + "\n").utf8)) }
+/// Strips terminal control characters from text that remote content influenced:
+/// C0/C1 controls except newline and tab, plus bidi override marks that reorder
+/// visible text. Agent output otherwise reaches the user's terminal raw, where
+/// escape sequences can rewrite or hide what the person actually sees.
+func terminalSanitized(_ text: String) -> String {
+    guard text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control && $0 != "\n" && $0 != "\t" || (0x202A...0x202E).contains($0.value) || (0x2066...0x2069).contains($0.value) }) else { return text }
+    return String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
+        if scalar == "\n" || scalar == "\t" { return true }
+        if scalar.properties.generalCategory == .control { return false }
+        return !(0x202A...0x202E).contains(scalar.value) && !(0x2066...0x2069).contains(scalar.value)
+    }))
+}
+
+/// Protocol calls carry project IDs, not the paths and names people type:
+/// resolve those against the host's project list, or symlinked paths
+/// (`/tmp` vs `/private/tmp`) silently miss.
+func resolveProjectTarget(_ client: VPClient, _ target: String?) async throws -> String {
+    guard let target, !target.isEmpty else { return "" }
+    if TypeIDShape.looksLikeID(target, prefix: "prj") { return target }
+    let list: VPProjectListResponse = try await client.call(.projectList)
+    return try resolveProjectID(list.projects, target: target)
+}
+
+func printError(_ text: String) { FileHandle.standardError.write(Data((terminalSanitized(text) + "\n").utf8)) }
+
+/// Module-scoped shadow of `Swift.print`: every human-facing line the CLI writes
+/// passes through `terminalSanitized`, because interpolated values include
+/// provider-controlled content (model catalogs, version strings, agent-authored
+/// commit subjects, thread titles). Machine-readable JSON output must opt out
+/// explicitly with `Swift.print` — sanitizing it would corrupt legitimate data.
+func print(_ items: Any..., separator: String = " ", terminator: String = "\n") {
+    let line = items.map { String(describing: $0) }.joined(separator: separator)
+    Swift.print(terminalSanitized(line), terminator: terminator)
+}
 
 func emit(_ message: any Message, _ options: GlobalOptions, human: () -> Void) throws {
     if options.json {
-        print(try message.jsonString())
+        Swift.print(try message.jsonString())
     } else {
         human()
     }
@@ -97,7 +129,6 @@ enum Labels {
         case .waitingApproval: L("thread.status.waiting_approval")
         case .waitingAnswer: L("thread.status.waiting_answer")
         case .waitingGate: L("thread.status.waiting_gate")
-        case .needsReview: L("thread.status.needs_review")
         case .failed: L("thread.status.failed")
         case .limited: L("thread.status.limited")
         case .cannotRun: L("thread.status.cannot_run")
@@ -127,7 +158,7 @@ enum Labels {
     static func driver(_ driver: String) -> String { L(dynamic: "driver.\(driver)", fallback: driver) }
 
     static func instance(_ provider: VPProviderInstance) -> String {
-        provider.displayName.isEmpty ? driver(provider.driver) : provider.displayName
+        provider.displayName.isEmpty ? driver(provider.driver) : terminalSanitized(provider.displayName)
     }
 
     static func risk(_ risk: VPRisk) -> String {
@@ -148,5 +179,5 @@ enum Labels {
         }
     }
 
-    static func title(_ thread: VPThreadSummary) -> String { thread.title.isEmpty ? L("thread.untitled") : thread.title }
+    static func title(_ thread: VPThreadSummary) -> String { thread.title.isEmpty ? L("thread.untitled") : terminalSanitized(thread.title) }
 }

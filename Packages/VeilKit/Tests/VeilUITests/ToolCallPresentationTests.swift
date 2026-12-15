@@ -1,7 +1,5 @@
-#if os(macOS)
 import AppKit
 import SwiftUI
-#endif
 import Testing
 import VeilProtocol
 @testable import VeilUI
@@ -151,7 +149,7 @@ import VeilProtocol
 
     @Test func classifiesReadSearchAndWebFetchToolsAndShortensPaths() {
         let root = "/Users/demo/project"
-        let read = tool("Read", server: "", args: #"{"file_path":"/private/Users/demo/project/Sources/App.swift"}"#)
+        let read = tool("Read", server: "", args: #"{"file_path":"/Users/demo/project/Sources/App.swift"}"#)
         #expect(ToolCallPresentation.category(for: read) == .read)
         #expect(ToolCallPresentation.icon(for: read) == "eye")
         #expect(ToolCallPresentation.label(for: read, status: .completed, workspaceRoot: root)
@@ -196,7 +194,9 @@ import VeilProtocol
     @Test func activityPathFormatterAndCommandPresentationSimplifyShellAndPaths() {
         let root = "/Users/demo/repo"
         #expect(ActivityPathFormatter.relative("/Users/demo/repo", workspaceRoot: root) == ".")
-        #expect(ActivityPathFormatter.relative("/private/Users/demo/repo/Sources/Foo.swift", workspaceRoot: root) == "Sources/Foo.swift")
+        #expect(ActivityPathFormatter.relative("/private/Users/demo/repo/Sources/Foo.swift", workspaceRoot: root) == "/private/Users/demo/repo/Sources/Foo.swift")
+        #expect(ActivityPathFormatter.relative("/private/var/folders/work/Sources/Foo.swift", workspaceRoot: "/var/folders/work") == "Sources/Foo.swift")
+        #expect(ActivityPathFormatter.relative("/custom/file.swift", workspaceRoot: "/private/custom") == "/custom/file.swift")
         #expect(ActivityPathFormatter.relative("/opt/homebrew/bin/rg", workspaceRoot: root) == "/opt/homebrew/bin/rg")
 
         let zshWrapped = #"/bin/zsh -lc "cd /Users/demo/repo && swift test --filter ToolCallPresentationTests""#
@@ -331,7 +331,118 @@ import VeilProtocol
         #expect(ToolCallPresentation.label(for: kiroExternal.toolCall, status: .completed) == "codegraph · codegraph_explore")
     }
 
-    #if os(macOS)
+    @Test func devinOpenCodeCodexAndClaudeToolsLocalizeCleanly() {
+        let root = "/Users/demo/repo"
+
+        // Devin "Calling/Called <tool> from <server>"
+        let devinEvalRunning = toolItem("d1", "Calling veil_browser_eval from veil", server: "", status: .inProgress, args: #"{"page":"p1"}"#)
+        #expect(ToolCallPresentation.category(for: devinEvalRunning.toolCall) == .browser)
+        #expect(ToolCallPresentation.icon(for: devinEvalRunning.toolCall) == "globe")
+        #expect(ToolCallPresentation.label(for: devinEvalRunning.toolCall, status: .inProgress) == VeilLabels.string("tool.browser.eval.running"))
+
+        let devinOpenDone = toolItem("d2", "Called veil_browser_open from veil", server: "", args: #"{"url":"https://www.douyin.com/"}"#)
+        #expect(ToolCallPresentation.category(for: devinOpenDone.toolCall) == .browser)
+        #expect(ToolCallPresentation.browserHost(for: devinOpenDone.toolCall) == "www.douyin.com")
+        #expect(ToolCallPresentation.label(for: devinOpenDone.toolCall, status: .completed) == VeilLabels.string("tool.browser.open.host \("www.douyin.com")"))
+
+        let devinExternal = toolItem("d3", "Called list_issues from github", server: "", status: .inProgress)
+        #expect(ToolCallPresentation.category(for: devinExternal.toolCall) == .external)
+        #expect(ToolCallPresentation.label(for: devinExternal.toolCall, status: .completed) == "github · list_issues")
+        #expect(ToolCallPresentation.label(for: devinExternal.toolCall, status: .inProgress) == VeilLabels.string("activity.running.tool \("github · list_issues")"))
+
+        let nonVeilBrowser = toolItem("d4", "Called veil_browser_open from github", server: "")
+        #expect(ToolCallPresentation.category(for: nonVeilBrowser.toolCall) == .external)
+
+        // OpenCode double-prefixed veil_veil_*
+        let openCodeServer = toolItem("oc1", "veil_veil_browser_act", server: "veil", args: #"{"steps":[{"click":{"target":"@1"}}]}"#)
+        #expect(ToolCallPresentation.category(for: openCodeServer.toolCall) == .browser)
+        #expect(ToolCallPresentation.label(for: openCodeServer.toolCall, status: .completed) == VeilLabels.string("tool.browser.act.click"))
+
+        let openCodeBare = toolItem("oc2", "veil_veil_browser_act", server: "", status: .inProgress, args: #"{"steps":[{"fill":{"target":"@1","text":"hi"}}]}"#)
+        #expect(ToolCallPresentation.category(for: openCodeBare.toolCall) == .browser)
+        #expect(ToolCallPresentation.label(for: openCodeBare.toolCall, status: .inProgress) == VeilLabels.string("tool.browser.act.fill.running"))
+
+        // Devin built-in titles
+        let readShell = toolItem("ds1", "Read shell", server: "", status: .inProgress)
+        #expect(ToolCallPresentation.category(for: readShell.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: readShell.toolCall) == "terminal")
+        #expect(ToolCallPresentation.label(for: readShell.toolCall, status: .inProgress) == VeilLabels.string("tool.shell.read.running"))
+        #expect(ToolCallPresentation.label(for: readShell.toolCall, status: .completed) == VeilLabels.string("tool.shell.read"))
+
+        let readingShell = toolItem("ds2", "Reading shell", server: "")
+        #expect(ToolCallPresentation.category(for: readingShell.toolCall) == .builtin)
+
+        let listedMCP = toolItem("dm1", "Listed MCP tools for veil", server: "")
+        #expect(ToolCallPresentation.category(for: listedMCP.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: listedMCP.toolCall) == "puzzlepiece.extension")
+        #expect(ToolCallPresentation.label(for: listedMCP.toolCall, status: .completed) == VeilLabels.string("tool.mcp.list_tools.server \("veil")"))
+        #expect(ToolCallPresentation.label(for: listedMCP.toolCall, status: .inProgress) == VeilLabels.string("tool.mcp.list_tools.server.running \("veil")"))
+
+        let fetchedURL = toolItem("df1", "Fetched https://www.chinanews.com.cn/life/2026/12-11/10746931.shtml", server: "")
+        #expect(ToolCallPresentation.category(for: fetchedURL.toolCall) == .webFetch)
+        #expect(ToolCallPresentation.icon(for: fetchedURL.toolCall) == "globe")
+        #expect(ToolCallPresentation.label(for: fetchedURL.toolCall, status: .completed) == VeilLabels.string("tool.webfetch.host \("www.chinanews.com.cn")"))
+        #expect(ToolCallPresentation.label(for: fetchedURL.toolCall, status: .inProgress) == VeilLabels.string("tool.webfetch.host.running \("www.chinanews.com.cn")"))
+
+        let searchedWeb = toolItem("dw1", "Searched web for swift concurrency", server: "")
+        #expect(ToolCallPresentation.category(for: searchedWeb.toolCall) == .webSearch)
+        #expect(ToolCallPresentation.icon(for: searchedWeb.toolCall) == "globe")
+        #expect(ToolCallPresentation.label(for: searchedWeb.toolCall, status: .completed) == VeilLabels.string("tool.websearch.query \("swift concurrency")"))
+        #expect(ToolCallPresentation.label(for: searchedWeb.toolCall, status: .inProgress) == VeilLabels.string("activity.running.search \("swift concurrency")"))
+
+        let webGroup = ActivityGroup(items: [searchedWeb, fetchedURL])
+        #expect(webGroup.otherToolCount == 0)
+        #expect(webGroup.searchCount == 1)
+        #expect(webGroup.webFetchCount == 1)
+        #expect(webGroup.summaryIcon == "globe")
+
+        // Codex & Claude built-in tools
+        let imgView = toolItem("cx1", "imageView", server: "", args: "/Users/demo/repo/Assets/preview.png")
+        #expect(ToolCallPresentation.category(for: imgView.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: imgView.toolCall) == "photo")
+        #expect(ToolCallPresentation.label(for: imgView.toolCall, status: .completed, workspaceRoot: root)
+            == VeilLabels.string("tool.image.view.path \("Assets/preview.png")"))
+
+        let imgGen = toolItem("cx2", "imageGeneration", server: "")
+        #expect(ToolCallPresentation.category(for: imgGen.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: imgGen.toolCall) == "wand.and.stars")
+        #expect(ToolCallPresentation.label(for: imgGen.toolCall, status: .inProgress) == VeilLabels.string("tool.image.generate.running"))
+
+        let retry = toolItem("cx3", "retry", server: "")
+        #expect(ToolCallPresentation.category(for: retry.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: retry.toolCall) == "arrow.clockwise")
+        #expect(ToolCallPresentation.label(for: retry.toolCall, status: .completed) == VeilLabels.string("tool.retry"))
+
+        let toolSearch = toolItem("cl1", "ToolSearch", server: "")
+        #expect(ToolCallPresentation.category(for: toolSearch.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: toolSearch.toolCall, status: .completed) == VeilLabels.string("tool.tool_search"))
+
+        let skill = toolItem("cl2", "Skill", server: "", args: #"{"skill":"foo"}"#)
+        #expect(ToolCallPresentation.category(for: skill.toolCall) == .builtin)
+        #expect(ToolCallPresentation.icon(for: skill.toolCall) == "sparkles")
+        #expect(ToolCallPresentation.label(for: skill.toolCall, status: .completed) == VeilLabels.string("tool.skill.name \("foo")"))
+
+        let killShell = toolItem("cl3", "KillShell", server: "")
+        #expect(ToolCallPresentation.category(for: killShell.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: killShell.toolCall, status: .completed) == VeilLabels.string("tool.shell.stop"))
+
+        let todoRead = toolItem("cl4", "TodoRead", server: "")
+        #expect(ToolCallPresentation.category(for: todoRead.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: todoRead.toolCall, status: .completed) == VeilLabels.string("tool.todo.read"))
+
+        let todoWrite = toolItem("cl5", "TodoWrite", server: "")
+        #expect(ToolCallPresentation.category(for: todoWrite.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: todoWrite.toolCall, status: .completed) == VeilLabels.string("tool.todo.write"))
+
+        let enterPlan = toolItem("cl6", "EnterPlanMode", server: "")
+        #expect(ToolCallPresentation.category(for: enterPlan.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: enterPlan.toolCall, status: .completed) == VeilLabels.string("tool.plan.enter"))
+
+        let exitPlan = toolItem("cl7", "ExitPlanMode", server: "")
+        #expect(ToolCallPresentation.category(for: exitPlan.toolCall) == .builtin)
+        #expect(ToolCallPresentation.label(for: exitPlan.toolCall, status: .completed) == VeilLabels.string("tool.plan.exit"))
+    }
+
     @Test @MainActor func activityGroupKeepsOpenBrowserPillOnHeadingRowBelowThoughtLine() {
         _ = NSApplication.shared
 
@@ -381,5 +492,4 @@ import VeilProtocol
         )
         #expect(withPillHeight - withoutPillHeight <= 8)
     }
-    #endif
 }

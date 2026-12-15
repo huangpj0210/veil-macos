@@ -53,6 +53,8 @@ public struct TerminalCellFlags: OptionSet, Sendable, Hashable {
     public static let wideContinuation = TerminalCellFlags(rawValue: 1 << 11)
     public static let hasGrapheme      = TerminalCellFlags(rawValue: 1 << 12)
     public static let hasHyperlink     = TerminalCellFlags(rawValue: 1 << 13)
+    /// The last column left unused when a double-width character wraps.
+    public static let wrapPadding      = TerminalCellFlags(rawValue: 1 << 14)
 
     public static let anyUnderlineMask: UInt32 = underline.rawValue | doubleUnderline.rawValue | curlyUnderline.rawValue
 }
@@ -279,12 +281,20 @@ public struct TerminalSelection: Equatable, Sendable {
 public struct TerminalSearchMatch: Equatable, Sendable {
     public var row: Int // Absolute line index
     public var col: Int
-    public var length: Int // In cells
+    public var length: Int // Physical cells, including any soft wraps.
 
     public init(row: Int, col: Int, length: Int) {
         self.row = row
         self.col = col
         self.length = length
+    }
+
+    public func columns(on line: Int, width: Int) -> Range<Int>? {
+        guard width > 0, line >= row, length > 0 else { return nil }
+        let start = col - (line - row) * width
+        let end = min(width, start + length)
+        guard end > max(0, start) else { return nil }
+        return max(0, start)..<end
     }
 }
 
@@ -309,6 +319,7 @@ public enum UnicodeWidth {
             || (v >= 0x20D0 && v <= 0x20FF)
             || (v >= 0xFE00 && v <= 0xFE0F)
             || (v >= 0xFE20 && v <= 0xFE2F)
+            || (v >= 0x1F3FB && v <= 0x1F3FF) // emoji skin tone modifiers
             || (v >= 0xE0100 && v <= 0xE01EF) {
             return 0
         }

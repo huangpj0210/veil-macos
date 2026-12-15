@@ -24,7 +24,6 @@ public enum VeilLabels {
         case .waitingApproval: string("thread.status.waiting_approval")
         case .waitingAnswer: string("thread.status.waiting_answer")
         case .waitingGate: string("thread.status.waiting_gate")
-        case .needsReview: string("thread.status.needs_review")
         case .failed: string("thread.status.failed")
         case .limited: string("thread.status.limited")
         case .cannotRun: string("thread.status.cannot_run")
@@ -218,15 +217,29 @@ public enum VeilLabels {
         }
     }
 
+    public static func pipelineGate(_ request: VPRuntimeRequest) -> String? {
+        guard request.kind == .gate else { return nil }
+        switch request.reason {
+        case "pipeline.plan": return string("request.pipeline.plan")
+        case "pipeline.delivery": return string("request.pipeline.delivery")
+        case "pipeline.retry": return string("request.pipeline.retry")
+        default: return nil
+        }
+    }
+
     public static func decision(_ option: VPDecisionOption) -> String {
-        switch option.kind {
+        // APR-02. One normalized kind can represent different native scopes,
+        // including a persistent grant or a mode switch. Keep the agent's wording.
+        let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty { return HiddenControlVisuals.visualize(label) }
+        return switch option.kind {
         case .accept: string("decision.accept")
         case .acceptForSession: string("decision.accept_for_session")
         case .decline: string("decision.decline")
         case .declineForSession: string("decision.decline_for_session")
         case .cancel: string("decision.cancel")
         case .answer: string("decision.answer")
-        default: option.label.isEmpty ? string("decision.accept") : option.label
+        default: option.id.isEmpty ? string("decision.answer") : HiddenControlVisuals.visualize(option.id)
         }
     }
 
@@ -242,12 +255,72 @@ public enum VeilLabels {
             return string("error.provider.model_provider_required")
         case VPErrorCode.providerModelUnavailable where !(error.args["model"] ?? "").isEmpty:
             return string("error.provider.model_unavailable.named \(error.args["model"] ?? "")")
+        case VPErrorCode.providerTurnFailed:
+            return turnFailedError(error.args)
+        // What the CLI wrote to stderr before it went away, when it said anything.
+        case VPErrorCode.providerProcessExited where !clamped(detail).isEmpty:
+            return string("error.provider.process_exited.detail \(clamped(detail))")
+        case VPErrorCode.providerProtocolError where !clamped(detail).isEmpty:
+            return string("error.provider.protocol_error.detail \(clamped(detail))")
         case "provider.upstream_retrying":
             let base = detail.isEmpty ? string("error.provider.upstream_retrying") : string("error.provider.upstream_retrying \(detail)")
-            return (!attempt.isEmpty && !max.isEmpty) ? base + " (\(attempt)/\(max))" : base
+            let attemptNum = Int(attempt) ?? 0
+            let maxNum = Int(max) ?? 0
+            if attemptNum > 0 && maxNum > 0 {
+                return base + " (\(attemptNum)/\(maxNum))"
+            } else if attemptNum > 0 {
+                return base + " (" + string("error.provider.upstream_retrying.attempt \(String(attemptNum))") + ")"
+            }
+            return base
         default:
             return dynamic("error.\(error.code)", fallback: string("error.unknown"))
         }
+    }
+
+    private static func turnFailedError(_ args: [String: String]) -> String {
+        let message = args["message"]?.replacing(/\s+/, with: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let detail = args["detail"]?.replacing(/\s+/, with: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reason = args["reason"]?.replacing(/\s+/, with: " ").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let chosen: String
+        let fromReason: Bool
+        if !message.isEmpty {
+            chosen = message
+            fromReason = false
+        } else if !detail.isEmpty {
+            chosen = detail
+            fromReason = false
+        } else {
+            chosen = reason
+            fromReason = true
+        }
+
+        guard !chosen.isEmpty else { return string("error.provider.turn_failed") }
+        if fromReason {
+            switch chosen.lowercased() {
+            case "error", "unknown", "unknown_error", "opencode_error":
+                return string("error.provider.turn_failed")
+            case "refusal":
+                return string("error.provider.turn_failed.refusal")
+            case "max_tokens", "contextwindowexceeded", "prompt_too_long":
+                return string("error.provider.turn_failed.max_tokens")
+            case "max_turn_requests", "budget_exhausted":
+                return string("error.provider.turn_failed.max_turns")
+            case "compact_failed":
+                return string("error.provider.turn_failed.compact_failed")
+            case "httpconnectionfailed":
+                return string("error.provider.turn_failed.connection_failed")
+            default:
+                break
+            }
+        }
+        return string("error.provider.turn_failed.detail \(clamped(chosen))")
+    }
+
+    /// Free text from an agent on one line, short enough for a timeline row.
+    private static func clamped(_ text: String) -> String {
+        let flat = text.replacing(/\s+/, with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return flat.count > 300 ? String(flat.prefix(300)) + "…" : flat
     }
 
     public static func recovery(_ action: VPRecoveryAction) -> String? {
@@ -348,7 +421,7 @@ extension VPThreadStatus {
         case .waitingApproval, .waitingAnswer, .waitingGate, .cannotRun, .interrupted: .orange
         case .failed, .limited: .red
         case .starting, .running, .queued, .preparing: .blue
-        case .needsReview, .waitingHandback: .purple
+        case .waitingHandback: .purple
         default: .secondary
         }
     }

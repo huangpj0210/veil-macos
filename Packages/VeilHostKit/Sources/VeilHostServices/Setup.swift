@@ -40,6 +40,8 @@ actor SetupFlows {
     private struct Flow {
         var state: VPSetupFlow
         var transcript = Transcript()
+        var interaction = SetupInteractionEngine()
+        var settle: Task<Void, Never>?
         var process: PseudoTerminalProcess?
         var cancelled = false
         var loggedIn = false
@@ -66,7 +68,10 @@ actor SetupFlows {
         }
     }
 
-    private func planned(_ entry: ManifestEntry, record: InstanceRecord, target: String) throws -> SetupPlan? {
+    private func planned(_ entry: ManifestEntry, record: InstanceRecord, target: String, forUpdate: Bool) throws -> SetupPlan? {
+        if forUpdate, target.isEmpty, record.state == .notLoggedIn, record.availableVersion != nil {
+            return SetupPlanner.plan(entry: entry, need: .outdated, executablePath: record.executablePath)
+        }
         if !target.isEmpty {
             guard record.capabilities.accountLoginTargets[target] != nil,
                   record.state.isRunnable || record.state == .notLoggedIn || record.state == .notInstalled,
@@ -78,10 +83,10 @@ actor SetupFlows {
         return SetupPlanner.plan(entry: entry, need: Self.need(record.state), executablePath: record.executablePath)
     }
 
-    func plan(_ id: InstanceID, loginTarget: String = "") async throws -> SetupPlan? {
+    func plan(_ id: InstanceID, loginTarget: String = "", forUpdate: Bool = false) async throws -> SetupPlan? {
         guard let record = await hooks.instance(id) else { throw DomainError(VPErrorCode.providerNotFound, ["instance": id.rawValue]) }
         guard let entry = hooks.manifest(record.driver) else { return nil }
-        return try planned(entry, record: record, target: loginTarget)
+        return try planned(entry, record: record, target: loginTarget, forUpdate: forUpdate)
     }
 
     // MARK: Control
@@ -97,7 +102,7 @@ actor SetupFlows {
         defer { starting.remove(id) }
         guard let record = await hooks.instance(id), let entry = hooks.manifest(record.driver),
               let plan = action == .configure ? SetupPlanner.configure(entry) :
-                try planned(entry, record: record, target: loginTarget),
+                try planned(entry, record: record, target: loginTarget, forUpdate: action == .update),
               plan.action == action
         else { throw DomainError(VPErrorCode.setupNothingToDo, ["instance": id.rawValue]) }
         if action == .configure {
@@ -112,6 +117,7 @@ actor SetupFlows {
             $0.action = VPMap.action(action)
             $0.phase = .running
             $0.steps = UInt32(plan.steps.count)
+            $0.driver = entry.driver
             $0.startedAtMs = VPMap.millis(Date())
         })
         broadcast(id, output: Data(), reset: true)
@@ -126,7 +132,12 @@ actor SetupFlows {
         await flow.process?.terminate(grace: .seconds(1))
     }
 
-    func input(_ id: InstanceID, _ data: Data) {
+    func input(_ id: InstanceID, _ data: Data, promptID: String = "") {
+        guard let flow = flows[id], !flow.cancelled, flow.state.acceptsInput, flow.process != nil,
+              promptID.isEmpty || flow.state.promptID == promptID else { return }
+        flow.settle?.cancel()
+        flows[id]?.interaction.manual = true
+        change(id) { $0.promptID = ""; $0.interaction = .none }
         flows[id]?.process?.write(data)
     }
 
@@ -200,9 +211,31 @@ actor SetupFlows {
         broadcast(id, output: Data())
     }
 
-    private func append(_ id: InstanceID, _ chunk: Data) {
+    private func append(_ id: InstanceID, _ chunk: Data, process: PseudoTerminalProcess) {
+        guard flows[id]?.process === process else { return }
+        if let state = flows[id]?.state, state.acceptsInput, state.stepAction != .configure {
+            flows[id]?.settle?.cancel()
+            flows[id]?.state.interaction = .none
+            flows[id]?.state.promptID = ""
+            flows[id]?.interaction.feed(chunk)
+            flows[id]?.settle = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                await self?.settled(id, process: process)
+            }
+        }
         flows[id]?.transcript.append(chunk)
         broadcast(id, output: chunk)
+    }
+
+    private func settled(_ id: InstanceID, process: PseudoTerminalProcess) {
+        guard !Task.isCancelled, flows[id]?.process === process, process.exitStatus == nil,
+              flows[id]?.cancelled == false, let state = flows[id]?.state else { return }
+        switch flows[id]?.interaction.decide(update: state.stepAction == .update) {
+        case .reply(let text): process.write(Data(text.utf8))
+        case .show(let kind) where kind != .none:
+            change(id) { $0.interaction = kind; $0.promptID = UUID().uuidString }
+        default: break
+        }
     }
 
     // MARK: Running
@@ -216,6 +249,7 @@ actor SetupFlows {
                 if await hooks.probe(id, false)?.isRunnable == true { break }
             }
             change(id) {
+                $0.stepAction = VPMap.action(step.action)
                 $0.command = step.display
                 $0.step = UInt32(index + 1)
                 $0.acceptsInput = step.acceptsTerminalInput
@@ -262,6 +296,7 @@ actor SetupFlows {
                 return await finish(id, phase: .failed, error: DomainError(VPErrorCode.setupStepFailed, ["command": step.display, "code": "spawn"]))
             }
             hooks.observer.started(process.stamp, kind: "setup", owner: id.rawValue)
+            flows[id]?.interaction = SetupInteractionEngine()
             flows[id]?.process = process
 
             // During login only passive probes tell whether it worked.
@@ -270,7 +305,7 @@ actor SetupFlows {
             let drainTask = Task { [weak self] in
                 for await chunk in process.output {
                     if Task.isCancelled { break }
-                    await self?.append(id, chunk)
+                    await self?.append(id, chunk, process: process)
                 }
             }
             let code = await process.wait()
@@ -283,6 +318,8 @@ actor SetupFlows {
             poller?.cancel()
             hooks.observer.exited(process.stamp)
             flows[id]?.process = nil
+            flows[id]?.settle?.cancel()
+            change(id) { $0.interaction = .none; $0.promptID = ""; $0.acceptsInput = false }
 
             if code == 0, flows[id]?.cancelled == false {
                 do { try prepared.complete(exitCode: code) }
@@ -301,7 +338,7 @@ actor SetupFlows {
         change(id) { $0.phase = .verifying }
         await hooks.refreshEnvironment()
         let state = await hooks.probe(id, true)
-        if state?.isRunnable == true || (plan.action == .configure && state == .notLoggedIn) {
+        if state?.isRunnable == true || ([.configure, .update].contains(plan.action) && state == .notLoggedIn) {
             await finish(id, phase: .succeeded, probed: true)
         } else {
             await finish(id, phase: .failed, error: DomainError(VPErrorCode.setupNotReady, ["state": state?.rawValue ?? "unknown"]), probed: true)

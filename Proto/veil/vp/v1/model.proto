@@ -84,7 +84,6 @@ enum ThreadStatus {
   THREAD_STATUS_WAITING_APPROVAL = 6;
   THREAD_STATUS_WAITING_ANSWER = 7;
   THREAD_STATUS_WAITING_GATE = 8;
-  THREAD_STATUS_NEEDS_REVIEW = 9;
   THREAD_STATUS_FAILED = 10;
   THREAD_STATUS_LIMITED = 11;
   THREAD_STATUS_CANNOT_RUN = 12;
@@ -110,6 +109,36 @@ enum ThreadGroup {
   THREAD_GROUP_DONE = 4;
   THREAD_GROUP_LATER = 5;
   THREAD_GROUP_ARCHIVED = 6;
+}
+
+// A thread that is a team conversation (MA-50).
+enum TeamChatKind {
+  TEAM_CHAT_KIND_UNSPECIFIED = 0;
+  TEAM_CHAT_KIND_GROUP = 1;
+  TEAM_CHAT_KIND_DIRECT = 2;
+}
+
+// Why a member's turn started (MA-56). It is shown in the timeline and is
+// never used for authorization.
+enum TurnCauseKind {
+  TURN_CAUSE_KIND_UNSPECIFIED = 0;
+  // The user wrote to one member in a direct chat.
+  TURN_CAUSE_KIND_USER = 1;
+  // The user named nobody, so the group's lead answers.
+  TURN_CAUSE_KIND_LEAD = 2;
+  // The user named this member.
+  TURN_CAUSE_KIND_MENTION = 3;
+  // A task this member delegated ended. `source` is its thread.
+  TURN_CAUSE_KIND_DELEGATION_RETURN = 4;
+  // A rule fired. `source` is the rule.
+  TURN_CAUSE_KIND_RULE = 5;
+  // Another member asked this one. `source` is that member.
+  TURN_CAUSE_KIND_MEMBER_QUESTION = 6;
+}
+
+message TurnCause {
+  TurnCauseKind kind = 1;
+  string source = 2;
 }
 
 message ChangeStats {
@@ -142,7 +171,7 @@ message ThreadSummary {
   VeilError status_error = 18;
   int64 created_at_ms = 19;
   int64 updated_at_ms = 20;
-  // True when the status is a weak "needs you" (review, handback).
+  // True when the status is a weak "needs you" (handback, background requests).
   bool weak_attention = 21;
   // Start of the active or latest turn, and its end once it finished (0 while running).
   int64 turn_started_at_ms = 22;
@@ -150,6 +179,36 @@ message ThreadSummary {
   // The selected session's latest measurement, independent of turn accounting.
   // Absent until the agent reports occupancy, or after a context reset.
   ContextUsage context_usage = 24;
+  string role_id = 25;
+  bool used_fallback = 26;
+  string delegation_checkpoint = 27;
+  repeated WorkspaceOverlap workspace_overlaps = 28;
+  bool overlap_scan_partial = 29;
+  string pipeline_template = 30;
+  string pipeline_status = 31;
+  string pipeline_stage = 32;
+  string restart_turn_id = 33;
+  string completion_summary = 34;
+  int64 limit_reset_at_ms = 35;
+  bool resume_on_reset = 36;
+  // Team chats (MA-50): a group or a direct chat. Clients show these on the
+  // team page and keep them out of the thread sidebar and the board.
+  TeamChatKind chat_kind = 37;
+  // The team member of the active or latest turn: of a chat, of a task a
+  // member runs (MA-52), or of an answer (MA-53). Empty elsewhere.
+  string member_id = 38;
+  // "Start fresh" (MA-51): members were not told about items at or before
+  // this ordinal. 0 when the chat never started over.
+  uint64 reset_ordinal = 39;
+  // The thread exists only to answer a member's question (MA-53); not a task.
+  bool is_question = 40;
+}
+
+message WorkspaceOverlap {
+  string peer_id = 1;
+  uint32 paths = 2;
+  string example_path = 3;
+  bool peer_first = 4;
 }
 
 message ContextUsage {
@@ -194,6 +253,12 @@ message Turn {
   Usage usage = 12;
   // What the turn changed (its own checkpoints compared); unset until captured.
   ChangeStats change_stats = 13;
+  string role_id = 14;
+  bool used_fallback = 15;
+  // The team member this turn belongs to (MA-50); empty outside team chats.
+  string member_id = 16;
+  // Why a member's turn started (MA-56).
+  TurnCause cause = 17;
 }
 
 // A file sent with a message (THR-04): an uploaded blob (`blob_id`), or a file
@@ -275,6 +340,8 @@ message NativeSubagent {
   // A parent turn can end without a final report from the child.
   bool reported_outcome = 6;
   uint64 step_count = 7;
+  // Last child-scoped cumulative measurement. Never added to turn accounting.
+  optional uint64 reported_tokens = 8;
 }
 
 enum PlanStepStatus {
@@ -415,11 +482,31 @@ message Decision {
   repeated Answer answers = 4;
 }
 
+// Acknowledgement of the decision, not the outcome of the approved work.
+enum DecisionDelivery {
+  DECISION_DELIVERY_UNSPECIFIED = 0;
+  DECISION_DELIVERY_PENDING = 1;
+  DECISION_DELIVERY_SENT = 2; // Write succeeded, no native acknowledgement yet.
+  DECISION_DELIVERY_CONFIRMED = 3;
+  DECISION_DELIVERY_FAILED = 4;
+  DECISION_DELIVERY_UNCERTAIN = 5;
+}
+
+// Keep the recent history free of arguments, answers and feedback.
+message DecisionReceipt {
+  string request_id = 1;
+  string turn_id = 2;
+  RequestKind kind = 3;
+  DecisionKind decision = 4;
+  DecisionDelivery delivery = 5;
+  int64 resolved_at_ms = 6;
+}
+
 message Resolution {
   Decision decision = 1;
-  // Empty when resolved by the host itself (policy) or by a terminal path.
-  string device_id = 2;
+  reserved 2;
   int64 resolved_at_ms = 3;
+  DecisionReceipt receipt = 4;
 }
 
 message RuntimeRequest {
@@ -564,6 +651,12 @@ message Capabilities {
   string skill_command_prefix = 25;
   // Upstream model providers configurable inside a single instance (e.g. Pi).
   repeated ModelProviderOption model_providers = 26;
+  bool supervised_read_only = 27;
+  bool native_compact_window = 28;
+  bool tool_free_generation = 29;
+  repeated string cloud_providers = 30;
+  bool long_running_goal = 31;
+  bool reports_cache_expiry = 32;
 }
 
 enum SlashCommandKind {
@@ -618,6 +711,11 @@ message ProviderPreferences {
   string default_service_tier = 3;
   RuntimeMode default_runtime_mode = 4;
   bool show_hidden_models = 5;
+  optional uint32 compact_window = 6;
+  string idle_compaction_mode = 7;
+  string fallback_instance_id = 8;
+  bool auto_switch_on_limit = 9;
+  uint32 auto_switch_after_failures = 10;
 }
 
 message ProviderInstance {
@@ -636,14 +734,16 @@ message ProviderInstance {
   InstallSource install_source = 12;
   // Set when the agent reports its account in a passive probe.
   AccountInfo account = 13;
-  // The version the manifest recommends updating to (ONB-05); set only when
-  // it is newer than `version` and the agent otherwise runs.
+  // Newer release (ONB-05), independent of account login.
   string available_version = 14;
   bool is_default = 15;
   int64 created_at_ms = 16;
   ProviderPreferences preferences = 17;
   // Native slash commands and built-in skills advertised by this agent.
   repeated SlashCommand slash_commands = 18;
+  string cloud_provider = 19;
+  // Installed app version when the update targets a bundle instead of its CLI.
+  string installed_app_version = 20;
 }
 
 // Key-value sub-detail within a usage window (e.g. MCP tool breakdown).

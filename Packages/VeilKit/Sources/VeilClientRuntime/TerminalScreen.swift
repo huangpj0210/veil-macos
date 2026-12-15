@@ -20,7 +20,17 @@ public struct TerminalScreen: Sendable, Equatable {
     private static let maxCSIParameters = 256
     private static let maxOSCBytes = 4096
 
-    private var rows: [[Character]] = [[]]
+    private struct Line: Sendable, Equatable {
+        var cells: [Character] = [] {
+            didSet { cached = nil }
+        }
+        var cached: String?
+        var text: String { cached ?? String(cells) }
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.cells == rhs.cells }
+    }
+
+    private var rows: [Line] = [Line()]
     private var row = 0
     private var column = 0
     private var mode = Mode.text
@@ -31,8 +41,17 @@ public struct TerminalScreen: Sendable, Equatable {
 
     public init(maxLines: Int = 5000) { self.maxLines = max(1, maxLines) }
 
-    public var lines: [String] { rows.map { String($0) } }
+    public var lines: [String] { rows.map(\.text) }
     public var text: String { lines.joined(separator: "\n") }
+
+    /// The command viewer snapshots the same scrollback many times. Reuse
+    /// unchanged rows, including when a cursor control rewrites an older line.
+    public mutating func renderedText() -> String {
+        for index in rows.indices where rows[index].cached == nil {
+            rows[index].cached = String(rows[index].cells)
+        }
+        return text
+    }
 
     public mutating func reset() { self = TerminalScreen(maxLines: maxLines) }
 
@@ -122,15 +141,15 @@ public struct TerminalScreen: Sendable, Equatable {
 
     private mutating func put(_ character: Character) {
         let target = min(column, Self.maxColumns - 1)
-        while rows[row].count < target { rows[row].append(" ") }
-        if target < rows[row].count { rows[row][target] = character } else { rows[row].append(character) }
+        while rows[row].cells.count < target { rows[row].cells.append(" ") }
+        if target < rows[row].cells.count { rows[row].cells[target] = character } else { rows[row].cells.append(character) }
         column = min(target + 1, Self.maxColumns)
     }
 
     private mutating func newline() {
         row += 1
         column = 0
-        if row == rows.count { rows.append([]) }
+        if row == rows.count { rows.append(Line()) }
         if rows.count > maxLines {
             let overflow = rows.count - maxLines
             rows.removeFirst(overflow)
@@ -150,14 +169,14 @@ public struct TerminalScreen: Sendable, Equatable {
         case UInt8(ascii: "K"):
             switch first {
             case 1:
-                let limit = min(rows[row].count, column >= Int.max ? Int.max : column + 1)
-                for index in 0..<limit { rows[row][index] = " " }
-            case 2: rows[row] = []
-            default: if column < rows[row].count { rows[row].removeSubrange(column...) }
+                let limit = min(rows[row].cells.count, column >= Int.max ? Int.max : column + 1)
+                for index in 0..<limit { rows[row].cells[index] = " " }
+            case 2: rows[row].cells = []
+            default: if column < rows[row].cells.count { rows[row].cells.removeSubrange(column...) }
             }
         case UInt8(ascii: "J"):
             if first == 0 {
-                if column < rows[row].count { rows[row].removeSubrange(column...) }
+                if column < rows[row].cells.count { rows[row].cells.removeSubrange(column...) }
                 rows.removeSubrange((row + 1)...)
             }
         case UInt8(ascii: "A"): row = max(0, row - rowStep)

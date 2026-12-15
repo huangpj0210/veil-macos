@@ -1,4 +1,5 @@
 import AppKit
+import TipKit
 import SwiftUI
 import VeilClientRuntime
 import VeilProtocol
@@ -9,17 +10,26 @@ final class VeilAppDelegate: NSObject, NSApplicationDelegate {
     weak var host: HostStore?
     private var isTerminating = false
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = VeilServicesProvider.shared
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminating { return .terminateLater }
-        guard HostLauncher.beginAppTermination() else {
-            host?.stop()
-            return .terminateNow
-        }
+        let ownsHost = HostLauncher.beginAppTermination()
         isTerminating = true
-        host?.stop()
         Task { @MainActor in
+            // Drain debounced writes before closing VP. A wedged socket must
+            // not keep the app from quitting indefinitely.
+            let deadline = Task {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                host?.stop()
+            }
+            await host?.flushDrafts()
+            deadline.cancel()
+            host?.stop()
             #if DEBUG
-            await HostLauncher.stopDevelopmentHost(forQuit: true)
+            if ownsHost { await HostLauncher.stopDevelopmentHost(forQuit: true) }
             #endif
             sender.reply(toApplicationShouldTerminate: true)
         }
@@ -31,10 +41,13 @@ final class VeilAppDelegate: NSObject, NSApplicationDelegate {
 struct VeilMacApp: App {
     @NSApplicationDelegateAdaptor(VeilAppDelegate.self) private var appDelegate
     @State private var host = HostStore()
+    @AppStorage(MacShortcut.key) private var shortcutOverrides = ""
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+    @AppStorage(VeilFontScale.storageKey) private var fontScaleRaw = VeilFontScale.standard.rawValue
 
     init() {
         VeilScrollbars.install()
+        try? Tips.configure([.displayFrequency(.immediate)])
     }
 
     private var effectiveColorScheme: ColorScheme? {
@@ -48,10 +61,12 @@ struct VeilMacApp: App {
         WindowGroup(id: "main") {
             MainView()
                 .environment(host)
+                .environment(\.veilFontScale, (VeilFontScale(rawValue: fontScaleRaw) ?? .standard).scale)
                 .preferredColorScheme(effectiveColorScheme)
                 .frame(minWidth: 960, minHeight: 600)
                 .task {
                     appDelegate.host = host
+                    QuickEntry.shared.install(host: host)
                     host.start()
                 }
                 .onOpenURL { url in
@@ -63,40 +78,51 @@ struct VeilMacApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1320, height: 860)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("menu.check_updates") {
+                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                    NotificationCenter.default.post(name: .veilSelectSettingsCategory, object: "host")
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("menu.new_thread") { NotificationCenter.default.post(name: .veilNewThread, object: nil) }
-                    .keyboardShortcut("n")
+                    .keyboardShortcut(MacShortcut.value("new_thread", encoded: shortcutOverrides))
                 // MAC-01: another main window; the same thread may be open in two.
                 Button("menu.new_window") { host.openMainWindow?() }
-                    .keyboardShortcut("n", modifiers: [.shift, .command])
+                    .keyboardShortcut(MacShortcut.value("new_window", encoded: shortcutOverrides))
             }
             CommandGroup(after: .textEditing) {
+                Button("quick.title") { QuickEntry.shared.toggle() }
+                Button("palette.title") { WindowRegistry.key?.showingCommands = true }
+                    .keyboardShortcut(MacShortcut.value("title", encoded: shortcutOverrides))
                 Button("menu.find") { WindowRegistry.key?.openFind() }
-                    .keyboardShortcut("f", modifiers: .command)
+                    .keyboardShortcut(MacShortcut.value("find", encoded: shortcutOverrides))
             }
             CommandGroup(after: .help) {
+                Button("guide.whatsNew") { WindowRegistry.key?.showingWhatsNew = true }
                 Button("menu.onboarding") { NotificationCenter.default.post(name: .veilShowOnboarding, object: nil) }
             }
             CommandGroup(replacing: .sidebar) {
                 Button("menu.toggle_sidebar") { NotificationCenter.default.post(name: .veilToggleSidebar, object: nil) }
-                    .keyboardShortcut("s", modifiers: [.control, .command])
+                    .keyboardShortcut(MacShortcut.value("toggle_sidebar", encoded: shortcutOverrides))
                 Button("menu.toggle_overview") { NotificationCenter.default.post(name: .veilTogglePanel, object: RightPane.overview) }
                 Button("menu.toggle_panel") { NotificationCenter.default.post(name: .veilTogglePanel, object: RightPane.tools) }
-                    .keyboardShortcut("i", modifiers: [.option, .command])
+                    .keyboardShortcut(MacShortcut.value("toggle_panel", encoded: shortcutOverrides))
                 Button("menu.toggle_terminal") { NotificationCenter.default.post(name: .veilToggleTerminal, object: nil) }
-                    .keyboardShortcut("`", modifiers: .control)
+                    .keyboardShortcut(MacShortcut.value("toggle_terminal", encoded: shortcutOverrides))
                 Button("menu.board") { NotificationCenter.default.post(name: .veilShowBoard, object: nil) }
-                    .keyboardShortcut("b", modifiers: [.shift, .command])
+                    .keyboardShortcut(MacShortcut.value("board", encoded: shortcutOverrides))
                 Button("menu.scheduled") { NotificationCenter.default.post(name: .veilShowScheduled, object: nil) }
-                    .keyboardShortcut("t", modifiers: [.shift, .command])
+                    .keyboardShortcut(MacShortcut.value("scheduled", encoded: shortcutOverrides))
                 Button("menu.toggle_split") { NotificationCenter.default.post(name: .veilToggleSplit, object: nil) }
-                    .keyboardShortcut("\\", modifiers: [.command])
+                    .keyboardShortcut(MacShortcut.value("toggle_split", encoded: shortcutOverrides))
             }
         }
 
         Settings {
             SettingsView()
                 .environment(host)
+                .environment(\.veilFontScale, (VeilFontScale(rawValue: fontScaleRaw) ?? .standard).scale)
                 .preferredColorScheme(effectiveColorScheme)
         }
         .windowStyle(.hiddenTitleBar)
@@ -131,16 +157,20 @@ extension Notification.Name {
     static let veilOpenThread = Notification.Name("com.veildawn.veil.openThread")
     /// Object: a parsed `PromptLink` from a `veil://` URL.
     static let veilOpenPromptLink = Notification.Name("com.veildawn.veil.openPromptLink")
+    /// Object: raw string id of a `SettingsCategory`.
+    static let veilSelectSettingsCategory = Notification.Name("com.veildawn.veil.selectSettingsCategory")
 }
 
 enum MenuBarPreferences {
     static let showUsageAttentionKey = "menubar.show_usage_attention"
+    static let showCountsKey = "menubar.showCounts"
 }
 
 struct MenuBarLabel: View {
     @Environment(HostStore.self) private var host
     @Environment(\.openWindow) private var openWindow
     @AppStorage(MenuBarPreferences.showUsageAttentionKey) private var showUsageAttention = true
+    @AppStorage(MenuBarPreferences.showCountsKey) private var showCounts = true
     let counts: VPCounts
     let onStart: @MainActor () -> Void
 
@@ -169,17 +199,23 @@ struct MenuBarLabel: View {
         }
     }
 
-    @ViewBuilder private var label: some View {
+    private var accessibilityText: Text {
         let attention = showUsageAttention ? overview.attentionCount : 0
-        Label {
-            if attention > 0 {
-                Text("menubar.label.with_attention \(Int(counts.running)) \(Int(counts.needsYou)) \(attention)")
-            } else {
-                Text("menubar.label \(Int(counts.running)) \(Int(counts.needsYou))")
-            }
-        } icon: {
-            Image(systemName: iconName)
+        if attention > 0 {
+            return Text("menubar.label.with_attention \(Int(counts.running)) \(Int(counts.needsYou)) \(attention)")
         }
-        .labelStyle(.iconOnly)
+        return Text("menubar.label \(Int(counts.running)) \(Int(counts.needsYou))")
+    }
+
+    @ViewBuilder private var label: some View {
+        HStack(spacing: 4) {
+            Image(systemName: iconName)
+            if showCounts, counts.running > 0 || counts.needsYou > 0 {
+                Text("\(Int(counts.running))/\(Int(counts.needsYou))")
+                    .font(.system(size: 12).monospacedDigit())
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
     }
 }

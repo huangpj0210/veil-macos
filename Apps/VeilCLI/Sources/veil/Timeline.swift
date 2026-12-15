@@ -16,7 +16,7 @@ final class TimelinePrinter {
     func show(_ client: VPClient, thread: String) async throws {
         let model = try await subscribe(client, thread: thread) { $0.hasSnapshot }
         if json {
-            print(try VPThreadSnapshot.with {
+            Swift.print(try VPThreadSnapshot.with {
                 $0.thread = model.thread ?? VPThreadSummary()
                 $0.items = model.timeline
                 $0.requests = model.openRequests
@@ -55,7 +55,7 @@ final class TimelinePrinter {
         finishLine()
         guard let summary = model.thread else { return }
         if json {
-            print(try summary.jsonString())
+            Swift.print(try summary.jsonString())
         } else {
             print(L("cli.thread.state \(Labels.title(summary)) \(Labels.status(summary.status))"))
             if summary.hasStatusError { print("  " + VPRemoteError(summary.statusError).localized) }
@@ -74,6 +74,7 @@ final class TimelinePrinter {
     }
 
     private func write(_ text: String) {
+        let text = terminalSanitized(text)
         print(text, terminator: "")
         fflush(stdout)
         if let last = text.last { atLineStart = last == "\n" }

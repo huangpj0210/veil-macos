@@ -5,7 +5,18 @@ import VeilProviders
 import VeilSurfaces
 
 extension HostToolDispatcher {
+    static let proposeRuleInstead = HostToolResult(
+        json: ["ok": false, "error": "propose_a_rule",
+               "hint": "In a team chat, propose the rule with veil_rule_propose. The user confirms it in the conversation."],
+        isError: true
+    )
+
     func handleScheduleTool(_ name: String, arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        // A team chat has rules (MA-56): a member proposes one with
+        // `veil_rule_propose`, and only the user's confirmation starts it.
+        if name != "veil_schedule_list", await processor.read({ $0.threads[thread]?.chat != nil }) {
+            return Self.proposeRuleInstead
+        }
         switch name {
         case "veil_schedule_create":
             return try await handleScheduleCreate(arguments: arguments, thread: thread)
@@ -112,6 +123,8 @@ extension HostToolDispatcher {
         guard let existing = try await scheduledTasks.get(id: taskID) else {
             throw DomainError(VPErrorCode.scheduleNotFound, ["task": taskID])
         }
+        // A rule belongs to its chat's user: no turn of an agent changes or removes it.
+        guard existing.memberID.isEmpty else { throw DomainError(VPErrorCode.notAuthorized, ["task": taskID]) }
         if existing.threadID == thread.rawValue { return existing }
         let callerProjectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
         if let callerProjectID {

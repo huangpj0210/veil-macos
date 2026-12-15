@@ -151,6 +151,7 @@ struct UsageAccountCard: View {
                     balanceStrip
                 }
                 contentArea
+                if let record, connected { UsageForecastView(record: record, now: now) }
                 Spacer(minLength: 0)
                 Divider()
                 footer
@@ -583,6 +584,7 @@ struct UsageAccountListRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
             }
+            if let record, connected { UsageForecastView(record: record, now: now) }
         }
         .padding(.horizontal, 32)
         .padding(.vertical, 12)

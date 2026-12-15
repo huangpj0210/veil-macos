@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 import Metal
 import simd
@@ -155,4 +154,3 @@ enum TerminalMetalShaders {
         )
     }
 }
-#endif

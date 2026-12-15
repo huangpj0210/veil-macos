@@ -199,3 +199,76 @@ public struct FavoriteModels: Equatable, Sendable {
         }
     }
 }
+
+/// Summarizes capability differences before switching a draft or a thread to another agent (MA-25).
+public struct ModelPickerSwitchDiff: Equatable, Sendable {
+    public var fallbackMode: VPRuntimeMode?
+    public var nativeModeLabel: String?
+    public var losesMCP: Bool
+    public var losesImageInput: Bool
+    public var losesSlashCommands: Bool
+    public var losesCompaction: Bool
+
+    public init(
+        fallbackMode: VPRuntimeMode? = nil,
+        nativeModeLabel: String? = nil,
+        losesMCP: Bool = false,
+        losesImageInput: Bool = false,
+        losesSlashCommands: Bool = false,
+        losesCompaction: Bool = false
+    ) {
+        self.fallbackMode = fallbackMode
+        self.nativeModeLabel = nativeModeLabel
+        self.losesMCP = losesMCP
+        self.losesImageInput = losesImageInput
+        self.losesSlashCommands = losesSlashCommands
+        self.losesCompaction = losesCompaction
+    }
+
+    /// A non-nil result needs confirmation before the model and permission mode
+    /// change together (APR-08). Only a new draft takes the instance's default.
+    public static func modeChange(from instanceID: String, to target: VPProviderInstance,
+                                  mode: VPRuntimeMode, inThread: Bool) -> VPRuntimeMode? {
+        guard instanceID != target.id else { return nil }
+        let resolved: VPRuntimeMode
+        if inThread {
+            guard !target.capabilities.permissionModes.isEmpty else { return nil }
+            resolved = AgentsDirectory.supportedRuntimeMode(mode, for: target)
+        } else {
+            resolved = AgentsDirectory.defaultRuntimeMode(for: target, fallback: mode)
+        }
+        return resolved == mode ? nil : resolved
+    }
+
+    public static func compare(
+        from current: VPProviderInstance?,
+        to target: VPProviderInstance,
+        mode: VPRuntimeMode,
+        inThread: Bool = true
+    ) -> ModelPickerSwitchDiff {
+        let fallbackMode = modeChange(from: current?.id ?? "", to: target, mode: mode, inThread: inThread)
+        var nativeLabel: String?
+        if let resolved = fallbackMode {
+            let resolvedEntry = target.capabilities.modeSupport.first { $0.mode == resolved }
+            if let name = resolvedEntry?.nativeName, !name.isEmpty {
+                nativeLabel = name
+            } else if let id = resolvedEntry?.nativeID, !id.isEmpty {
+                nativeLabel = id
+            }
+        }
+        let currentMCP = current?.capabilities.mcp ?? .none
+        let targetMCP = target.capabilities.mcp
+        let losesMCP = currentMCP != .none && currentMCP != .unspecified && (targetMCP == .none || targetMCP == .unspecified)
+        let losesImageInput = (current?.capabilities.imageInput ?? false) && !target.capabilities.imageInput
+        let losesSlashCommands = !(current?.slashCommands.isEmpty ?? true) && target.slashCommands.isEmpty
+        let losesCompaction = (current?.capabilities.compaction ?? false) && !target.capabilities.compaction
+        return ModelPickerSwitchDiff(
+            fallbackMode: fallbackMode,
+            nativeModeLabel: nativeLabel,
+            losesMCP: losesMCP,
+            losesImageInput: losesImageInput,
+            losesSlashCommands: losesSlashCommands,
+            losesCompaction: losesCompaction
+        )
+    }
+}

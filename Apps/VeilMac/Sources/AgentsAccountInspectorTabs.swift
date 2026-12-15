@@ -22,6 +22,7 @@ extension AgentAccountInspector {
                     if !modelQuery.isEmpty {
                         Button { modelQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(Text("picker.search.clear"))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -199,9 +200,9 @@ extension AgentAccountInspector {
         .padding(.vertical, 10)
     }
 
-    // MARK: Tab 4 — Skills & MCP Scope (PRV-15)
+    // MARK: Tabs 4–5 — Skills & MCP Scope (PRV-15)
 
-    @ViewBuilder var resourcesTab: some View {
+    @ViewBuilder func resourcesTab(_ section: AgentLibrarySection) -> some View {
         let library = host.agentLibrary
         if isSynthetic {
             Text("agents.resources.replay_note")
@@ -210,37 +211,12 @@ extension AgentAccountInspector {
         } else if !library.loaded {
             ProgressView().frame(maxWidth: .infinity, minHeight: 120)
         } else {
-            let service = library.catalog.builtinMcp
-            let supportsSkills = environment?.skills ?? true
-            let supportsHttp = environment?.http ?? (provider.capabilities.mcp == .http)
-            let supportsStdio = environment?.stdio ?? (provider.capabilities.mcp != .none)
-
             VStack(alignment: .leading, spacing: 14) {
-                if service.instanceIds.contains(provider.id) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "globe").foregroundStyle(VeilTheme.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("library.builtin").font(.system(size: 13, weight: .semibold))
-                                Text(verbatim: "(\(service.tools.count))").font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
-                            }
-                            Text(supportsHttp ? "agents.resources.transport_http" : "agents.resources.transport_stdio")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(VeilTheme.secondaryText)
-                        }
-                        Spacer()
-                        Text(service.available ? "library.builtin.automatic" : "library.builtin.unavailable")
-                            .font(.system(size: 12))
-                            .foregroundStyle(service.available ? VeilTheme.added : VeilTheme.warning)
-                    }
-                    .padding(14)
-                    .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
-                }
-
-                HStack(alignment: .top, spacing: 12) {
-                    skillsBox(skills: library.catalog.skills.filter(\.enabled), supported: supportsSkills)
-                    mcpBox(servers: library.catalog.servers.filter(\.enabled), supportsHttp: supportsHttp, supportsStdio: supportsStdio)
+                switch section {
+                case .skills:
+                    skillsBox(skills: library.catalog.skills.filter(\.enabled), supported: environment?.skills ?? true)
+                case .mcp:
+                    mcpContent
                 }
 
                 Text("library.scope")
@@ -248,6 +224,59 @@ extension AgentAccountInspector {
                     .foregroundStyle(VeilTheme.secondaryText)
             }
         }
+    }
+
+    @ViewBuilder private var mcpContent: some View {
+        let catalog = host.agentLibrary.catalog
+        let service = catalog.builtinMcp
+        let supportsHttp = environment?.http ?? (provider.capabilities.mcp == .http)
+        let supportsStdio = environment?.stdio ?? (provider.capabilities.mcp != .none)
+
+        if service.instanceIds.contains(provider.id) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("mcp.filter.builtin").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Text(supportsHttp ? "agents.resources.transport_http" : "agents.resources.transport_stdio")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                ForEach(MCPListItem.items(in: catalog)) { item in
+                    if case .builtin(let group, let policy) = item {
+                        Divider()
+                        builtinGroupRow(group, policy: policy, service: service)
+                    }
+                }
+            }
+            .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+        }
+
+        mcpBox(servers: catalog.servers.filter(\.enabled), supportsHttp: supportsHttp, supportsStdio: supportsStdio)
+    }
+
+    private func builtinGroupRow(_ group: VPBuiltinMcpGroup, policy: VPBuiltinMcpPolicy,
+                                 service: VPBuiltinMcpServer) -> some View {
+        let count = VPBuiltinMcpGroup.tools(in: group, from: service.tools).count
+        let included = policy.isActiveAnywhere && !policy.excludedInstances.contains(provider.id)
+        return HStack(spacing: 10) {
+            MCPIcon(artwork: group.artwork, size: 24)
+            Text(group.title).fontWeight(.medium)
+            Text("library.builtin.count \(count)").foregroundStyle(VeilTheme.secondaryText)
+            Spacer()
+            if !included {
+                Text("mcp.status.disabled").foregroundStyle(VeilTheme.secondaryText)
+            } else if !service.available || count == 0 {
+                Text("library.builtin.unavailable").foregroundStyle(VeilTheme.warning)
+            } else if !policy.enabled {
+                Text("mcp.hero.project_only_summary").foregroundStyle(VeilTheme.secondaryText)
+            } else {
+                Text("library.builtin.automatic").foregroundStyle(VeilTheme.added)
+            }
+        }
+        .font(.system(size: 12.5))
+        .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     private func skillsBox(skills: [VPSkill], supported: Bool) -> some View {
@@ -292,7 +321,7 @@ extension AgentAccountInspector {
     private func mcpBox(servers: [VPMcpServer], supportsHttp: Bool, supportsStdio: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("library.mcp").font(.system(size: 13, weight: .semibold))
+                Text("mcp.section.external").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("agents.resources.manage") { window.go(.library(.mcp)) }
                     .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(VeilTheme.link)
@@ -307,21 +336,23 @@ extension AgentAccountInspector {
             } else {
                 ForEach(Array(servers.enumerated()), id: \.element.id) { idx, server in
                     if idx > 0 { Divider() }
-                    let compatible = server.url.isEmpty ? supportsStdio : supportsHttp
+                    let compatible = server.supports(http: supportsHttp, stdio: supportsStdio)
+                    let entry = host.agentLibrary.catalog.mcpCatalog.first { $0.compatID == server.compatID }
                     Toggle(isOn: Binding(
                         get: { compatible && !server.excludedInstances.contains(provider.id) },
                         set: { _ in toggleServer(server) }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: server.name).font(.system(size: 12.5, weight: .medium))
+                                MCPIcon(artwork: server.artwork, size: 18)
+                                Text(verbatim: server.displayName(entry: entry)).font(.system(size: 12.5, weight: .medium))
                                 if !compatible {
                                     Text("agents.resources.incompatible")
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(VeilTheme.warning)
                                 }
                             }
-                            Text(verbatim: server.url.isEmpty ? server.command : server.url)
+                            Text(verbatim: server.shortEndpoint)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(VeilTheme.secondaryText)
                                 .lineLimit(1)
