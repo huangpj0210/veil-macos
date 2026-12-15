@@ -2759,84 +2759,100 @@ public nonisolated struct VPProviderSetupSubscribeRequest: Sendable {
   public init() {}
 }
 
-public nonisolated struct VPSetupFlow: Sendable {
+public nonisolated struct VPSetupFlow: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var instanceID: String = String()
+  public var instanceID: String {
+    get {_storage._instanceID}
+    set {_uniqueStorage()._instanceID = newValue}
+  }
 
-  public var action: VPSetupAction = .unspecified
+  public var action: VPSetupAction {
+    get {_storage._action}
+    set {_uniqueStorage()._action = newValue}
+  }
 
-  public var phase: VPSetupPhase = .unspecified
+  public var phase: VPSetupPhase {
+    get {_storage._phase}
+    set {_uniqueStorage()._phase = newValue}
+  }
 
   /// The command running now, as shown on the confirmation page.
-  public var command: String = String()
+  public var command: String {
+    get {_storage._command}
+    set {_uniqueStorage()._command = newValue}
+  }
 
   /// 1-based position of that command in the plan, and the plan's length.
-  public var step: UInt32 = 0
+  public var step: UInt32 {
+    get {_storage._step}
+    set {_uniqueStorage()._step = newValue}
+  }
 
-  public var steps: UInt32 = 0
+  public var steps: UInt32 {
+    get {_storage._steps}
+    set {_uniqueStorage()._steps = newValue}
+  }
 
   public var error: VPVeilError {
-    get {_error ?? VPVeilError()}
-    set {_error = newValue}
+    get {_storage._error ?? VPVeilError()}
+    set {_uniqueStorage()._error = newValue}
   }
   /// Returns true if `error` has been explicitly set.
-  public var hasError: Bool {self._error != nil}
+  public var hasError: Bool {_storage._error != nil}
   /// Clears the value of `error`. Subsequent reads from it will return its default value.
-  public mutating func clearError() {self._error = nil}
+  public mutating func clearError() {_uniqueStorage()._error = nil}
 
-  public var startedAtMs: Int64 = 0
+  public var startedAtMs: Int64 {
+    get {_storage._startedAtMs}
+    set {_uniqueStorage()._startedAtMs = newValue}
+  }
 
   public var acceptsInput: Bool {
-    get {_acceptsInput ?? false}
-    set {_acceptsInput = newValue}
+    get {_storage._acceptsInput ?? false}
+    set {_uniqueStorage()._acceptsInput = newValue}
   }
   /// Returns true if `acceptsInput` has been explicitly set.
-  public var hasAcceptsInput: Bool {self._acceptsInput != nil}
+  public var hasAcceptsInput: Bool {_storage._acceptsInput != nil}
   /// Clears the value of `acceptsInput`. Subsequent reads from it will return its default value.
-  public mutating func clearAcceptsInput() {self._acceptsInput = nil}
+  public mutating func clearAcceptsInput() {_uniqueStorage()._acceptsInput = nil}
 
-  public var stepAction: VPSetupAction = .unspecified
-
-  public var interaction: VPSetupInteraction = .none
-
-  public var driver: String = String()
-
-  public var promptID: String = String()
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public init() {}
-
-  fileprivate var _error: VPVeilError? = nil
-  fileprivate var _acceptsInput: Bool? = nil
-}
-
-public nonisolated struct VPProviderSetupUpdate: @unchecked Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var flow: VPSetupFlow {
-    get {_storage._flow ?? VPSetupFlow()}
-    set {_uniqueStorage()._flow = newValue}
-  }
-  /// Returns true if `flow` has been explicitly set.
-  public var hasFlow: Bool {_storage._flow != nil}
-  /// Clears the value of `flow`. Subsequent reads from it will return its default value.
-  public mutating func clearFlow() {_uniqueStorage()._flow = nil}
-
-  /// Terminal output: the whole bounded transcript when `reset`, else new bytes.
-  public var output: Data {
-    get {_storage._output}
-    set {_uniqueStorage()._output = newValue}
+  public var stepAction: VPSetupAction {
+    get {_storage._stepAction}
+    set {_uniqueStorage()._stepAction = newValue}
   }
 
-  public var reset: Bool {
-    get {_storage._reset}
-    set {_uniqueStorage()._reset = newValue}
+  public var interaction: VPSetupInteraction {
+    get {_storage._interaction}
+    set {_uniqueStorage()._interaction = newValue}
+  }
+
+  public var driver: String {
+    get {_storage._driver}
+    set {_uniqueStorage()._driver = newValue}
+  }
+
+  public var promptID: String {
+    get {_storage._promptID}
+    set {_uniqueStorage()._promptID = newValue}
+  }
+
+  public var loginTarget: String {
+    get {_storage._loginTarget}
+    set {_uniqueStorage()._loginTarget = newValue}
+  }
+
+  public var loginTimedOut: Bool {
+    get {_storage._loginTimedOut}
+    set {_uniqueStorage()._loginTimedOut = newValue}
+  }
+
+  /// Set only on successful verification of this exact login route.
+  public var verifiedLoginTarget: String {
+    get {_storage._verifiedLoginTarget}
+    set {_uniqueStorage()._verifiedLoginTarget = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -2844,6 +2860,118 @@ public nonisolated struct VPProviderSetupUpdate: @unchecked Sendable {
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// Ephemeral, local-only. Never append these fields to output or logs.
+public nonisolated struct VPLoginChallenge: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var kind: VPLoginChallenge.Kind = .preparing
+
+  public var authorizationURL: String = String()
+
+  public var deviceCode: String = String()
+
+  /// Canonical labels only. An empty selection is not a default.
+  public var selection: String = String()
+
+  public var choices: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public nonisolated enum Kind: SwiftProtobuf.Enum, Swift.CaseIterable {
+    public typealias RawValue = Int
+    case preparing // = 0
+    case browser // = 1
+    case choice // = 2
+    case secret // = 3
+    case submitted // = 4
+    case confirm // = 5
+    case enter // = 6
+    case UNRECOGNIZED(Int)
+
+    public init() {
+      self = .preparing
+    }
+
+    public init?(rawValue: Int) {
+      switch rawValue {
+      case 0: self = .preparing
+      case 1: self = .browser
+      case 2: self = .choice
+      case 3: self = .secret
+      case 4: self = .submitted
+      case 5: self = .confirm
+      case 6: self = .enter
+      default: self = .UNRECOGNIZED(rawValue)
+      }
+    }
+
+    public var rawValue: Int {
+      switch self {
+      case .preparing: return 0
+      case .browser: return 1
+      case .choice: return 2
+      case .secret: return 3
+      case .submitted: return 4
+      case .confirm: return 5
+      case .enter: return 6
+      case .UNRECOGNIZED(let i): return i
+      }
+    }
+
+    // The compiler won't synthesize support with the UNRECOGNIZED case.
+    public static let allCases: [VPLoginChallenge.Kind] = [
+      .preparing,
+      .browser,
+      .choice,
+      .secret,
+      .submitted,
+      .confirm,
+      .enter,
+    ]
+
+  }
+
+  public init() {}
+}
+
+public nonisolated struct VPProviderSetupUpdate: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var login: VPLoginChallenge {
+    get {_login ?? VPLoginChallenge()}
+    set {_login = newValue}
+  }
+  /// Returns true if `login` has been explicitly set.
+  public var hasLogin: Bool {self._login != nil}
+  /// Clears the value of `login`. Subsequent reads from it will return its default value.
+  public mutating func clearLogin() {self._login = nil}
+
+  public var flow: VPSetupFlow {
+    get {_flow ?? VPSetupFlow()}
+    set {_flow = newValue}
+  }
+  /// Returns true if `flow` has been explicitly set.
+  public var hasFlow: Bool {self._flow != nil}
+  /// Clears the value of `flow`. Subsequent reads from it will return its default value.
+  public mutating func clearFlow() {self._flow = nil}
+
+  /// Terminal output: the whole bounded transcript when `reset`, else new bytes.
+  public var output: Data = Data()
+
+  public var reset: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _login: VPLoginChallenge? = nil
+  fileprivate var _flow: VPSetupFlow? = nil
 }
 
 public nonisolated struct VPDiagnosticCheck: Sendable {
@@ -8560,106 +8688,25 @@ nonisolated extension VPProviderSetupSubscribeRequest: SwiftProtobuf.Message, Sw
 
 nonisolated extension VPSetupFlow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SetupFlow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}instance_id\0\u{1}action\0\u{1}phase\0\u{1}command\0\u{1}step\0\u{1}steps\0\u{1}error\0\u{3}started_at_ms\0\u{3}accepts_input\0\u{3}step_action\0\u{1}interaction\0\u{1}driver\0\u{3}prompt_id\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.instanceID) }()
-      case 2: try { try decoder.decodeSingularEnumField(value: &self.action) }()
-      case 3: try { try decoder.decodeSingularEnumField(value: &self.phase) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.command) }()
-      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.step) }()
-      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.steps) }()
-      case 7: try { try decoder.decodeSingularMessageField(value: &self._error) }()
-      case 8: try { try decoder.decodeSingularInt64Field(value: &self.startedAtMs) }()
-      case 9: try { try decoder.decodeSingularBoolField(value: &self._acceptsInput) }()
-      case 10: try { try decoder.decodeSingularEnumField(value: &self.stepAction) }()
-      case 11: try { try decoder.decodeSingularEnumField(value: &self.interaction) }()
-      case 12: try { try decoder.decodeSingularStringField(value: &self.driver) }()
-      case 13: try { try decoder.decodeSingularStringField(value: &self.promptID) }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.instanceID.isEmpty {
-      try visitor.visitSingularStringField(value: self.instanceID, fieldNumber: 1)
-    }
-    if self.action != .unspecified {
-      try visitor.visitSingularEnumField(value: self.action, fieldNumber: 2)
-    }
-    if self.phase != .unspecified {
-      try visitor.visitSingularEnumField(value: self.phase, fieldNumber: 3)
-    }
-    if !self.command.isEmpty {
-      try visitor.visitSingularStringField(value: self.command, fieldNumber: 4)
-    }
-    if self.step != 0 {
-      try visitor.visitSingularUInt32Field(value: self.step, fieldNumber: 5)
-    }
-    if self.steps != 0 {
-      try visitor.visitSingularUInt32Field(value: self.steps, fieldNumber: 6)
-    }
-    try { if let v = self._error {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
-    } }()
-    if self.startedAtMs != 0 {
-      try visitor.visitSingularInt64Field(value: self.startedAtMs, fieldNumber: 8)
-    }
-    try { if let v = self._acceptsInput {
-      try visitor.visitSingularBoolField(value: v, fieldNumber: 9)
-    } }()
-    if self.stepAction != .unspecified {
-      try visitor.visitSingularEnumField(value: self.stepAction, fieldNumber: 10)
-    }
-    if self.interaction != .none {
-      try visitor.visitSingularEnumField(value: self.interaction, fieldNumber: 11)
-    }
-    if !self.driver.isEmpty {
-      try visitor.visitSingularStringField(value: self.driver, fieldNumber: 12)
-    }
-    if !self.promptID.isEmpty {
-      try visitor.visitSingularStringField(value: self.promptID, fieldNumber: 13)
-    }
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: VPSetupFlow, rhs: VPSetupFlow) -> Bool {
-    if lhs.instanceID != rhs.instanceID {return false}
-    if lhs.action != rhs.action {return false}
-    if lhs.phase != rhs.phase {return false}
-    if lhs.command != rhs.command {return false}
-    if lhs.step != rhs.step {return false}
-    if lhs.steps != rhs.steps {return false}
-    if lhs._error != rhs._error {return false}
-    if lhs.startedAtMs != rhs.startedAtMs {return false}
-    if lhs._acceptsInput != rhs._acceptsInput {return false}
-    if lhs.stepAction != rhs.stepAction {return false}
-    if lhs.interaction != rhs.interaction {return false}
-    if lhs.driver != rhs.driver {return false}
-    if lhs.promptID != rhs.promptID {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
-nonisolated extension VPProviderSetupUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".ProviderSetupUpdate"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}flow\0\u{1}output\0\u{1}reset\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}instance_id\0\u{1}action\0\u{1}phase\0\u{1}command\0\u{1}step\0\u{1}steps\0\u{1}error\0\u{3}started_at_ms\0\u{3}accepts_input\0\u{3}step_action\0\u{1}interaction\0\u{1}driver\0\u{3}prompt_id\0\u{3}login_target\0\u{3}login_timed_out\0\u{3}verified_login_target\0")
 
   fileprivate class _StorageClass {
-    var _flow: VPSetupFlow? = nil
-    var _output: Data = Data()
-    var _reset: Bool = false
+    var _instanceID: String = String()
+    var _action: VPSetupAction = .unspecified
+    var _phase: VPSetupPhase = .unspecified
+    var _command: String = String()
+    var _step: UInt32 = 0
+    var _steps: UInt32 = 0
+    var _error: VPVeilError? = nil
+    var _startedAtMs: Int64 = 0
+    var _acceptsInput: Bool? = nil
+    var _stepAction: VPSetupAction = .unspecified
+    var _interaction: VPSetupInteraction = .none
+    var _driver: String = String()
+    var _promptID: String = String()
+    var _loginTarget: String = String()
+    var _loginTimedOut: Bool = false
+    var _verifiedLoginTarget: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -8670,9 +8717,22 @@ nonisolated extension VPProviderSetupUpdate: SwiftProtobuf.Message, SwiftProtobu
     private init() {}
 
     init(copying source: _StorageClass) {
-      _flow = source._flow
-      _output = source._output
-      _reset = source._reset
+      _instanceID = source._instanceID
+      _action = source._action
+      _phase = source._phase
+      _command = source._command
+      _step = source._step
+      _steps = source._steps
+      _error = source._error
+      _startedAtMs = source._startedAtMs
+      _acceptsInput = source._acceptsInput
+      _stepAction = source._stepAction
+      _interaction = source._interaction
+      _driver = source._driver
+      _promptID = source._promptID
+      _loginTarget = source._loginTarget
+      _loginTimedOut = source._loginTimedOut
+      _verifiedLoginTarget = source._verifiedLoginTarget
     }
   }
 
@@ -8691,9 +8751,22 @@ nonisolated extension VPProviderSetupUpdate: SwiftProtobuf.Message, SwiftProtobu
         // allocates stack space for every case branch when no optimizations are
         // enabled. https://github.com/apple/swift-protobuf/issues/1034
         switch fieldNumber {
-        case 1: try { try decoder.decodeSingularMessageField(value: &_storage._flow) }()
-        case 2: try { try decoder.decodeSingularBytesField(value: &_storage._output) }()
-        case 3: try { try decoder.decodeSingularBoolField(value: &_storage._reset) }()
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._instanceID) }()
+        case 2: try { try decoder.decodeSingularEnumField(value: &_storage._action) }()
+        case 3: try { try decoder.decodeSingularEnumField(value: &_storage._phase) }()
+        case 4: try { try decoder.decodeSingularStringField(value: &_storage._command) }()
+        case 5: try { try decoder.decodeSingularUInt32Field(value: &_storage._step) }()
+        case 6: try { try decoder.decodeSingularUInt32Field(value: &_storage._steps) }()
+        case 7: try { try decoder.decodeSingularMessageField(value: &_storage._error) }()
+        case 8: try { try decoder.decodeSingularInt64Field(value: &_storage._startedAtMs) }()
+        case 9: try { try decoder.decodeSingularBoolField(value: &_storage._acceptsInput) }()
+        case 10: try { try decoder.decodeSingularEnumField(value: &_storage._stepAction) }()
+        case 11: try { try decoder.decodeSingularEnumField(value: &_storage._interaction) }()
+        case 12: try { try decoder.decodeSingularStringField(value: &_storage._driver) }()
+        case 13: try { try decoder.decodeSingularStringField(value: &_storage._promptID) }()
+        case 14: try { try decoder.decodeSingularStringField(value: &_storage._loginTarget) }()
+        case 15: try { try decoder.decodeSingularBoolField(value: &_storage._loginTimedOut) }()
+        case 16: try { try decoder.decodeSingularStringField(value: &_storage._verifiedLoginTarget) }()
         default: break
         }
       }
@@ -8706,31 +8779,186 @@ nonisolated extension VPProviderSetupUpdate: SwiftProtobuf.Message, SwiftProtobu
       // allocates stack space for every if/case branch local when no optimizations
       // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
       // https://github.com/apple/swift-protobuf/issues/1182
-      try { if let v = _storage._flow {
-        try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
-      } }()
-      if !_storage._output.isEmpty {
-        try visitor.visitSingularBytesField(value: _storage._output, fieldNumber: 2)
+      if !_storage._instanceID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._instanceID, fieldNumber: 1)
       }
-      if _storage._reset != false {
-        try visitor.visitSingularBoolField(value: _storage._reset, fieldNumber: 3)
+      if _storage._action != .unspecified {
+        try visitor.visitSingularEnumField(value: _storage._action, fieldNumber: 2)
+      }
+      if _storage._phase != .unspecified {
+        try visitor.visitSingularEnumField(value: _storage._phase, fieldNumber: 3)
+      }
+      if !_storage._command.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._command, fieldNumber: 4)
+      }
+      if _storage._step != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._step, fieldNumber: 5)
+      }
+      if _storage._steps != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._steps, fieldNumber: 6)
+      }
+      try { if let v = _storage._error {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+      } }()
+      if _storage._startedAtMs != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._startedAtMs, fieldNumber: 8)
+      }
+      try { if let v = _storage._acceptsInput {
+        try visitor.visitSingularBoolField(value: v, fieldNumber: 9)
+      } }()
+      if _storage._stepAction != .unspecified {
+        try visitor.visitSingularEnumField(value: _storage._stepAction, fieldNumber: 10)
+      }
+      if _storage._interaction != .none {
+        try visitor.visitSingularEnumField(value: _storage._interaction, fieldNumber: 11)
+      }
+      if !_storage._driver.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._driver, fieldNumber: 12)
+      }
+      if !_storage._promptID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._promptID, fieldNumber: 13)
+      }
+      if !_storage._loginTarget.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._loginTarget, fieldNumber: 14)
+      }
+      if _storage._loginTimedOut != false {
+        try visitor.visitSingularBoolField(value: _storage._loginTimedOut, fieldNumber: 15)
+      }
+      if !_storage._verifiedLoginTarget.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._verifiedLoginTarget, fieldNumber: 16)
       }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPProviderSetupUpdate, rhs: VPProviderSetupUpdate) -> Bool {
+  public static func ==(lhs: VPSetupFlow, rhs: VPSetupFlow) -> Bool {
     if lhs._storage !== rhs._storage {
       let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
         let _storage = _args.0
         let rhs_storage = _args.1
-        if _storage._flow != rhs_storage._flow {return false}
-        if _storage._output != rhs_storage._output {return false}
-        if _storage._reset != rhs_storage._reset {return false}
+        if _storage._instanceID != rhs_storage._instanceID {return false}
+        if _storage._action != rhs_storage._action {return false}
+        if _storage._phase != rhs_storage._phase {return false}
+        if _storage._command != rhs_storage._command {return false}
+        if _storage._step != rhs_storage._step {return false}
+        if _storage._steps != rhs_storage._steps {return false}
+        if _storage._error != rhs_storage._error {return false}
+        if _storage._startedAtMs != rhs_storage._startedAtMs {return false}
+        if _storage._acceptsInput != rhs_storage._acceptsInput {return false}
+        if _storage._stepAction != rhs_storage._stepAction {return false}
+        if _storage._interaction != rhs_storage._interaction {return false}
+        if _storage._driver != rhs_storage._driver {return false}
+        if _storage._promptID != rhs_storage._promptID {return false}
+        if _storage._loginTarget != rhs_storage._loginTarget {return false}
+        if _storage._loginTimedOut != rhs_storage._loginTimedOut {return false}
+        if _storage._verifiedLoginTarget != rhs_storage._verifiedLoginTarget {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPLoginChallenge: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".LoginChallenge"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{3}authorization_url\0\u{3}device_code\0\u{1}selection\0\u{1}choices\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.kind) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.authorizationURL) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.deviceCode) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.selection) }()
+      case 5: try { try decoder.decodeRepeatedStringField(value: &self.choices) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.kind != .preparing {
+      try visitor.visitSingularEnumField(value: self.kind, fieldNumber: 1)
+    }
+    if !self.authorizationURL.isEmpty {
+      try visitor.visitSingularStringField(value: self.authorizationURL, fieldNumber: 2)
+    }
+    if !self.deviceCode.isEmpty {
+      try visitor.visitSingularStringField(value: self.deviceCode, fieldNumber: 3)
+    }
+    if !self.selection.isEmpty {
+      try visitor.visitSingularStringField(value: self.selection, fieldNumber: 4)
+    }
+    if !self.choices.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.choices, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPLoginChallenge, rhs: VPLoginChallenge) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.authorizationURL != rhs.authorizationURL {return false}
+    if lhs.deviceCode != rhs.deviceCode {return false}
+    if lhs.selection != rhs.selection {return false}
+    if lhs.choices != rhs.choices {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPLoginChallenge.Kind: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PREPARING\0\u{1}BROWSER\0\u{1}CHOICE\0\u{1}SECRET\0\u{1}SUBMITTED\0\u{1}CONFIRM\0\u{1}ENTER\0")
+}
+
+nonisolated extension VPProviderSetupUpdate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderSetupUpdate"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}flow\0\u{1}output\0\u{1}reset\0\u{1}login\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._flow) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.output) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.reset) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._login) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._flow {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.output.isEmpty {
+      try visitor.visitSingularBytesField(value: self.output, fieldNumber: 2)
+    }
+    if self.reset != false {
+      try visitor.visitSingularBoolField(value: self.reset, fieldNumber: 3)
+    }
+    try { if let v = self._login {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPProviderSetupUpdate, rhs: VPProviderSetupUpdate) -> Bool {
+    if lhs._login != rhs._login {return false}
+    if lhs._flow != rhs._flow {return false}
+    if lhs.output != rhs.output {return false}
+    if lhs.reset != rhs.reset {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -12,8 +12,14 @@ if [[ "${1:-}" == "--out" ]]; then OUT="$2"; fi
 
 command -v protoc >/dev/null || { echo "protoc not found (brew install protobuf)" >&2; exit 1; }
 
-swift build --package-path "$ROOT" -c release --product protoc-gen-swift >/dev/null
-PLUGIN="$ROOT/.build/release/protoc-gen-swift"
+PLUGIN="${PROTOC_GEN_SWIFT:-$ROOT/.build/release/protoc-gen-swift}"
+if [[ -z "${PROTOC_GEN_SWIFT:-}" || ! -x "$PLUGIN" ]]; then
+  swift build --package-path "$ROOT" -c release --product protoc-gen-swift >/dev/null
+  if [[ -n "${PROTOC_GEN_SWIFT:-}" ]]; then
+    mkdir -p "$(dirname "$PLUGIN")"
+    cp "$ROOT/.build/release/protoc-gen-swift" "$PLUGIN"
+  fi
+fi
 
 rm -f "$OUT"/*.pb.swift
 mkdir -p "$OUT"

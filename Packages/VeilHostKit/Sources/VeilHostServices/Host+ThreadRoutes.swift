@@ -113,6 +113,13 @@ extension HostContext {
     func handleThreadSetLifecycle(_ request: VPThreadSetLifecycleRequest, _ call: CallContext) async throws -> VPEmpty {
         let target: ThreadID = try Self.id(request.threadID, "thread_id")
         let lifecycle = VPMap.lifecycle(request.lifecycle)
+        // Team deletion archives internally. The generic user route may only
+        // pin or restore a chat still owned by the team.
+        if let lifecycle, await processor.read({ $0.threads[target]?.chat != nil }) {
+            guard lifecycle == .active, try await team.chat(threadID: target) != nil else {
+                throw DomainError(VPErrorCode.invalidArgument, ["field": "lifecycle"])
+            }
+        }
         _ = try await submit(.setLifecycle(threadID: target, lifecycle: lifecycle,
                                            pinned: request.hasPinned ? request.pinned : nil), commandID: call.commandID, origin: .local)
         if lifecycle == .done || lifecycle == .archived,

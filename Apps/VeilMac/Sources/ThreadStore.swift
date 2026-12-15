@@ -291,7 +291,7 @@ final class ThreadStore {
         self.hostStartedAtMs = hostStartedAtMs
         task = Task { [threadID] in
             // A restarted host begins from a fresh snapshot without advancing the event cursor.
-            let resume = snapshotHostStart == hostStartedAtMs ? model.cursor : 0
+            let resume = failed == nil && snapshotHostStart == hostStartedAtMs ? model.cursor : 0
             let stream = client.subscribe(.threadSubscribe, VPThreadSubscribeRequest.with {
                 $0.threadID = threadID
                 $0.window = UInt32(min(500, max(40, model.order.count)))
@@ -299,7 +299,9 @@ final class ThreadStore {
             do {
                 for try await item in stream.items {
                     guard !Task.isCancelled else { break }
-                    let update = try VPThreadUpdate(serializedBytes: item.payload)
+                    guard let update = try? VPThreadUpdate(serializedBytes: item.payload), update.kind != nil else {
+                        throw VPClient.Failure.unexpectedFrame
+                    }
                     if case let .delta(delta) = update.kind, model.isTextStream(delta) {
                         model.apply(update, seq: item.seq)
                         if !delta.appends.isEmpty {
@@ -363,9 +365,10 @@ final class ThreadStore {
                         onChange?(model)
                     }
                 }
-            } catch let error as VPRemoteError {
-                if !Task.isCancelled { failed = error.error }
-            } catch {}
+                if !Task.isCancelled { failed = SubscriptionFailure.describe(nil, operation: VPOperation.threadSubscribe.rawValue) }
+            } catch {
+                if !Task.isCancelled { failed = SubscriptionFailure.describe(error, operation: VPOperation.threadSubscribe.rawValue) }
+            }
         }
     }
 

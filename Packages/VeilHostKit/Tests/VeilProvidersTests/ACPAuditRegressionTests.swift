@@ -242,3 +242,21 @@ import VeilProtocol
         #expect(agyEdit.fileChanges == [FileChangeRecord(path: "Sources/App.swift", kind: .modify)])
     }
 }
+
+extension ACPAuditRegressionTests {
+    @Test func readApprovalOnlyCarriesTypedScope() throws {
+        let id = ThreadID.make().rawValue
+        let call: JSONValue = ["title":"MCP Tool veil_thread_read", "rawInput":[
+            "ServerName":"veil", "ToolName":"veil_thread_read",
+            "Arguments":["thread_id":.string(id), "limit":3, "query":"PRIVATE_FILTER"]]]
+        let request = ACPMapping.request(native: "r", call: call, options: [], workspace: "/w")
+        let scope = try #require(request.threadReadScope)
+        #expect(scope.target?.rawValue == id && scope.limit == 3 && scope.queryHidden && !scope.incomplete)
+        #expect(!String(decoding: try JSONEncoder().encode(scope), as: UTF8.self).contains("PRIVATE_FILTER"))
+        let missing = ACPMapping.request(native: "r", call: ["title":"MCP Tool veil_thread_read"], options: [], workspace: "/w")
+        let unknown = try #require(missing.threadReadScope)
+        #expect(unknown.incomplete && unknown.target == nil)
+        #expect(ACPMapping.readScope(["args":["thread_id":.string(id), "limit":99]]).incomplete)
+        #expect(ACPMapping.readScope(["args":["thread_id":.string(id)], "rawInput":["thread_id":"unknown"]]).target == nil)
+    }
+}

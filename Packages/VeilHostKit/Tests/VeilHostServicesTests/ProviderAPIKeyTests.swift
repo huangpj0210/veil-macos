@@ -292,7 +292,7 @@ private final class StdinCLIAPIKeyMockDriver: ProviderDriver, @unchecked Sendabl
                 if let g = env["GEMINI_API_KEY"], !g.isEmpty {
                     result.append(ModelInfo(id: "google/gemini-test", displayName: "Gemini Test", isDefault: true, providerID: "google", providerName: "google"))
                 }
-                if let d = env["DEEPSEEK_API_KEY"], !d.isEmpty {
+                if let d = env["DEEPSEEK_API_KEY"], !d.isEmpty, d != "fixture-missing" {
                     result.append(ModelInfo(id: "deepseek/deepseek-test", displayName: "DeepSeek Test", providerID: "deepseek", providerName: "deepseek"))
                 }
                 return result
@@ -373,6 +373,18 @@ private final class StdinCLIAPIKeyMockDriver: ProviderDriver, @unchecked Sendabl
         #expect(afterGoogle.provider.state == .ready)
         #expect(afterGoogle.provider.authMode == .vendorCli)
         #expect(afterGoogle.provider.models.map(\.id) == ["google/gemini-test"])
+        #expect(try vault.get("\(primary.id)/GEMINI_API_KEY") == "gk-primary")
+
+        // A fresh list containing only Google cannot verify a second provider.
+        await #expect(throws: VPRemoteError(code: VPErrorCode.providerModelUnavailable, args: ["driver": "mpmock"])) {
+            let _: VPProviderUpdateResponse = try await client.call(.providerAPIKeyPut, VPProviderAPIKeyPutRequest.with {
+                $0.instanceID = primary.id
+                $0.apiKey = "fixture-missing"
+                $0.modelProvider = "deepseek"
+            })
+        }
+        let unchanged: VPProviderListResponse = try await client.call(.providerList)
+        #expect(unchanged.providers.first { $0.id == primary.id }?.models == afterGoogle.provider.models)
         #expect(try vault.get("\(primary.id)/GEMINI_API_KEY") == "gk-primary")
 
         // Delete Google key -> deletes vault entry, runs `auth logout google`, returns to notLoggedIn.

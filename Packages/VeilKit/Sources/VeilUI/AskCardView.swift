@@ -22,7 +22,6 @@ public struct AskCardView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var revealedSecrets: Set<String> = []
-    @State private var lastFailedDecision: VPDecision?
     @FocusState private var textInputFocused: Bool
 
     public init(
@@ -95,6 +94,8 @@ public struct AskCardView: View {
                     .foregroundStyle(VeilTheme.warning)
                     .background(VeilTheme.warning.opacity(0.14), in: Capsule())
             }
+            if draft.deliveryError { deliveryErrorBanner }
+            if draft.isSubmitting { ProgressView().controlSize(.small) }
             if let first = questions.first {
                 Text(verbatim: first.text)
                     .font(.system(size: 12))
@@ -181,13 +182,9 @@ public struct AskCardView: View {
     }
 
     private var deliveryErrorBanner: some View {
-        RequestDeliveryErrorBanner(isSubmitting: draft.isSubmitting) {
-            if let lastFailedDecision {
-                submitDecision(lastFailedDecision)
-            } else {
-                attemptSubmitAnswers()
-            }
-        }
+        // Never replay a cancelled note or retain a second copy of a secret answer.
+        RequestDeliveryErrorBanner(isSubmitting: draft.isSubmitting,
+                                   onRetry: draft.failedAnswer ? { attemptSubmitAnswers() } : nil)
     }
 
     private func validationBanner(step: Int) -> some View {
@@ -586,9 +583,15 @@ public struct AskCardView: View {
         }
     }
 
+    private func cancelDeclineNote() {
+        guard !draft.isSubmitting else { return }
+        draft.cancelDeclineNote()
+    }
+
     private var declineNoteBar: some View {
         HStack(spacing: 8) {
             TextField(VeilLabels.string("request.feedback.placeholder"), text: $draft.declineFeedback)
+                .onExitCommand { cancelDeclineNote() }
                 .textFieldStyle(.roundedBorder)
                 .focused($textInputFocused)
                 .onSubmit {
@@ -604,7 +607,7 @@ public struct AskCardView: View {
             .buttonStyle(SecondaryCapsuleStyle())
             .disabled(draft.isSubmitting || draft.declineFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-            Button { draft.writingNote = false } label: {
+            Button { cancelDeclineNote() } label: {
                 Text("request.decline.cancel_note", bundle: .module)
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
@@ -617,10 +620,7 @@ public struct AskCardView: View {
         let answered = draft.answeredCount(in: request)
         return RequestButtonLayout(spacing: 8) {
             Button {
-                submitDecision(.with {
-                    $0.kind = .cancel
-                    $0.feedback = draft.declineFeedback
-                })
+                submitDecision(.with { $0.kind = .cancel })
             } label: {
                 Text("decision.decline", bundle: .module)
             }
@@ -711,25 +711,18 @@ public struct AskCardView: View {
     }
 
     private func submitDecision(_ decision: VPDecision) {
-        guard !draft.isSubmitting else { return }
+        guard draft.beginSubmission() else { return }
         draft.validationQuestionID = nil
-        draft.deliveryError = false
-        lastFailedDecision = nil
-        draft.isSubmitting = true
         Task { @MainActor in
             let ok = await respond(decision)
-            draft.isSubmitting = false
-            if !ok {
-                lastFailedDecision = decision
-                draft.deliveryError = true
-            }
+            draft.finishSubmission(decision.kind, accepted: ok)
         }
     }
 
     private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
         if press.key == .escape {
             if draft.writingNote {
-                draft.writingNote = false
+                cancelDeclineNote()
                 return .handled
             }
             if !compact && !menuBar {

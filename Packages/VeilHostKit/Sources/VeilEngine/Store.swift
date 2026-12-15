@@ -123,6 +123,11 @@ public final class EngineStore: Sendable {
     /// Writes events, projections, the receipt and outbox changes in one
     /// transaction (§6.1 step 3).
     func commit(envelope: CommandEnvelope, decision: Decision) throws -> Committed {
+        try commit(envelope: envelope, decision: decision) { _, _ in () }.0
+    }
+
+    func commit<T>(envelope: CommandEnvelope, decision: Decision,
+                   alongside write: (Database, CommandReceipt) throws -> T) throws -> (Committed, T) {
         try pool.write { db in
             var stored: [StoredEvent] = []
             stored.reserveCapacity(decision.events.count)
@@ -158,7 +163,7 @@ public final class EngineStore: Sendable {
             if let completed = envelope.completesEffect {
                 try db.execute(sql: "DELETE FROM outbox WHERE id = ?", arguments: [completed.rawValue])
             }
-            return Committed(receipt: receipt, events: stored)
+            return (Committed(receipt: receipt, events: stored), try write(db, receipt))
         }
     }
 

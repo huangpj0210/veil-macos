@@ -14,11 +14,19 @@ public enum AttentionRules {
         case open
     }
 
+    public static func needsCommandDisclosure(_ command: String) -> Bool {
+        let text = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.utf8.count > 160 || text.contains(where: { $0.isNewline })
+    }
+
     /// High risk never gets a one-tap approval outside the full card (§5.2).
     public static func quickAction(for request: VPRuntimeRequest) -> QuickAction {
         switch request.kind {
         case .commandApproval, .fileChangeApproval, .permissionApproval, .mcpElicitation:
             guard request.risk == .low || request.risk == .medium else { return .open }
+            guard !needsCommandDisclosure(request.command),
+                  !request.command.unicodeScalars.contains(where: { $0.properties.generalCategory == .format })
+            else { return .open }
             return request.options.isEmpty || request.options.contains { $0.kind == .accept } ? .approve : .open
         case .question:
             guard request.questions.count == 1, let question = request.questions.first,

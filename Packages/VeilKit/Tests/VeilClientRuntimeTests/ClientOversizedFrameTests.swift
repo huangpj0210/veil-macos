@@ -109,3 +109,42 @@ import VeilTransport
         #expect(kf.flags == 1 && kf.ptsUs == 8000 && kf.payload == Data([0x80]))
     }
 }
+
+extension ClientOversizedFrameTests {
+    @Test func schemaMismatchKeepsItsCode() async throws {
+        let (endpoint, peer) = InMemoryTransport.pair()
+        let client = VPClient(transport: endpoint)
+        defer { client.close(); peer.close() }
+        let server = Task {
+            var frames = peer.inbound.makeAsyncIterator()
+            _ = try await frames.next()
+            peer.send(.with { $0.hello = .with { $0.version = VPProtocol.current; $0.schemaFingerprint = "other" } })
+        }
+        do {
+            _ = try await client.handshake(kind: .macApp, appVersion: "test")
+            Issue.record("accepted mismatched host")
+        } catch {
+            #expect(SubscriptionFailure.describe(error, operation: "hello").code == VPErrorCode.protocolUnsupportedVersion)
+        }
+        try await server.value
+    }
+
+    @MainActor @Test func teamFeedTerminationSurfacesAndDetachDoesNot() async throws {
+        let (endpoint, peer) = InMemoryTransport.pair()
+        let client = VPClient(transport: endpoint)
+        let team = TeamStore()
+        defer { team.detach(); client.close(); peer.close() }
+        let (stream, channel) = AsyncStream<VPVeilError>.makeStream()
+        team.attach(client) { channel.yield($0) }
+        var frames = peer.inbound.makeAsyncIterator()
+        _ = try await frames.next()
+        peer.close()
+        var failures = stream.makeAsyncIterator()
+        let first = await failures.next()
+        #expect(first?.code == VPErrorCode.connectionClosed)
+        team.attach(client) { _ in Issue.record("cancelled subscription reported an error") }
+        team.detach()
+        await Task.yield()
+        #expect(SubscriptionFailure.describe(nil, operation: "thread.subscribe").code == VPErrorCode.connectionClosed)
+    }
+}

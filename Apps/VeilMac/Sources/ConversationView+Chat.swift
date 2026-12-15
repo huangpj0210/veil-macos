@@ -65,14 +65,41 @@ extension ThreadPageContent {
         return result
     }
 
-    func chatPresentation(for row: TimelinePresentation.Row, prompts: [String: String]) -> ChatPresentation? {
+    /// Use stable metadata only. Reading row.value here would invalidate the entire
+    /// transcript for each streamed token.
+    func chatGroups(expandedTurns: Set<String>, separators: [String: ChatTimeGap], prompts: [String: String]) -> [String: ChatGrouping] {
+        guard chat != nil else { return [:] }
+        var messages: [(id: String, speaker: ChatGrouping.Speaker?, ms: Int64, separator: Bool)] = []
+        for row in store.timeline.rows {
+            let turn = store.turns[row.turnID]
+            let boundary = separators[row.id] != nil || store.timeline.turnFoldsByAnchor[row.id] != nil
+            if store.timeline.isRowHidden(row.id, expandedTurns: expandedTurns) {
+                if boundary { messages.append((row.id, nil, 0, true)) }
+                continue
+            }
+            switch row.unobservedValue {
+            case .user(let item):
+                let separate = turn?.cause.kind == .rule || item.text.hasPrefix("> ")
+                messages.append((row.id, separate ? nil : .user, item.createdAtMs, boundary))
+            case .assistant(let item):
+                let member = turn?.memberID ?? ""
+                let quoted = prompts[row.turnID] != nil && store.timeline.terminalAssistantItemIDs.contains(row.id)
+                messages.append((row.id, member.isEmpty || quoted ? nil : .member(member), item.createdAtMs, boundary))
+            default:
+                messages.append((row.id, nil, 0, true))
+            }
+        }
+        return ChatGrouping.groups(messages)
+    }
+
+    func chatPresentation(for row: TimelinePresentation.Row, prompts: [String: String], grouping: ChatGrouping) -> ChatPresentation? {
         guard let chat else { return nil }
         switch row.unobservedValue {
-        case .user: return ChatPresentation()
+        case .user: return ChatPresentation(grouping: grouping)
         case .assistant:
             let author = chat.author(memberID: store.turns[row.turnID]?.memberID ?? "")
             let prompt = store.timeline.terminalAssistantItemIDs.contains(row.id) ? prompts[row.turnID] : nil
-            return ChatPresentation(author: author, prompt: prompt, group: chat.isGroup)
+            return ChatPresentation(author: author, prompt: prompt, group: chat.isGroup, grouping: grouping)
         default: return nil
         }
     }
@@ -248,23 +275,7 @@ struct ChatTimeSeparator: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            if gap.gapMs == 0 {
-                Text(verbatim: label)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(VeilTheme.surface, in: Capsule())
-            } else {
-                Rectangle().fill(VeilTheme.separator).frame(height: 1)
-                Text(verbatim: label).fixedSize()
-                Rectangle().fill(VeilTheme.separator).frame(height: 1)
-            }
-        }
-        .font(.system(size: 12))
-        .foregroundStyle(VeilTheme.chatInk)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 2)
-        .accessibilityLabel(Text(verbatim: label))
+        ChatDateDivider(label: label, isDay: gap.gapMs == 0)
     }
 }
 

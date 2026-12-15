@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import os
 
 /// Serial command processing (§6.1, §6.3): dedupe by command id, load cold
@@ -40,11 +41,23 @@ public actor CommandProcessor {
     @discardableResult
     public func submit(_ envelope: CommandEnvelope) throws -> CommandReceipt {
         if let receipt = try store.receipt(for: envelope.id) { return receipt }
+        return try commit(envelope) { _, receipt in receipt }
+    }
+
+    /// Host-only projection writes share the engine transaction. Always use a
+    /// fresh internal envelope; external deduplication uses the host receipt.
+    package func submitAtomically<T: Sendable>(_ command: Command, origin: Origin,
+        alongside write: @Sendable (Database, CommandReceipt) throws -> T) throws -> T {
+        try commit(.init(id: .make(), origin: origin, issuedAt: Date(), command: command), alongside: write)
+    }
+
+    private func commit<T>(_ envelope: CommandEnvelope,
+                           alongside write: (Database, CommandReceipt) throws -> T) throws -> T {
         let references = envelope.command.references
         try store.hydrate(&state, turns: references.turns, requests: references.requests, items: references.items,
                           threadTurnsFrom: references.threadTurnsFrom)
         let decision = try Decider.decide(envelope, state: state)
-        let committed = try store.commit(envelope: envelope, decision: decision)
+        let (committed, result) = try store.commit(envelope: envelope, decision: decision, alongside: write)
         state = decision.state
         if !committed.events.isEmpty { bus.publish(CommitNotification(events: committed.events)) }
         effects?.enqueue(decision.outbox)
@@ -58,7 +71,7 @@ public actor CommandProcessor {
                 batchLimit: pruneBatchLimit
             )
         }
-        return committed.receipt
+        return result
     }
 
     /// Convenience for host-internal submitters.

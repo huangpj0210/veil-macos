@@ -76,6 +76,19 @@ struct ModelProvidersPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let status = setup.providerBanner(for: live) {
+                HStack(spacing: 10) {
+                    if status.phase.active { ProgressView().controlSize(.small) }
+                    status.title.font(.headline).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("login.details") {
+                        if let onShowOutput { onShowOutput() } else { showTerminalOutput = true }
+                    }
+                }
+                .padding(12)
+                .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+            }
+
             connectedSection
 
             if !subscriptionOptions.isEmpty {
@@ -364,7 +377,10 @@ struct ModelProvidersPanel: View {
         Task {
             defer { planningTarget = nil }
             guard let plan = await host.setupPlan(instance: live.id, loginTarget: target),
-                  plan.action == .login else { return }
+                  plan.action == .login else {
+                actionError = String(localized: "login.targetFailed \(live.loginTargetName(target))") + " · " + String(localized: "login.noPlan")
+                return
+            }
             onSignIn(live, target, plan)
         }
     }
@@ -450,7 +466,7 @@ struct ModelProviderKeySheet: View {
 
     @State private var apiKey = ""
     @State private var saving = false
-    @State private var errorText: String?
+    @State private var result: LoginProgress?
 
     private var live: VPProviderInstance { host.shell.providers[provider.id] ?? provider }
     private var trimmed: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -468,40 +484,46 @@ struct ModelProviderKeySheet: View {
                 }
             }
 
-            APIKeyFormFields(
-                envLabel: option.apiKeyEnvVar,
-                apiKey: $apiKey,
-                errorText: errorText,
-                onSubmit: save
-            )
+            if let phase = saving ? LoginProgress.verifying : result {
+                ProviderLoginStatus(name: option.displayName, phase: phase).title.font(.headline)
+            }
+            if result != .verified {
+                APIKeyFormFields(
+                    envLabel: option.apiKeyEnvVar,
+                    apiKey: $apiKey,
+                    errorText: result == .failed ? String(localized: "login.keyRecovery") : nil,
+                    onSubmit: save
+                )
+                .disabled(saving)
+            }
 
             HStack {
                 Spacer()
-                Button("setup.confirm.cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("agents.apikey.save") { save() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(saving || trimmed.isEmpty || host.connection != .connected)
+                if result == .verified {
+                    Button("agents.close") { dismiss() }.keyboardShortcut(.defaultAction)
+                } else {
+                    Button("setup.confirm.cancel", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction).disabled(saving)
+                    Button("agents.apikey.save") { save() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(saving || trimmed.isEmpty || host.connection != .connected)
+                }
             }
         }
         .padding(22)
         .frame(width: 460)
+        .interactiveDismissDisabled(saving)
     }
 
     private func save() {
         guard !saving, !trimmed.isEmpty else { return }
         saving = true
-        errorText = nil
+        result = nil
         Task {
             defer { saving = false }
-            do {
-                _ = try await host.setProviderAPIKey(instance: live.id, apiKey: trimmed, modelProvider: option.id)
-                dismiss()
-            } catch let error as VPRemoteError {
-                errorText = ErrorText.describe(error.error)
-            } catch {
-                errorText = VeilLabels.error(VPVeilError(code: VPErrorCode.connectionClosed))
-            }
+            let updated = try? await host.setProviderAPIKey(instance: live.id, apiKey: trimmed, modelProvider: option.id)
+            apiKey = ""
+            result = updated?.isReady == true && updated?.connectedModelProviders[option.id] != nil ? .verified : .failed
         }
     }
 }

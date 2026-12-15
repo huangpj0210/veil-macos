@@ -35,6 +35,7 @@ struct NewThreadPage: View {
     @State private var showPresets = false
     @State private var route: VPModelSelection?
     @State private var delivery: VPDelivery = .queue
+    @State private var attempt = FormAttempt<VPThreadCreateRequest>()
     @State private var working = false
     @State private var pendingModeChange: ModeChangeConfirmation?
     @State private var hasInitializedDefaults = false
@@ -408,7 +409,7 @@ struct NewThreadPage: View {
             return
         }
         working = true
-        let request = VPThreadCreateRequest.with {
+        var request = VPThreadCreateRequest.with {
             $0.projectID = projectID
             $0.workspaceMode = projectID.isEmpty ? .scratch : (worktree && project?.isGitRepo == true ? .worktree : .main)
             if $0.workspaceMode == .worktree, !baseBranch.isEmpty {
@@ -421,14 +422,16 @@ struct NewThreadPage: View {
             $0.selection = chosen
             $0.initialMessage = .with {
                 $0.text = text
-                $0.clientMessageID = UUID().uuidString
                 $0.attachments = files
                 $0.threadRefs = threadRefs.map(\.id)
             }
         }
+        let commandID = attempt.command(for: request)
+        request.initialMessage.clientMessageID = commandID
         Task {
             defer { working = false }
-            guard let id = await host.createThread(request) else { return }
+            guard let id = await host.createThread(request, commandID: commandID) else { return }
+            attempt.clear()
             lastProject = projectID
             lastInstance = chosen.instanceID
             lastWorktree = worktree

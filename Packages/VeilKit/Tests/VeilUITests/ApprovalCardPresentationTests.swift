@@ -204,3 +204,35 @@ import VeilProtocol
         #expect(ApprovalCardPresentation.reviewableCommand(hidden).contains("--force"))
     }
 }
+
+extension ApprovalCardPresentationTests {
+    @Test func readScopeRequiresStructuredPermissionMetadata() {
+        var request = VPRuntimeRequest.with { $0.kind = .permissionApproval; $0.reason = "MCP Tool veil_thread_read" }
+        #expect(ApprovalCardPresentation.threadReadScope(request) == nil)
+        request.threadReadScope.incomplete = true
+        #expect(ApprovalCardPresentation.threadReadScope(request)?.incomplete == true)
+        request.threadReadScope.incomplete = false
+        request.threadReadScope.targetThreadID = "target"
+        #expect(ApprovalCardPresentation.threadReadScope(request)?.targetThreadID == "target")
+        request.kind = .commandApproval
+        #expect(ApprovalCardPresentation.threadReadScope(request) == nil)
+        let long = String(repeating: "x", count: 161)
+        #expect(!ApprovalCardPresentation.compactChoiceEnabled(.with { $0.kind = .accept }, command: long, expanded: false))
+        #expect(ApprovalCardPresentation.compactChoiceEnabled(.with { $0.kind = .decline }, command: long, expanded: false))
+        #expect(ApprovalCardPresentation.needsCommandDisclosure("a\nb"))
+    }
+
+    @MainActor @Test func tableThresholdAndLongReopen() async {
+        for width in [0.0, 299, 300, 301] {
+            #expect(!TableBlockView.overflows(content: width, viewport: 300))
+        }
+        #expect(!TableBlockView.overflows(content: 700, viewport: 0))
+        #expect(TableBlockView.overflows(content: 301.5, viewport: 300))
+        let text = "### Title\n\n" + String(repeating: "**hello** ", count: 400)
+        let blocks = await MarkdownRenderWorker.renderBlocks(text)
+        #expect(MarkdownRenderingCache.shared.cachedBlocks(text) == blocks)
+        let inline = await MarkdownRenderWorker.renderInline(text, size: 13, links: true)
+        #expect(!String(inline.characters).contains("**hello**"))
+        #expect(MarkdownRenderingCache.shared.inline(text, size: 13, enableFileLinks: true) == inline)
+    }
+}

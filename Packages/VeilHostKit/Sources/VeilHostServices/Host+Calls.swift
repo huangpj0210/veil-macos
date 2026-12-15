@@ -257,13 +257,28 @@ extension HostContext {
     }
 
     /// Passive probing of every (or selected) agent instances; results update existing instance records.
-    func probe(only: InstanceID? = nil, driver: String? = nil, excluding: InstanceID? = nil) async throws {
-        _ = try await probeAndCheck(only: only, driver: driver, excluding: excluding, checkUpdates: false)
+    func probe(only: InstanceID? = nil, driver: String? = nil, excluding: InstanceID? = nil, startup: Bool = false) async throws {
+        _ = try await probeAndCheck(only: only, driver: driver, excluding: excluding, checkUpdates: false, startup: startup)
     }
 
-    func probeAndCheck(only: InstanceID?, driver: String? = nil, excluding: InstanceID? = nil, checkUpdates: Bool) async throws -> [String] {
+    func probeAndCheck(only: InstanceID?, driver: String? = nil, excluding: InstanceID? = nil, checkUpdates: Bool, startup: Bool = false) async throws -> [String] {
         let instances = await processor.read { Array($0.instances.values) }.filter {
             (only == nil || $0.id == only) && (driver == nil || $0.driver == driver) && (excluding == nil || $0.id != excluding)
+        }
+        // Never show a cached green check while revalidating a session-only login.
+        // Ordinary background scans remain passive and cannot undo a signed-out verdict.
+        let verifyLogin = startup || only != nil
+        if only != nil {
+            let checking = instances.compactMap { record -> InstanceRecord? in
+                guard record.state.isRunnable, drivers[record.driver]?.descriptor.requiresSessionForLogin == true else { return nil }
+                var pending = record
+                pending.state = .checking
+                pending.models = []
+                pending.slashCommands = []
+                pending.account = nil
+                return pending
+            }
+            if !checking.isEmpty { try await processor.submit(.updateInstances(checking)) }
         }
         let results = await withTaskGroup(of: (InstanceID, ProbeResult)?.self) { group in
             for record in instances {
@@ -287,17 +302,31 @@ extension HostContext {
                 guard let target = AgentReleases.Target(kind, path: result.executablePath),
                       result.version.flatMap(SemanticVersion.init) != nil,
                       result.state.isRunnable || result.state == .notLoggedIn || result.state == .versionTooLow,
-                      target.source.format != .appBundleJSON || AgentReleases.appVersion(result.executablePath) != nil
+                      target.source.bundleID.map({ AgentReleases.appVersion(result.executablePath, bundleID: $0) != nil }) ?? true
                 else { failures.insert(kind); continue }
                 targets.insert(target)
             }
             failures.formUnion(await releases.refresh(targets))
         }
         let freshMap = await processor.read { $0.instances }
+        var pending: [InstanceRecord] = []
         let updated: [InstanceRecord] = results.compactMap { id, probeResult in
             guard let current = freshMap[id] else { return nil }
             if current.state == .loggingIn || current.state == .installing { return nil }
             var merged = Self.applying(probeResult, to: current, entry: manifest.first { $0.driver == current.driver }, latest: releases.latest(current.driver, path: probeResult.executablePath))
+            if drivers[current.driver]?.descriptor.requiresSessionForLogin == true, merged.state.isRunnable {
+                if verifyLogin || current.state == .notInstalled || (current.state == .checking && current.checkedAt == nil) {
+                    guard current.environmentRevision == before[id]?.environmentRevision,
+                          current.checkedAt == before[id]?.checkedAt else { return nil }
+                    merged.models = []
+                    merged.slashCommands = []
+                    merged.account = nil
+                    pending.append(merged)
+                    merged.state = .checking
+                    return merged
+                }
+                if !current.state.isRunnable { return nil }
+            }
             // Never resurrect a stale catalog if a newer harvest or config changed models while probing.
             if probeResult.models.isEmpty, let latest = freshMap[id], !latest.models.isEmpty, merged.state.isRunnable {
                 merged.models = latest.models
@@ -310,6 +339,31 @@ extension HostContext {
         guard !updated.isEmpty else { return failures.sorted() }
         try await processor.submit(.updateInstances(updated))
         for record in updated { harvester.consider(updated: record, previous: freshMap[record.id] ?? before[record.id]) }
+        // Publish unrelated instances immediately. A slow session must not block their UI.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for candidate in pending {
+                group.addTask {
+                    guard !Task.isCancelled, !(await self.setup.isRunning(candidate.id)) else { return }
+                    let verified = await self.harvester.afterSetup(candidate)
+                    guard !Task.isCancelled, !(await self.setup.isRunning(candidate.id)),
+                          var current = await self.processor.read({ $0.instances[candidate.id] }),
+                          current.state == .checking, current.checkedAt == candidate.checkedAt,
+                          current.environmentRevision == candidate.environmentRevision else { return }
+                    current.state = verified.state
+                    current.error = verified.error
+                    if verified.state.isRunnable {
+                        current.models = verified.models
+                        current.slashCommands = verified.slashCommands
+                        if verified.models.isEmpty {
+                            current.state = .error
+                            current.error = DomainError(VPErrorCode.providerModelUnavailable, ["driver": current.driver])
+                        }
+                    }
+                    try await self.processor.submit(.updateInstances([current]))
+                }
+            }
+            try await group.waitForAll()
+        }
         return failures.sorted()
     }
 }

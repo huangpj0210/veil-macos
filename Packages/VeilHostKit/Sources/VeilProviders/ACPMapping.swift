@@ -453,6 +453,36 @@ enum ACPMapping {
         return ["outcome": ["outcome": "selected", "optionId": chosen]]
     }
 
+    /// Project only typed fields from the permission frame. A title, an
+    /// earlier tool update, or an empty wrapper cannot establish a target.
+    static func readScope(_ call: JSONValue) -> ThreadReadScope {
+        var scope = ThreadReadScope()
+        let inputs = [call["rawInput"], call["args"]].compactMap { $0 }
+        guard inputs.count == 1, var fields = inputs.first?.object else { return scope }
+        if let server = fields.removeValue(forKey: "ServerName"), server.string != "veil" { return scope }
+        if let name = fields.removeValue(forKey: "ToolName"), name.string != "veil_thread_read" { return scope }
+        let wrappers = ["Arguments", "arguments", "ToolArguments"].filter { fields[$0] != nil }
+        if let wrapper = wrappers.first {
+            guard fields.count == 1, let inner = fields[wrapper]?.object else { return scope }
+            fields = inner
+        }
+        guard let raw = fields["thread_id"]?.string, let target = ThreadID(validating: raw) else { return scope }
+        scope.target = target
+        scope.incomplete = !Set(fields.keys).isSubset(of: ["thread_id", "after_ordinal", "before_ordinal", "limit", "query"])
+        scope.queryHidden = fields["query"] != nil
+        if scope.queryHidden && fields["query"]?.string == nil { scope.incomplete = true }
+        for (key, range, path) in [
+            ("after_ordinal", Int64(0)...Int64.max, \ThreadReadScope.afterOrdinal),
+            ("before_ordinal", Int64(1)...Int64.max, \ThreadReadScope.beforeOrdinal),
+            ("limit", Int64(1)...40, \ThreadReadScope.limit)
+        ] {
+            guard let value = fields[key] else { continue }
+            guard let number = value.int, range.contains(number) else { scope.incomplete = true; continue }
+            scope[keyPath: path] = number
+        }
+        return scope
+    }
+
     static func request(native: String, call: JSONValue, options: [JSONValue], workspace: String) -> AgentRequest {
         let decisions = options.compactMap { option -> DecisionOption? in
             guard let id = option["optionId"]?.string else { return nil }
@@ -474,7 +504,13 @@ enum ACPMapping {
             return DecisionOption(id: id, kind: kind, label: label)
         }
         let item = call["toolCallId"]?.string
-        if mcpToolTarget(call) != nil {
+        if let mcp = mcpToolTarget(call) {
+            if mcp.tool == "veil_thread_read", mcp.server == "veil" {
+                var request = AgentRequest(nativeID: native, kind: .permissionApproval, nativeItemID: item,
+                                           reason: "MCP Tool veil_thread_read", options: decisions)
+                request.threadReadScope = readScope(call)
+                return request
+            }
             return AgentRequest(nativeID: native, kind: .permissionApproval, nativeItemID: item, reason: call["title"]?.string, options: decisions)
         }
         switch call["kind"]?.string {
@@ -525,7 +561,8 @@ enum ACPMapping {
                     return AgentItem(nativeID: id, kind: .webSearch, status: status, text: search.query)
                 }
             }
-            let argumentsSummary = input.flatMap { ProviderMapping.compactJSON($0) }
+            // Do not echo search text through the parallel tool timeline.
+            let argumentsSummary = mcpTarget?.tool == "veil_thread_read" ? nil : input.flatMap { ProviderMapping.compactJSON($0) }
             let outputText: String?
             if status == .inProgress {
                 // Agents such as kimi stream raw input fragments in `content` while in progress.

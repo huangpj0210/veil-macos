@@ -50,6 +50,17 @@ private struct ContextTip: Tip {
     var options: [any TipOption] { MaxDisplayCount(1) }
 }
 
+/// Keep the request dock directly clickable. A transient popover can consume
+/// the click intended for the underlying decision button.
+struct ApprovalGuide: View {
+    @AppStorage("guide.hidden") private var hidden = false
+    @AppStorage("guide.revision") private var revision = 0
+
+    var body: some View {
+        if !hidden { TipView(ContextTip(topic: .approval, revision: revision)) }
+    }
+}
+
 private struct GuideModifier: ViewModifier {
     let topic: GuideTopic?
     @AppStorage("guide.hidden") private var hidden = false

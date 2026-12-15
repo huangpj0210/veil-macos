@@ -20,11 +20,11 @@ public struct BrowserHandoffCardView: View {
 
     @State private var writingSkipNote = false
     @State private var skipNote = ""
-    @State private var isSubmitting = false
-    @State private var deliveryError = false
+    private let draft: RequestDraftState
 
     public init(
         request: VPRuntimeRequest,
+        draft: RequestDraftState = RequestDraftState(),
         compact: Bool = false,
         queueIndex: Int? = nil,
         queueCount: Int = 1,
@@ -33,6 +33,7 @@ public struct BrowserHandoffCardView: View {
         respond: @escaping (VPDecision) async -> Bool
     ) {
         self.request = request
+        self.draft = draft
         self.compact = compact
         self.queueIndex = queueIndex
         self.queueCount = queueCount
@@ -82,7 +83,8 @@ public struct BrowserHandoffCardView: View {
                     .foregroundStyle(VeilTheme.secondaryText)
                     .lineLimit(2)
             }
-            if deliveryError {
+            if draft.isSubmitting { ProgressView().controlSize(.small) }
+            if draft.deliveryError {
                 Text("request.delivery_error.message", bundle: .module)
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.danger)
@@ -98,7 +100,7 @@ public struct BrowserHandoffCardView: View {
                     Text("request.handoff.action.skip", bundle: .module)
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
             }
         }
         .padding(12)
@@ -111,7 +113,8 @@ public struct BrowserHandoffCardView: View {
     private var fullCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerBar
-            if deliveryError {
+            if draft.isSubmitting { ProgressView().controlSize(.small) }
+            if draft.deliveryError {
                 Text("request.delivery_error.message", bundle: .module)
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.danger)
@@ -212,7 +215,7 @@ public struct BrowserHandoffCardView: View {
                 Text("request.handoff.action.skip_confirm", bundle: .module)
             }
             .buttonStyle(SecondaryCapsuleStyle())
-            .disabled(isSubmitting)
+            .disabled(draft.isSubmitting)
             Button {
                 writingSkipNote = false
                 skipNote = ""
@@ -222,7 +225,7 @@ public struct BrowserHandoffCardView: View {
             .buttonStyle(.plain)
             .font(.system(size: 12))
             .foregroundStyle(VeilTheme.secondaryText)
-            .disabled(isSubmitting)
+            .disabled(draft.isSubmitting)
         }
     }
 
@@ -237,13 +240,13 @@ public struct BrowserHandoffCardView: View {
                     }
                 }
                 .buttonStyle(PrimaryCapsuleStyle())
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
 
                 Button { submitDone() } label: {
                     Text("request.handoff.action.hand_back", bundle: .module)
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
             } else {
                 Button { submitDone() } label: {
                     Label {
@@ -253,13 +256,13 @@ public struct BrowserHandoffCardView: View {
                     }
                 }
                 .buttonStyle(PrimaryCapsuleStyle())
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
 
                 Button { submitSkip(feedback: "") } label: {
                     Text("request.handoff.action.skip", bundle: .module)
                 }
                 .buttonStyle(SecondaryCapsuleStyle())
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
             }
 
             if !writingSkipNote {
@@ -269,7 +272,7 @@ public struct BrowserHandoffCardView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(VeilTheme.secondaryText)
-                .disabled(isSubmitting)
+                .disabled(draft.isSubmitting)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -297,13 +300,10 @@ public struct BrowserHandoffCardView: View {
     }
 
     private func submit(_ decision: VPDecision) {
-        guard !isSubmitting else { return }
-        isSubmitting = true
-        deliveryError = false
+        guard draft.beginSubmission() else { return }
         Task { @MainActor in
             let ok = await respond(decision)
-            isSubmitting = false
-            if !ok { deliveryError = true }
+            draft.finishSubmission(decision.kind, accepted: ok)
         }
     }
 }

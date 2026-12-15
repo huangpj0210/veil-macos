@@ -223,7 +223,20 @@ public enum InstallOwnership: Equatable, Sendable {
 /// Fixed public metadata sources. No command, download URL or credential is
 /// supplied by a feed or selected by a client.
 public struct ReleaseSource: Hashable, Sendable {
-    public enum Format: Hashable, Sendable { case json, text, appBundleJSON, formula, cask }
+    public enum Format: Hashable, Sendable {
+        case json, text, formula, cask
+        case appBundleYAML(bundleID: String, fallbackCask: String)
+    }
+    public var bundleID: String? {
+        guard case let .appBundleYAML(id, _) = format else { return nil }
+        return id
+    }
+
+    #if arch(arm64)
+    private static let macPlatform = "darwin-aarch64"
+    #else
+    private static let macPlatform = "darwin-x86_64"
+    #endif
     public let endpoint: String
     public let format: Format
 
@@ -235,7 +248,9 @@ public struct ReleaseSource: Hashable, Sendable {
         "antigravity": ReleaseSource(endpoint: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json", format: .json),
         "kiro": ReleaseSource(endpoint: "https://prod.download.cli.kiro.dev/stable/latest/manifest.json", format: .json),
         "devin": ReleaseSource(endpoint: "https://static.devin.ai/cli/current/manifest.json", format: .json),
-        "zcode": ReleaseSource(endpoint: "https://formulae.brew.sh/api/cask/zcode.json", format: .appBundleJSON),
+        "zcode": ReleaseSource(
+            endpoint: "https://zcode.z.ai/api/v1/releases/electron/manifest?platform=\(macPlatform)&channel=1",
+            format: .appBundleYAML(bundleID: "dev.zcode.app", fallbackCask: "https://formulae.brew.sh/api/cask/zcode.json")),
         "grok": ReleaseSource(endpoint: "https://x.ai/cli/stable", format: .text),
         "kimi": ReleaseSource(endpoint: "https://cdn.kimi.com/kimi-code/latest", format: .text),
     ]
@@ -243,7 +258,7 @@ public struct ReleaseSource: Hashable, Sendable {
     /// Only use built-in package identifiers for public lookups, even when an
     /// online signed manifest has changed the commands for a setup plan.
     public static func resolve(_ driver: String, ownership: InstallOwnership?) -> ReleaseSource? {
-        guard let fallback = sources[driver], fallback.format != .appBundleJSON,
+        guard let fallback = sources[driver], fallback.bundleID == nil,
               let entry = ProviderManifest.entry(for: driver) else { return sources[driver] }
         switch ownership {
         case .homebrew:

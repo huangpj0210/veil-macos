@@ -148,9 +148,9 @@ struct MainView: View {
         case let .library(section):
             AgentLibraryPage(section: section).id(section)
         case let .chats(chatID):
-            if host.isConnected { ChatsPage(chatID: chatID) }
+            ChatsPage(chatID: chatID)
         case .members:
-            if host.isConnected { MembersPage() }
+            MembersPage()
         }
     }
 
@@ -365,13 +365,15 @@ struct HostUnavailableView: View {
     var body: some View {
         ZStack {
             Rectangle().fill(VeilTheme.background)
-            if host.connection == .connecting {
+            if host.connection == .connecting && host.connectionError == nil {
                 ProgressView("host.connecting")
             } else {
                 ContentUnavailableView {
                     Label("host.unreachable.title", systemImage: "bolt.horizontal.circle")
                 } description: {
-                    Text("host.unreachable.message")
+                    if let failure = host.connectionError {
+                        Text(verbatim: ErrorText.describe(failure))
+                    } else { Text("host.unreachable.message") }
                     if let registrationError { Text(verbatim: registrationError).foregroundStyle(VeilTheme.danger) }
                 } actions: {
                     Button("host.retry") { host.retryNow() }

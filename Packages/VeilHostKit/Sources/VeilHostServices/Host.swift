@@ -116,7 +116,7 @@ final class HostContext: Sendable {
 
     init(processor: CommandProcessor, store: EngineStore, drivers: DriverRegistry, environment: EnvironmentBox, hostID: String, appVersion: String,
          dataDirectory: String, observer: any ProcessObserver, library: AgentLibrary, manifest: [ManifestEntry] = ProviderManifest.builtIn,
-         loginPollInterval: Duration = .seconds(3), browser: BrowserService? = nil, mcp: HostMCPServer? = nil,
+         loginPollInterval: Duration = .seconds(3), loginTimeout: Duration = .seconds(600), browser: BrowserService? = nil, mcp: HostMCPServer? = nil,
          inboundMCP: InboundMCPService? = nil, mcpBridgeExecutable: String? = nil,
          taskBoard: TaskBoard, shareInbox: ShareInbox, executionWindows: ExecutionWindowCoordinator,
          waitManager: WaitManager, secretService: OneShotSecretService, scheduledTasks: ScheduledTaskService, team: TeamService,
@@ -189,7 +189,7 @@ final class HostContext: Sendable {
                 let revision = try await library.invalidate(id)
                 try await processor.submit(.environmentRevisions([id: revision]))
             },
-            probe: { id, commit in
+            probe: { id, commit, loginTarget in
                 guard let record = await processor.read({ $0.instances[id] }), let driver = drivers[record.driver] else { return nil }
                 let result = await Self.isolatedProbe(driver, record, library, observer: observer)
                 if !commit && !driver.descriptor.supportsPassiveLoginCheck && result.state.isRunnable {
@@ -200,9 +200,36 @@ final class HostContext: Sendable {
                 if commit {
                     var updated = Self.applying(result, to: record, entry: manifestBox.withLock { $0.first { $0.driver == record.driver } }, latest: releases.latest(record.driver, path: result.executablePath))
                     let hasAccountRoutes = !updated.capabilities.accountLoginTargets.isEmpty
-                    if hasAccountRoutes { updated = await harvester.afterSetup(updated) }
-                    _ = try? await processor.submit(.updateInstances([updated]))
-                    if !hasAccountRoutes { harvester.consider(updated: updated, previous: record) }
+                    // A version probe alone cannot authenticate an ACP session.
+                    let needsSession = !driver.descriptor.supportsPassiveLoginCheck && driver.descriptor.supportsCatalogHarvest
+                    let harvest = hasAccountRoutes || driver.descriptor.requiresSessionForLogin || (needsSession && loginTarget != nil)
+                    if let loginTarget, driver.descriptor.additiveLogin {
+                        if let verified = await Self.verifyProvider(loginTarget, previous: record, candidate: updated,
+                                                                   probe: result, harvester: harvester) {
+                            updated = verified
+                        } else {
+                            // Leave an already connected instance untouched on a failed addition.
+                            if record.state.isRunnable { return .notLoggedIn }
+                            updated.models = []
+                            if updated.state.isRunnable {
+                                updated.state = .notLoggedIn
+                                updated.error = DomainError(VPErrorCode.providerNotLoggedIn)
+                            }
+                        }
+                    } else if harvest {
+                        updated = await harvester.afterSetup(updated)
+                    }
+                    if loginTarget != nil && needsSession && updated.state.isRunnable && updated.models.isEmpty {
+                        updated.state = .notLoggedIn
+                        updated.error = DomainError(VPErrorCode.providerNotLoggedIn)
+                    }
+                    if loginTarget != nil, let error = updated.error {
+                        updated.error = DomainError(error.code, ["driver": record.driver])
+                    }
+                    do { try await processor.submit(.updateInstances([updated])) } catch { return nil }
+                    if !harvest { harvester.consider(updated: updated, previous: record) }
+                    if let loginTarget, !loginTarget.isEmpty, updated.capabilities.loginTargetKind == .accountPlan,
+                       !updated.models.contains(where: { $0.promptLoginTarget == loginTarget }) { return .notLoggedIn }
                     if updated.version != record.version || updated.executablePath != record.executablePath {
                         siblingBox.withLock { $0 }?(record.driver, id)
                     }
@@ -215,7 +242,7 @@ final class HostContext: Sendable {
                 record.state = state
                 _ = try? await processor.submit(.updateInstances([record]))
             },
-            observer: observer, loginPollInterval: loginPollInterval))
+            observer: observer, loginTimeout: loginTimeout, loginPollInterval: loginPollInterval))
         siblingBox.withLock { $0 = { [weak self] driver, excluding in
             Task { _ = try? await self?.probe(driver: driver, excluding: excluding) }
         } }
@@ -253,12 +280,12 @@ final class HostContext: Sendable {
         next.checkedAt = Date()
         next.availableVersion = nil
         next.availableVersionChecked = nil
-        let updatesBundle = ReleaseSource.sources[record.driver]?.format == .appBundleJSON
-        next.installedAppVersion = updatesBundle ? AgentReleases.appVersion(result.executablePath)?.description : nil
+        let bundleID = ReleaseSource.sources[record.driver]?.bundleID
+        next.installedAppVersion = bundleID.flatMap { AgentReleases.appVersion(result.executablePath, bundleID: $0)?.description }
         if let entry, result.state.isRunnable || result.state == .notLoggedIn || result.state == .versionTooLow,
            let versionText = result.version, let version = SemanticVersion(versionText) {
             let verdict = VersionPolicy.assess(version, entry: entry)
-            if updatesBundle {
+            if bundleID != nil {
                 if let latest, let installed = next.installedAppVersion.flatMap(SemanticVersion.init), installed < latest {
                     next.availableVersion = latest.description
                 }
@@ -308,6 +335,25 @@ final class HostContext: Sendable {
 
     static func encode(_ message: any Message) throws -> [UInt8] { try message.serializedBytes() }
 
+    /// A cached catalog is useful for display but never evidence for this attempt.
+    static func verifyProvider(_ target: String, previous: InstanceRecord, candidate: InstanceRecord,
+                               probe: ProbeResult, harvester: CatalogHarvester) async -> InstanceRecord? {
+        guard !target.isEmpty, candidate.state.isRunnable else { return nil }
+        var fresh = candidate
+        fresh.models = probe.models
+        fresh = await harvester.afterSetup(fresh)
+        guard fresh.state.isRunnable, fresh.models.contains(where: { $0.providerID == target }) else { return nil }
+        let other = previous.models.filter { $0.providerID != target }
+        let preserveDefault = other.contains(where: \.isDefault)
+        var added = fresh.models.filter { $0.providerID == target }
+        if preserveDefault {
+            for index in added.indices { added[index].isDefault = false }
+        }
+        fresh.models = other + added
+        if fresh.slashCommands.isEmpty { fresh.slashCommands = previous.slashCommands }
+        return fresh
+    }
+
     static func isolatedProbe(_ driver: any ProviderDriver, _ record: InstanceRecord, _ library: AgentLibrary,
                               observer: (any ProcessObserver)? = nil) async -> ProbeResult {
         do {
@@ -339,6 +385,7 @@ public final class VeilHost: Sendable {
         public var probeOnStart: Bool
         public var traceProtocol: Bool
         /// How often a running login is checked with the passive probe.
+        public var loginTimeout: Duration = .seconds(600)
         public var loginPollInterval: Duration = .seconds(3)
         /// The agent manifest (§7.8); tests substitute their own.
         public var manifest: [ManifestEntry] = ProviderManifest.builtIn
@@ -527,7 +574,16 @@ public final class VeilHost: Sendable {
                     ?? existingForDriver.first!
                 for var record in existingForDriver {
                     let shouldBeDefault = record.id == chosenDefault.id
-                    if record.isDefault != shouldBeDefault || record.capabilities.isSynthetic != synthetic {
+                    // Invalidate stale readiness before the first shell snapshot or scheduling pass.
+                    let recheck = configuration.probeOnStart && record.state.isRunnable
+                        && drivers[kind]?.descriptor.requiresSessionForLogin == true
+                    if recheck {
+                        record.state = .checking
+                        record.models = []
+                        record.slashCommands = []
+                        record.account = nil
+                    }
+                    if recheck || record.isDefault != shouldBeDefault || record.capabilities.isSynthetic != synthetic {
                         record.isDefault = shouldBeDefault
                         record.capabilities.isSynthetic = synthetic
                         initial.append(record)
@@ -650,7 +706,7 @@ public final class VeilHost: Sendable {
         }
         let context = HostContext(processor: processor, store: store, drivers: drivers, environment: environment, hostID: hostID,
                                   appVersion: configuration.appVersion, dataDirectory: configuration.dataDirectory, observer: ledger, library: library,
-                                  manifest: activeManifest, loginPollInterval: configuration.loginPollInterval, browser: browser, mcp: mcp,
+                                  manifest: activeManifest, loginPollInterval: configuration.loginPollInterval, loginTimeout: configuration.loginTimeout, browser: browser, mcp: mcp,
                                   inboundMCP: inboundMCP, mcpBridgeExecutable: bridgePath,
                                   taskBoard: taskBoard, shareInbox: shareInbox, executionWindows: executionWindows,
                                   waitManager: waitManager, secretService: secretService, scheduledTasks: scheduledTasks, team: team,
@@ -820,7 +876,7 @@ public final class VeilHost: Sendable {
         }
         host.backgroundTasks.withLock { $0.append(reapTask) }
         if configuration.probeOnStart {
-            let probeTask = Task.detached { _ = try? await context.probe() }
+            let probeTask = Task.detached { _ = try? await context.probe(startup: true) }
             host.backgroundTasks.withLock { $0.append(probeTask) }
         }
         return host

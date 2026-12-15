@@ -531,6 +531,17 @@ message RuntimeRequest {
   int64 created_at_ms = 16;
   // Non-localized source identifier (e.g., MCP server name or subagent title).
   string source_label = 17;
+  // Display only. Never grants access or carries free-form MCP input.
+  ThreadReadScope thread_read_scope = 18;
+}
+
+message ThreadReadScope {
+  string target_thread_id = 1;
+  optional int64 after_ordinal = 2;
+  optional int64 before_ordinal = 3;
+  optional int64 limit = 4;
+  bool query_hidden = 5;
+  bool incomplete = 6;
 }
 
 enum ProviderSetupState {

@@ -5,6 +5,18 @@ import VeilProtocol
 /// client: pure functions over the team snapshot and the thread summaries.
 /// Presentation lives in the apps.
 public enum TeamPlan {
+    /// The host can publish the new member before the create call returns its ID.
+    /// Do not validate the frozen form against its own successful write.
+    public static func memberNameTaken(_ name: String, editing id: String, members: [VPTeamMember], submitting: Bool) -> Bool {
+        guard !submitting else { return false }
+        let key = VPTeamMember.nameKey(name)
+        return members.contains { $0.id != id && VPTeamMember.nameKey($0.name) == key }
+    }
+
+    public static func groupRecipient(message: String, members: [VPTeamMember], leadID: String) -> VPTeamMember? {
+        mentioned(in: message, among: members) ?? members.first { $0.id == leadID }
+    }
+
     /// A thread that is a team conversation. It is shown on the chats page and
     /// kept out of the thread sidebar and the board; notifications still count it.
     public static func isChat(_ thread: VPThreadSummary) -> Bool {
@@ -14,6 +26,13 @@ public enum TeamPlan {
     /// The threads of the thread sidebar and the board.
     public static func ordinary(_ threads: [VPThreadSummary]) -> [VPThreadSummary] {
         threads.filter { !isChat($0) }
+    }
+
+    /// A removed or reparented task must not displace another chat's inspector.
+    public static func visibleTask(_ id: String?, chatID: String, threads: [String: VPThreadSummary]) -> String? {
+        guard let id, let thread = threads[id], thread.parentThreadID == chatID,
+              taskColumn(of: thread) != nil else { return nil }
+        return id
     }
 
     public enum Presence: Sendable, Equatable {
@@ -106,6 +125,23 @@ public enum TeamPlan {
 
     /// Whether a member answered since the user last looked at the chat. A
     /// turn still running is not news yet: it becomes news when it ends.
+    /// A group responder or fallback may use a different account from the
+    /// thread default. Only route a login to one unambiguous recovery target.
+    public static func setupTarget(_ error: VPVeilError) -> String? {
+        let ids = Set(error.recovery.compactMap { action -> String? in
+            if case let .runSetup(setup) = action.kind { return setup.instanceID }
+            return nil
+        })
+        guard ids.count == 1, let id = ids.first, !id.isEmpty else { return nil }
+        return id
+    }
+
+    public static func seenCompletion(_ thread: VPThreadSummary, atBottom: Bool, focused: Bool, live: Bool) -> Int64? {
+        guard live, focused, atBottom, isChat(thread), thread.turnCompletedAtMs > 0,
+              presence(of: thread) != .working else { return nil }
+        return thread.turnCompletedAtMs
+    }
+
     public static func hasUnread(_ thread: VPThreadSummary, lastSeenAtMs: Int64) -> Bool {
         thread.turnCompletedAtMs > lastSeenAtMs
     }

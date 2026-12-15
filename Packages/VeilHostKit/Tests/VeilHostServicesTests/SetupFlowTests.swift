@@ -34,7 +34,7 @@ private struct SetupFixture {
 
     /// The "installer" announces itself and drops the installed marker; the
     /// "login" prints a link, waits for Enter, then drops the logged-in marker.
-    func start(login: String?, recommendedVersion: String? = nil, installer: String? = nil) async throws -> VeilHost {
+    func start(login: String?, recommendedVersion: String? = nil, installer: String? = nil, timeout: Duration = .seconds(600)) async throws -> VeilHost {
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let script = "\(directory)/login.sh"
         if let login {
@@ -48,6 +48,7 @@ private struct SetupFixture {
                                                    scratchRoot: "\(directory)/s", drivers: [MarkerDriver(directory: directory)],
                                                    resolveLoginShell: false, appVersion: "test", probeOnStart: false)
         configuration.manifest = [entry]
+        configuration.loginTimeout = timeout
         configuration.loginPollInterval = .milliseconds(100)
         let host = try await VeilHost.start(configuration)
         try await host.probeProviders()
@@ -63,7 +64,7 @@ private struct SetupFixture {
 
 /// Follows setup progress until `done` holds; returns the last flow and all output.
 private func follow(_ client: VPClient, _ instance: String, timeout: Duration = .seconds(15),
-                    onOutput: @escaping @Sendable (String) async throws -> Void = { _ in },
+                    onUpdate: @escaping @Sendable (VPProviderSetupUpdate) async throws -> Void = { _ in },
                     until done: @escaping @Sendable (VPSetupFlow) -> Bool) async throws -> (VPSetupFlow, String) {
     let stream = client.subscribe(.providerSetupSubscribe, VPProviderSetupSubscribeRequest.with { $0.instanceID = instance })
     return try await withThrowingTaskGroup(of: (VPSetupFlow, String)?.self) { group in
@@ -73,7 +74,7 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
                 let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
                 let text = String(decoding: update.output, as: UTF8.self)
                 output = update.reset ? text : output + text
-                if !text.isEmpty { try await onOutput(output) }
+                try await onUpdate(update)
                 if done(update.flow) { return (update.flow, output) }
             }
             return nil
@@ -190,6 +191,63 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
         }
     }
 
+    @Test func loginEchoNeverEntersLiveOrReplayOutput() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: """
+        printf 'Paste authorization code: '
+        read line
+        echo "$line"
+        test "$line" = 'SYNTHETIC_ONLY' || exit 2
+        touch \(fixture.directory)/logged-in
+        """)
+        defer { Task { await host.shutdown() } }
+        try "".write(toFile: "\(fixture.directory)/installed", atomically: true, encoding: .utf8)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        defer { client.close() }
+        let id = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first?.id)
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
+            $0.instanceID = id; $0.action = .login
+        })
+        let (flow, _) = try await follow(client, id, onUpdate: { update in
+            #expect(update.output.isEmpty)
+            #expect(!String(describing: update).contains("SYNTHETIC_ONLY"))
+            if update.login.kind == .secret {
+                for key in ["stale", update.flow.promptID] {
+                    let _: VPEmpty = try await client.call(.providerSetupInput, VPProviderSetupInputRequest.with {
+                        $0.instanceID = id
+                        $0.promptID = key
+                        $0.data = Data((key == "stale" ? "STALE\r" : "SYNTHETIC_ONLY\r").utf8)
+                    })
+                }
+            }
+        }, until: { [.failed, .succeeded].contains($0.phase) })
+        #expect(flow.phase == .succeeded)
+        let (_, replay) = try await follow(client, id, onUpdate: { update in
+            #expect(!update.hasLogin)
+        }, until: { _ in true })
+        #expect(replay.isEmpty)
+    }
+
+    @Test func timeoutReleasesPromptAndAllowsReplanning() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "echo 'Device code: FAKE-0000'; read line", timeout: .milliseconds(450))
+        defer { Task { await host.shutdown() } }
+        try "".write(toFile: "\(fixture.directory)/installed", atomically: true, encoding: .utf8)
+        try await host.probeProviders()
+        let client = try await fixture.client()
+        defer { client.close() }
+        let id = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first?.id)
+        let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
+            $0.instanceID = id; $0.action = .login
+        })
+        let (flow, output) = try await follow(client, id, until: { $0.phase == .failed })
+        #expect(flow.loginTimedOut && !flow.acceptsInput && flow.promptID.isEmpty)
+        #expect(output.isEmpty)
+        let retry: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with { $0.instanceID = id })
+        #expect(retry.plan.action == .login)
+    }
+
     @Test func signedOutUpdatePlanDoesNotReplaceLogin() async throws {
         let fixture = SetupFixture()
         let host = try await fixture.start(login: "exit 0", recommendedVersion: "2.0.0")
@@ -291,11 +349,12 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
             let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .update })
         }
         let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with { $0.instanceID = instance.id; $0.action = .install })
-        let (flow, output) = try await follow(client, instance.id, onOutput: { output in
+        let (flow, output) = try await follow(client, instance.id, onUpdate: { update in
             // The user presses Enter in the visible terminal.
-            if output.contains("press Enter") {
+            if update.login.kind == .enter && !update.flow.promptID.isEmpty {
                 let _: VPEmpty = try await client.call(.providerSetupInput, VPProviderSetupInputRequest.with {
                     $0.instanceID = instance.id
+                    $0.promptID = update.flow.promptID
                     $0.data = Data("\r".utf8)
                 })
             }
@@ -303,7 +362,7 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
         #expect(flow.phase == .succeeded)
         #expect(flow.steps == 2 && flow.step == 2)
         #expect(output.contains("Installing fake"))
-        #expect(output.contains("https://example.com/device"))
+        #expect(!output.contains("https://example.com/device"))
 
         let after: VPProviderListResponse = try await client.call(.providerList)
         #expect(after.providers.first { $0.id == instance.id }?.state == .ready)
@@ -514,7 +573,8 @@ private struct VersionedDriver: ProviderDriver {
         client.close()
     }
 
-    @Test func additiveLoginKeepsRunnableStateAndWaitsForExitWithoutPollingKill() async throws {
+    @Test(arguments: ["openai-codex", "openai"], ["match", "other", "empty", "error"])
+    func additiveLoginKeepsRunnableStateAndWaitsForExitWithoutPollingKill(target: String, outcome: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("veil-additive-\(UUID().uuidString.prefix(8))").path
         let socket = "/tmp/veil-additive-\(UUID().uuidString.prefix(8)).sock"
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -523,20 +583,32 @@ private struct VersionedDriver: ProviderDriver {
         #!/bin/sh
         echo "Sign in at https://example.com/auth"
         IFS= read -r line
+        touch "\(directory)/finished"
         echo "done:$line"
         """.write(toFile: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
 
         struct AdditiveDriver: ProviderDriver {
             let kind = "additive"
+            let target: String
+            let outcome: String
+            let marker: String
             var descriptor: DriverDescriptor {
                 DriverDescriptor(supportsPassiveLoginCheck: false, additiveLogin: true)
             }
             func probe(_ context: ProbeContext) async -> ProbeResult {
                 var caps = Capabilities(permissionModes: [.fullAccess])
-                caps.accountLoginTargets = ["openai-codex": "OpenAI (ChatGPT Plus/Pro)"]
+                caps.accountLoginTargets = [target: "OpenAI (ChatGPT Plus/Pro)"]
                 caps.loginTargetKind = .modelProvider
-                return ProbeResult(state: .ready, version: "1.0.0", executablePath: "/usr/bin/true", capabilities: caps)
+                let finished = FileManager.default.fileExists(atPath: marker)
+                var models = [ModelInfo(id: "existing", isDefault: true, providerID: "github-copilot")]
+                if outcome == "empty" { models.append(ModelInfo(id: "cached", providerID: target)) }
+                if finished {
+                    models = outcome == "empty" ? [] : [ModelInfo(id: "fresh", isDefault: true,
+                                                                   providerID: outcome == "match" ? target : "other")]
+                }
+                return ProbeResult(state: finished && outcome == "error" ? .error : .ready,
+                                   version: "1.0.0", executablePath: "/usr/bin/true", capabilities: caps, models: models)
             }
             func openSession(_ request: SessionRequest) async throws -> any ProviderSession {
                 throw ProviderFailure(VPErrorCode.providerNotInstalled)
@@ -546,9 +618,9 @@ private struct VersionedDriver: ProviderDriver {
         let entry = ManifestEntry(driver: "additive", executable: "additive", defaultDirectories: [], minimumVersion: "1.0.0",
                                   recommendedVersion: nil, knownBadVersions: [], installCommand: "true", installDomains: [],
                                   updateCommand: "true", loginCommand: nil, documentID: "agents.additive",
-                                  loginVariants: ["openai-codex": script])
+                                  loginVariants: [target: script])
         var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
-                                                   scratchRoot: "\(directory)/s", drivers: [AdditiveDriver()],
+                                                   scratchRoot: "\(directory)/s", drivers: [AdditiveDriver(target: target, outcome: outcome, marker: "\(directory)/finished")],
                                                    resolveLoginShell: false, appVersion: "test", probeOnStart: false)
         configuration.manifest = [entry]
         configuration.loginPollInterval = .milliseconds(40)
@@ -569,7 +641,7 @@ private struct VersionedDriver: ProviderDriver {
 
         let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, VPProviderSetupPlanRequest.with {
             $0.instanceID = instance.id
-            $0.loginTarget = "openai-codex"
+            $0.loginTarget = target
         })
         #expect(plan.plan.action == .login)
         #expect(plan.plan.commands == [script])
@@ -578,7 +650,7 @@ private struct VersionedDriver: ProviderDriver {
         let _: VPEmpty = try await client.call(.providerSetupStart, VPProviderSetupStartRequest.with {
             $0.instanceID = instance.id
             $0.action = .login
-            $0.loginTarget = "openai-codex"
+            $0.loginTarget = target
         })
 
         var sawBanner = false
@@ -587,7 +659,9 @@ private struct VersionedDriver: ProviderDriver {
         for try await item in stream.items {
             let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
             let text = String(decoding: update.output, as: UTF8.self)
-            if text.contains("https://example.com/auth") { sawBanner = true }
+            #expect(!text.contains("https://example.com/auth"))
+            #expect(!text.contains("done:go"))
+            if update.flow.stepAction == .login && !update.flow.promptID.isEmpty { sawBanner = true }
             if sawBanner && !sentInput {
                 // Wait past multiple loginPollInterval ticks to verify pollLogin does not kill the step.
                 try await Task.sleep(for: .milliseconds(200))
@@ -596,7 +670,8 @@ private struct VersionedDriver: ProviderDriver {
                 sentInput = true
                 let _: VPEmpty = try await client.call(.providerSetupInput, VPProviderSetupInputRequest.with {
                     $0.instanceID = instance.id
-                    $0.data = Data("go\n".utf8)
+                    $0.promptID = update.flow.promptID
+                    $0.data = Data("go\r".utf8)
                 })
             }
             if [.succeeded, .failed, .cancelled].contains(update.flow.phase) {
@@ -604,8 +679,19 @@ private struct VersionedDriver: ProviderDriver {
                 break
             }
         }
-        #expect(terminal?.phase == .succeeded)
+        let targetPresent = outcome == "match"
+        #expect(terminal?.loginTarget == target)
+        #expect(terminal?.verifiedLoginTarget == (targetPresent ? target : ""))
+        #expect(terminal?.phase == (targetPresent ? .succeeded : .failed))
+        if !targetPresent { #expect(terminal?.error.code == VPErrorCode.setupNotReady) }
         let after = try #require((try await client.call(.providerList) as VPProviderListResponse).providers.first)
         #expect(after.state == .ready)
+        #expect(after.models.first == instance.models.first)
+        if targetPresent {
+            #expect(after.models.last?.providerID == target)
+            #expect(after.models.last?.isDefault == false)
+        } else {
+            #expect(after.models == instance.models)
+        }
     }
 }

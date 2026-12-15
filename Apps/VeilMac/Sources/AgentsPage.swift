@@ -26,7 +26,8 @@ struct AgentsPage: View {
     private var groups: [AgentEngineGroup] {
         let visible = host.shell.providers.values.map { provider in
             let setup = host.setupStore(for: provider.id)
-            return provider.presentingInstallation(setup.isInstall && setup.isRunning)
+            return provider.presentingInstallation(setup.isInstall && setup.isRunning && setup.loginProgress == nil)
+                .presentingLogin(setup.loginProgress?.active == true)
         }
         return AgentsDirectory.groups(from: visible, driverName: VeilLabels.driver)
     }
@@ -316,7 +317,7 @@ struct AgentCard: View {
     /// A flow that did not work out stays on the card until the next one starts.
     private var outcome: VPSetupFlow? { setup.flow.flatMap { [.failed, .cancelled].contains($0.phase) ? $0 : nil } }
     private var browserLink: URL? { setup.isRunning && (provider.state == .loggingIn || setup.flow?.action == .login) ? setup.link : nil }
-    private var showsOutput: Bool { setup.hasOutput && (setup.isRunning || outcome != nil) }
+    private var showsOutput: Bool { (setup.hasOutput || setup.loginProgress != nil) && (setup.isRunning || outcome != nil || setup.startFailed) }
     private var showsDiagnostics: Bool { provider.state == .error }
 
     var body: some View {
@@ -430,6 +431,8 @@ struct AgentCard: View {
         if let next, next == .logIn || next == .setUp, !provider.usesModelProviders, !provider.capabilities.accountLoginTargets.isEmpty {
             Menu(next.title) { AccountLoginButtons(provider: provider) }
                 .fixedSize()
+        } else if setup.loginProgress?.active == true {
+            Button("login.details") { sheet = .output }.buttonStyle(PrimaryCapsuleStyle())
         } else if setup.isRunning && setup.setupStage != nil {
             Button(setup.detailsTitle) { sheet = .output }.buttonStyle(SecondaryCapsuleStyle())
         } else if let next {
@@ -449,7 +452,9 @@ struct AgentCard: View {
 
     @ViewBuilder private var details: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let stage = setup.setupStage {
+            if let login = setup.loginProgress, login.active || setup.startFailed {
+                Text(login.title).font(.callout)
+            } else if let stage = setup.setupStage {
                 SetupStatusLabel(setup: setup, stage: stage)
             } else if setup.isRunning, let flow = setup.flow {
                 line(flow.phaseText ?? "", .primary)
@@ -496,7 +501,7 @@ struct AgentCard: View {
                 line(intro, .tertiary, lines: 2)
             }
             if provider.state == .cannotAutoUpdate {
-                line(String(localized: "agents.manual_update \(VeilLabels.installSource(provider.installSource) ?? VeilLabels.installSource(.unknown) ?? "")"),
+                line(String(localized: "agents.manual_update \(provider.installSourceLabel ?? VeilLabels.installSource(.unknown) ?? "")"),
                      .warning, lines: 2)
             } else if let usage {
                 line(usage, provider.account.usage.contains { $0.usedPercent >= 90 } ? .warning : .tertiary)
@@ -622,7 +627,7 @@ struct AgentCard: View {
     /// Where the CLI lives and who manages it.
     private var location: String {
         let path = (provider.executablePath as NSString).abbreviatingWithTildeInPath
-        guard let source = VeilLabels.installSource(provider.installSource) else { return path }
+        guard let source = provider.installSourceLabel else { return path }
         return "\(path) · \(source)"
     }
 

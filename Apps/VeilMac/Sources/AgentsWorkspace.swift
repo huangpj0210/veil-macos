@@ -30,7 +30,8 @@ enum AgentInspectorTab: String, CaseIterable, Identifiable {
 extension HostStore {
     func engineSetup(_ group: AgentEngineGroup) -> SetupStore {
         let stores = group.accounts.map { setupStore(for: $0.id) }
-        return stores.first { $0.isRunning && $0.setupStage != nil }
+        return stores.first { $0.loginProgress?.active == true }
+            ?? stores.first { $0.isRunning && $0.setupStage != nil }
             ?? stores.first { $0.isRunning && $0.instanceID == group.primary.id }
             ?? stores.filter { $0.setupStage != nil }.max { ($0.flow?.startedAtMs ?? 0) < ($1.flow?.startedAtMs ?? 0) }
             ?? setupStore(for: group.primary.id)
@@ -107,7 +108,7 @@ struct AgentsEngineList: View {
     private var filterBar: some View {
         HStack(spacing: 2) {
             filterTab(.all, label: "agents.filter.all", count: allGroups.filter { !$0.isSynthetic }.count)
-            filterTab(.attention, label: "agents.filter.attention", count: allGroups.filter(\.needsAttention).count)
+            filterTab(.attention, label: "agents.filter.attention", count: allGroups.filter(\.inAttentionFilter).count)
             filterTab(.updatable, label: "agents.filter.updatable", count: allGroups.filter(\.hasUpdate).count)
         }
         .padding(3)
@@ -182,7 +183,9 @@ struct AgentsEngineList: View {
                                 .accessibilityLabel(Text("agents.summary.accounts \(group.accounts.count)"))
                         }
                     }
-                    if let stage = setup.setupStage, setup.isRunning || (stage == .failed && filter != .updatable) {
+                    if let login = setup.loginProgress, login.active {
+                        Text(login.title).font(.callout).foregroundStyle(VeilTheme.link)
+                    } else if let stage = setup.setupStage, setup.isRunning || (stage == .failed && filter != .updatable) {
                         SetupStatusLabel(setup: setup, stage: stage)
                     } else {
                         status(group)

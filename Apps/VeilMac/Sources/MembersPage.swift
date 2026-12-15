@@ -48,7 +48,9 @@ struct MembersPage: View {
                 .frame(width: 280)
                 .background(VeilTheme.chatSidebar)
                 .overlay(alignment: .trailing) { Divider() }
-                if let selected {
+                if !host.team.hasSnapshot {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let selected {
                     MemberProfile(member: selected.member, presence: selected.presence) { editor = .edit(selected.member) }
                         .id(selected.id)
                 } else if host.team.members.isEmpty {
@@ -131,6 +133,20 @@ private struct MemberProfile: View {
                             Image(systemName: "lock")
                         }
                         .help(Text("team.panel.ceiling"))
+                    }
+                    if provider?.isReady != true {
+                        HStack {
+                            Label {
+                                if let provider {
+                                    Text(verbatim: VeilLabels.providerState(provider))
+                                } else {
+                                    Text("team.editor.no_agent")
+                                }
+                            } icon: { Image(systemName: "exclamationmark.triangle") }
+                            .foregroundStyle(VeilTheme.warning)
+                            Button("agents.title") { window.go(.agents) }
+                                .buttonStyle(.link)
+                        }
                     }
                     if member.effectiveCeiling != .unspecified, member.effectiveCeiling != member.ceiling {
                         Text("team.panel.ceiling_lowered \(VeilLabels.mode(member.effectiveCeiling))")

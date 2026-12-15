@@ -76,6 +76,16 @@ final class MarkdownRenderingCache {
         } ?? source
     }
 
+    // Only completed immutable results cross from the worker to the main actor.
+    // Streaming parse state stays on its original executor.
+    func cachedBlocks(_ source: String) -> [MarkdownBlock]? {
+        blocks.object(forKey: source as NSString)?.value
+    }
+
+    func storeBlocks(_ value: [MarkdownBlock], source: String) {
+        blocks.setObject(Blocks(value), forKey: source as NSString, cost: source.utf8.count)
+    }
+
     func blocks(for rawSource: String) -> [MarkdownBlock] {
         var source = rawSource
         source.makeContiguousUTF8()
@@ -183,6 +193,20 @@ actor MarkdownRenderWorker {
     static let shared = MarkdownRenderWorker()
     private let cache = MarkdownRenderingCache()
 
+    @MainActor static func renderBlocks(_ text: String) async -> [MarkdownBlock] {
+        let value = await shared.blocks(text)
+        if !Task.isCancelled { MarkdownRenderingCache.shared.storeBlocks(value, source: text) }
+        return value
+    }
+
+    @MainActor static func renderInline(_ text: String, size: CGFloat, links: Bool) async -> AttributedString {
+        let value = await shared.inline(text, size: size, fileLinks: links)
+        if !Task.isCancelled {
+            MarkdownRenderingCache.shared.storeInline(value, source: text, size: size, enableFileLinks: links)
+        }
+        return value
+    }
+
     func blocks(_ source: String) -> [MarkdownBlock] {
         guard !Task.isCancelled else { return [] }
         return cache.blocks(for: source)
@@ -255,14 +279,12 @@ public struct MarkdownView: View, Equatable {
         if text.utf8.count < 2048 {
             rendered(MarkdownRenderingCache.shared.blocks(for: text))
         } else {
-            DeferredMarkdown(source: text, render: { await MarkdownRenderWorker.shared.blocks($0) }) { blocks in
-                if let blocks {
+            DeferredMarkdown(source: text, render: { await MarkdownRenderWorker.renderBlocks($0) }) { blocks in
+                if let blocks = MarkdownRenderingCache.shared.cachedBlocks(text) ?? blocks {
                     rendered(blocks)
                 } else {
-                    Text(verbatim: text)
-                        .font(.system(size: effectiveFontSize))
-                        .foregroundStyle(muted ? VeilTheme.secondaryText : VeilTheme.primaryText)
-                        .textSelection(.enabled)
+                    ProgressView { Text("markdown.rendering", bundle: .module) }
+                        .controlSize(.small)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -414,10 +436,13 @@ public struct InlineText: View, Equatable {
                 Text(Self.attributed(text, size: size, enableFileLinks: links))
             } else {
                 DeferredMarkdown(source: text, render: { [size] source in
-                    await MarkdownRenderWorker.shared.inline(source, size: size, fileLinks: links)
+                    await MarkdownRenderWorker.renderInline(source, size: size, links: links)
                 }) { rendered in
-                    if let rendered { Text(rendered) }
-                    else { Text(verbatim: text) }
+                    if let value = MarkdownRenderingCache.shared.inline(text, size: size, enableFileLinks: links) ?? rendered {
+                        Text(value)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
                 }
                 .id(InlineStyle(size: size, fileLinks: links))
             }
@@ -490,6 +515,21 @@ public struct InlineText: View, Equatable {
     }
 }
 
+// Grid measures ideal sizes without a width in a horizontal ScrollView.
+// Constrain the text during measurement so wrapped lines contribute to row height.
+private struct TableCellLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let cell = subviews.first else { return .zero }
+        let maxWidth: CGFloat = 320
+        let width = min(proposal.width ?? maxWidth, maxWidth)
+        return cell.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+
 struct TableBlockView: View {
     @Environment(\.veilOpenFileLink) private var openFileLink
     @Environment(\.veilOpenWebURL) private var openWebURL
@@ -498,32 +538,72 @@ struct TableBlockView: View {
     let fontSize: CGFloat
     let muted: Bool
 
+    @State private var contentWidth: CGFloat = 0
+    @State private var viewportWidth: CGFloat = 0
+
+    static func overflows(content: CGFloat, viewport: CGFloat) -> Bool {
+        viewport > 0 && content > viewport + 1
+    }
+
+    private enum EdgeID { case start, end }
+
     var body: some View {
-        let enableFileLinks = openFileLink != nil
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 7) {
-                GridRow {
-                    ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
-                        Text(InlineText.attributed(cell, size: fontSize - 1, enableFileLinks: enableFileLinks))
-                            .font(.system(size: fontSize - 1, weight: .semibold))
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                if Self.overflows(content: contentWidth, viewport: viewportWidth) {
+                    HStack(spacing: 8) {
+                        Label { Text("markdown.scroll", bundle: .module) } icon: { Image(systemName: "arrow.left.and.right") }
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button { proxy.scrollTo(EdgeID.start, anchor: .leading) } label: { Image(systemName: "chevron.left.to.line") }
+                            .accessibilityLabel(Text("markdown.first", bundle: .module))
+                        Button { proxy.scrollTo(EdgeID.end, anchor: .trailing) } label: { Image(systemName: "chevron.right.to.line") }
+                            .accessibilityLabel(Text("markdown.last", bundle: .module))
                     }
+                    .controlSize(.small).padding(.horizontal, 12).padding(.top, 8).fixedSize(horizontal: false, vertical: true)
                 }
-                Rectangle().fill(VeilTheme.separator).frame(height: 1).gridCellUnsizedAxes(.horizontal)
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                table.onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+            }
+        }
+        .background(VeilTheme.codeBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func tableCell(_ text: String, weight: Font.Weight) -> some View {
+        TableCellLayout {
+            Text(InlineText.attributed(text, size: fontSize - 1, enableFileLinks: openFileLink != nil))
+                .font(.system(size: fontSize - 1, weight: weight))
+                .lineLimit(nil)
+        }
+    }
+
+    private var table: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: 1, height: 1).id(EdgeID.start)
+                Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 7) {
                     GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(InlineText.attributed(cell, size: fontSize - 1, enableFileLinks: enableFileLinks))
-                                .font(.system(size: fontSize - 1))
+                        ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
+                            tableCell(cell, weight: .semibold)
+                        }
+                    }
+                    Rectangle().fill(VeilTheme.separator).frame(height: 1).gridCellUnsizedAxes(.horizontal)
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                tableCell(cell, weight: .regular)
+                            }
                         }
                     }
                 }
+                .foregroundStyle(muted ? VeilTheme.secondaryText : VeilTheme.primaryText)
+                .tint(VeilTheme.link)
+                .interceptMarkdownFileLinks(openFileLink, webURL: openWebURL)
+                .textSelection(.enabled)
+                .padding(12)
+                Color.clear.frame(width: 1, height: 1).id(EdgeID.end)
             }
-            .foregroundStyle(muted ? VeilTheme.secondaryText : VeilTheme.primaryText)
-            .tint(VeilTheme.link)
-            .interceptMarkdownFileLinks(openFileLink, webURL: openWebURL)
-            .textSelection(.enabled)
-            .padding(12)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
         }
-        .background(VeilTheme.codeBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .scrollIndicators(.visible, axes: .horizontal)
     }
 }

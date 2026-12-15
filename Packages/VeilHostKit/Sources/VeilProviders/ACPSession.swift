@@ -871,6 +871,10 @@ final class ACPSession: ProviderSession {
             ? (ACPKiroSupport.approvalRequest(native: native, params: params, call: call, workspace: workspace)
                 ?? ACPMapping.request(native: native, call: call, options: options, workspace: workspace))
             : ACPMapping.request(native: native, call: call, options: options, workspace: workspace)
+        if request.threadReadScope != nil {
+            // mergedPreview can contain stale input from an earlier update.
+            request.threadReadScope = ACPMapping.readScope(toolCall)
+        }
         // Native permission metadata (e.g. Kiro's command subject) wins over tool aliases.
         if profile.kind == "devin", !collaborationTools.isEmpty, request.kind == .permissionApproval,
            mode == .auto || mode == .autoAcceptEdits, params["sessionId"] == sessionID,

@@ -80,13 +80,15 @@ struct Rail: View {
                 window.showConversations()
             }
             if host.isConnected {
+                let pendingChat = BoardColumn.activeChats(host.shell.threads.values, project: "")
+                    .first { $0.pendingRequests > 0 && host.team.model.chatsByID[$0.id] != nil }
                 RailButton(systemImage: "bubble.left", help: "team.chats", selected: window.route.isChats,
-                           badge: host.team.model.chatsByID.values.contains { chat in
+                           badge: pendingChat != nil || host.team.model.chatsByID.values.contains { chat in
                                !chat.muted && host.shell.threads[chat.id].map {
                                    TeamPlan.hasUnread($0, lastSeenAtMs: TeamSeen.shared.lastSeen(chat.id))
                                } == true
                            }) {
-                    window.go(.chats(chatID: window.lastChatID))
+                    window.go(.chats(chatID: pendingChat?.id ?? window.lastChatID))
                 }
                 .accessibilityIdentifier("rail.chats")
                 RailButton(systemImage: "person", help: "team.section.members", selected: window.route == .members) {
@@ -820,7 +822,7 @@ struct ThreadActions: View {
     @Environment(WindowModel.self) private var window
     let thread: VPThreadSummary
     /// A team chat cannot be forked, scheduled or promoted; the chats page manages it.
-    var chat = false
+    private var chat: Bool { TeamPlan.isChat(thread) }
 
     var body: some View {
         Button(thread.pinned ? "thread.action.unpin" : "thread.action.pin") {
@@ -831,10 +833,10 @@ struct ThreadActions: View {
                 Task { await host.setLifecycle(thread: thread.id, lifecycle: .active, fallbackSummary: thread) }
             }
         }
-        if thread.lifecycle != .done {
+        if !chat, thread.lifecycle != .done {
             Button("thread.action.done") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .done, fallbackSummary: thread) } }
         }
-        if thread.lifecycle != .later {
+        if !chat, thread.lifecycle != .later {
             Button("thread.action.later") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .later, fallbackSummary: thread) } }
         }
         if !chat {
@@ -864,7 +866,7 @@ struct ThreadActions: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(thread.id, forType: .string)
         }
-        if thread.lifecycle != .archived {
+        if !chat, thread.lifecycle != .archived {
             Divider()
             Button("thread.action.archive") { Task { await host.setLifecycle(thread: thread.id, lifecycle: .archived, fallbackSummary: thread) } }
         }

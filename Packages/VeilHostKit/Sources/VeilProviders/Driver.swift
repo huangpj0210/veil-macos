@@ -40,6 +40,8 @@ public struct DriverDescriptor: Sendable, Equatable {
     public var isSynthetic: Bool
     public var isPlaceholder: Bool
     public var supportsPassiveLoginCheck: Bool
+    /// The executable probe only checks installation. A session must confirm authentication.
+    public var requiresSessionForLogin: Bool
     public var receivesBuiltinMCP: Bool
     public var supportsCatalogHarvest: Bool
     public var harvestsSlashCommands: Bool
@@ -55,7 +57,8 @@ public struct DriverDescriptor: Sendable, Equatable {
     public var additiveLogin: Bool
 
     public init(isSynthetic: Bool = false, isPlaceholder: Bool = false,
-                supportsPassiveLoginCheck: Bool = true, receivesBuiltinMCP: Bool = false,
+                supportsPassiveLoginCheck: Bool = true, requiresSessionForLogin: Bool = false,
+                receivesBuiltinMCP: Bool = false,
                 supportsCatalogHarvest: Bool = false, harvestsSlashCommands: Bool = false, executable: String? = nil,
                 defaultDirectories: [String] = [], minimumVersion: SemanticVersion? = nil,
                 versionArguments: [String] = ["--version"],
@@ -66,6 +69,7 @@ public struct DriverDescriptor: Sendable, Equatable {
         self.isSynthetic = isSynthetic
         self.isPlaceholder = isPlaceholder
         self.supportsPassiveLoginCheck = supportsPassiveLoginCheck
+        self.requiresSessionForLogin = requiresSessionForLogin
         self.receivesBuiltinMCP = receivesBuiltinMCP
         self.supportsCatalogHarvest = supportsCatalogHarvest
         self.harvestsSlashCommands = harvestsSlashCommands

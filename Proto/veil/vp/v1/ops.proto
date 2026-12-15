@@ -865,9 +865,33 @@ message SetupFlow {
   SetupInteraction interaction = 11;
   string driver = 12;
   string prompt_id = 13;
+  string login_target = 14;
+  bool login_timed_out = 15;
+  // Set only on successful verification of this exact login route.
+  string verified_login_target = 16;
+}
+
+// Ephemeral, local-only. Never append these fields to output or logs.
+message LoginChallenge {
+  enum Kind {
+    PREPARING = 0;
+    BROWSER = 1;
+    CHOICE = 2;
+    SECRET = 3;
+    SUBMITTED = 4;
+    CONFIRM = 5;
+    ENTER = 6;
+  }
+  Kind kind = 1;
+  string authorization_url = 2;
+  string device_code = 3;
+  // Canonical labels only. An empty selection is not a default.
+  string selection = 4;
+  repeated string choices = 5;
 }
 
 message ProviderSetupUpdate {
+  LoginChallenge login = 4;
   SetupFlow flow = 1;
   // Terminal output: the whole bounded transcript when `reset`, else new bytes.
   bytes output = 2;

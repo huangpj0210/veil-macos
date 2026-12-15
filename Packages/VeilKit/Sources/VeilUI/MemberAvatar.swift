@@ -3,7 +3,6 @@ import QuartzCore
 import SwiftUI
 
 /// Compact enough for the existing 32-character VPTeamMember.avatar field.
-/// Reading a legacy profile does not rewrite it or change the session revision.
 public struct MemberAvatarStyle: Equatable, Sendable {
     public enum Form: String, CaseIterable, Sendable {
         case bean, cat, cloud, drop, bunny, blob, tile, peak
@@ -44,16 +43,7 @@ public struct MemberAvatarStyle: Equatable, Sendable {
             self.init(form: form, eyes: eyes, animated: parts[3] == "1")
             return
         }
-        switch token {
-        case "hare": self.init(form: .bunny)
-        case "cat", "pawprint": self.init(form: .cat)
-        case "tortoise": self.init(form: .cloud)
-        case "bird", "fish": self.init(form: .drop, eyes: .focus)
-        case "dog", "ladybug": self.init(form: .blob, eyes: .round)
-        case "ant", "binoculars": self.init(form: .tile)
-        case "sparkles", "wand.and.stars": self.init(form: .peak)
-        default: self.init(form: .bean)
-        }
+        self.init(form: .bean)
     }
 }
 

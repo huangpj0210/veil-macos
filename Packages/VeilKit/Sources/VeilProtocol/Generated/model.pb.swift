@@ -2493,11 +2493,68 @@ public nonisolated struct VPRuntimeRequest: @unchecked Sendable {
     set {_uniqueStorage()._sourceLabel = newValue}
   }
 
+  /// Display only. Never grants access or carries free-form MCP input.
+  public var threadReadScope: VPThreadReadScope {
+    get {_storage._threadReadScope ?? VPThreadReadScope()}
+    set {_uniqueStorage()._threadReadScope = newValue}
+  }
+  /// Returns true if `threadReadScope` has been explicitly set.
+  public var hasThreadReadScope: Bool {_storage._threadReadScope != nil}
+  /// Clears the value of `threadReadScope`. Subsequent reads from it will return its default value.
+  public mutating func clearThreadReadScope() {_uniqueStorage()._threadReadScope = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+public nonisolated struct VPThreadReadScope: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var targetThreadID: String = String()
+
+  public var afterOrdinal: Int64 {
+    get {_afterOrdinal ?? 0}
+    set {_afterOrdinal = newValue}
+  }
+  /// Returns true if `afterOrdinal` has been explicitly set.
+  public var hasAfterOrdinal: Bool {self._afterOrdinal != nil}
+  /// Clears the value of `afterOrdinal`. Subsequent reads from it will return its default value.
+  public mutating func clearAfterOrdinal() {self._afterOrdinal = nil}
+
+  public var beforeOrdinal: Int64 {
+    get {_beforeOrdinal ?? 0}
+    set {_beforeOrdinal = newValue}
+  }
+  /// Returns true if `beforeOrdinal` has been explicitly set.
+  public var hasBeforeOrdinal: Bool {self._beforeOrdinal != nil}
+  /// Clears the value of `beforeOrdinal`. Subsequent reads from it will return its default value.
+  public mutating func clearBeforeOrdinal() {self._beforeOrdinal = nil}
+
+  public var limit: Int64 {
+    get {_limit ?? 0}
+    set {_limit = newValue}
+  }
+  /// Returns true if `limit` has been explicitly set.
+  public var hasLimit: Bool {self._limit != nil}
+  /// Clears the value of `limit`. Subsequent reads from it will return its default value.
+  public mutating func clearLimit() {self._limit = nil}
+
+  public var queryHidden: Bool = false
+
+  public var incomplete: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _afterOrdinal: Int64? = nil
+  fileprivate var _beforeOrdinal: Int64? = nil
+  fileprivate var _limit: Int64? = nil
 }
 
 /// How one unified permission mode is realized by this agent (APR-08).
@@ -5267,7 +5324,7 @@ nonisolated extension VPResolution: SwiftProtobuf.Message, SwiftProtobuf._Messag
 
 nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RuntimeRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}thread_id\0\u{3}present_thread_id\0\u{3}turn_id\0\u{3}item_id\0\u{1}kind\0\u{1}risk\0\u{1}status\0\u{1}command\0\u{1}cwd\0\u{1}reason\0\u{1}paths\0\u{1}options\0\u{1}questions\0\u{1}resolution\0\u{3}created_at_ms\0\u{3}source_label\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}thread_id\0\u{3}present_thread_id\0\u{3}turn_id\0\u{3}item_id\0\u{1}kind\0\u{1}risk\0\u{1}status\0\u{1}command\0\u{1}cwd\0\u{1}reason\0\u{1}paths\0\u{1}options\0\u{1}questions\0\u{1}resolution\0\u{3}created_at_ms\0\u{3}source_label\0\u{3}thread_read_scope\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -5287,6 +5344,7 @@ nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
     var _resolution: VPResolution? = nil
     var _createdAtMs: Int64 = 0
     var _sourceLabel: String = String()
+    var _threadReadScope: VPThreadReadScope? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -5314,6 +5372,7 @@ nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
       _resolution = source._resolution
       _createdAtMs = source._createdAtMs
       _sourceLabel = source._sourceLabel
+      _threadReadScope = source._threadReadScope
     }
   }
 
@@ -5349,6 +5408,7 @@ nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
         case 15: try { try decoder.decodeSingularMessageField(value: &_storage._resolution) }()
         case 16: try { try decoder.decodeSingularInt64Field(value: &_storage._createdAtMs) }()
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._sourceLabel) }()
+        case 18: try { try decoder.decodeSingularMessageField(value: &_storage._threadReadScope) }()
         default: break
         }
       }
@@ -5412,6 +5472,9 @@ nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
       if !_storage._sourceLabel.isEmpty {
         try visitor.visitSingularStringField(value: _storage._sourceLabel, fieldNumber: 17)
       }
+      try { if let v = _storage._threadReadScope {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -5438,10 +5501,70 @@ nonisolated extension VPRuntimeRequest: SwiftProtobuf.Message, SwiftProtobuf._Me
         if _storage._resolution != rhs_storage._resolution {return false}
         if _storage._createdAtMs != rhs_storage._createdAtMs {return false}
         if _storage._sourceLabel != rhs_storage._sourceLabel {return false}
+        if _storage._threadReadScope != rhs_storage._threadReadScope {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPThreadReadScope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ThreadReadScope"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}target_thread_id\0\u{3}after_ordinal\0\u{3}before_ordinal\0\u{1}limit\0\u{3}query_hidden\0\u{1}incomplete\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.targetThreadID) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self._afterOrdinal) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self._beforeOrdinal) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self._limit) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.queryHidden) }()
+      case 6: try { try decoder.decodeSingularBoolField(value: &self.incomplete) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.targetThreadID.isEmpty {
+      try visitor.visitSingularStringField(value: self.targetThreadID, fieldNumber: 1)
+    }
+    try { if let v = self._afterOrdinal {
+      try visitor.visitSingularInt64Field(value: v, fieldNumber: 2)
+    } }()
+    try { if let v = self._beforeOrdinal {
+      try visitor.visitSingularInt64Field(value: v, fieldNumber: 3)
+    } }()
+    try { if let v = self._limit {
+      try visitor.visitSingularInt64Field(value: v, fieldNumber: 4)
+    } }()
+    if self.queryHidden != false {
+      try visitor.visitSingularBoolField(value: self.queryHidden, fieldNumber: 5)
+    }
+    if self.incomplete != false {
+      try visitor.visitSingularBoolField(value: self.incomplete, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPThreadReadScope, rhs: VPThreadReadScope) -> Bool {
+    if lhs.targetThreadID != rhs.targetThreadID {return false}
+    if lhs._afterOrdinal != rhs._afterOrdinal {return false}
+    if lhs._beforeOrdinal != rhs._beforeOrdinal {return false}
+    if lhs._limit != rhs._limit {return false}
+    if lhs.queryHidden != rhs.queryHidden {return false}
+    if lhs.incomplete != rhs.incomplete {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

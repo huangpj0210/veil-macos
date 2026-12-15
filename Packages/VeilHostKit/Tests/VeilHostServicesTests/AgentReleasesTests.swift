@@ -70,8 +70,9 @@ struct AgentReleasesTests {
         let app = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: app) }
-        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "4.2.0"], format: .binary, options: 0)
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "4.2.0", "CFBundleIdentifier": "dev.zcode.app"], format: .binary, options: 0)
         try plist.write(to: app.appendingPathComponent("Contents/Info.plist"))
+        #expect(AgentReleases.appVersion(app.path, bundleID: "different.app") == nil)
         let record = InstanceRecord(id: InstanceID("pin_z"), driver: "zcode", authMode: .vendorCLI,
                                     state: .ready, capabilities: Capabilities(), models: [])
         let result = ProbeResult(state: .ready, version: "0.18.4", executablePath: app.path, capabilities: Capabilities())
@@ -82,6 +83,27 @@ struct AgentReleasesTests {
         #expect(check("4.2.1").availableVersion == "4.2.1")
         #expect(check("4.2.1").version == "0.18.4")
         #expect(VPMap.instance(check("4.2.1")).availableVersionChecked)
+    }
+
+    @Test func desktopReleasePrefersStableManifestAndFallsBackToCask() async throws {
+        let target = try #require(AgentReleases.Target("zcode"))
+        let releases = AgentReleases()
+        let primary = await releases.refresh([target]) { url in
+            #expect(url.host == "zcode.z.ai")
+            #expect(url.query?.hasSuffix("&channel=1") == true)
+            return Data("version: 4.2.1\nreleaseNotes: |-\n    version: 9.9.9".utf8)
+        }
+        #expect(primary.isEmpty)
+        #expect(releases.latest("zcode")?.description == "4.2.1")
+        for malformed in ["version: 4.3.0-beta", "releaseNotes: |-\n  version: 4.4.0", "version: 4.3.0\nversion: 4.4.0"] {
+            let backup = await releases.refresh([target]) { url in
+                if url.host == "zcode.z.ai" { return Data(malformed.utf8) }
+                #expect(url.absoluteString == "https://formulae.brew.sh/api/cask/zcode.json")
+                return Data(#"{"version":"4.2.0"}"#.utf8)
+            }
+            #expect(backup.isEmpty)
+            #expect(releases.latest("zcode")?.description == "4.2.0")
+        }
     }
 
     @Test func packageChannelsAreIndependent() async throws {
@@ -101,7 +123,7 @@ struct AgentReleasesTests {
         #expect(releases.latest("kimi", path: npmPath)?.description == "2.10.0")
         #expect(releases.latest("kimi") == nil)
         #expect(AgentReleases.parse(Data(#"{"version":"1.5.30,1234"}"#.utf8), format: .cask)?.description == "1.5.30")
-        #expect(ReleaseSource.resolve("zcode", ownership: .homebrew(prefix: "/opt/homebrew"))?.format == .appBundleJSON)
+        #expect(ReleaseSource.resolve("zcode", ownership: .homebrew(prefix: "/opt/homebrew"))?.bundleID == "dev.zcode.app")
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["VEIL_RELEASES_LIVE"] == "1"))

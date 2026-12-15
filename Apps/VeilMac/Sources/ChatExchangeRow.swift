@@ -118,13 +118,24 @@ private struct ExchangeTranscript: View {
                     MessageAuthorView(author)
                     ChatStamp(ms: item.createdAtMs)
                 }
-                Text(verbatim: item.text)
-                    .textSelection(.enabled)
-                    .font(.system(size: 13.5))
-                    .lineSpacing(4)
+                Group {
+                    if question {
+                        Text(verbatim: item.text)
+                            .textSelection(.enabled)
+                            .font(.system(size: 13.5))
+                            .lineSpacing(4)
+                    } else {
+                        MarkdownView(item.text, fontSize: 13.5).equatable()
+                    }
+                }
+                    .accessibilityIdentifier("team.exchange.message." + item.id)
                     .padding(11)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(question ? VeilTheme.chatSelected : VeilTheme.chatReceived, in: RoundedRectangle(cornerRadius: 15))
+                if item.textTruncated {
+                    Button(VeilLabels.string("timeline.show_full")) { Task { await store.loadFullText(itemID: item.id) } }
+                        .buttonStyle(.link)
+                }
             }
         }
     }

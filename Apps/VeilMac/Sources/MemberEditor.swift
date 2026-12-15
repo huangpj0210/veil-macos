@@ -21,6 +21,8 @@ struct MemberEditor: View {
     @State private var fallbacks: [VPModelSelection]
     @State private var ceiling: VPRuntimeMode
     @State private var canDelegate: Bool
+    @State private var attempt = FormAttempt<VPTeamMember>()
+    @State private var uncertainName: String?
     @State private var saving = false
     @State private var confirmingDelete = false
     @State private var errorText: String?
@@ -70,8 +72,7 @@ struct MemberEditor: View {
     /// Without host tools a member cannot hand out tasks, ask or take notes.
     private var supportsTools: Bool { provider.map { [.http, .stdio].contains($0.capabilities.mcp) } ?? false }
     private var nameTaken: Bool {
-        let key = VPTeamMember.nameKey(name)
-        return existing.contains { $0.id != id && VPTeamMember.nameKey($0.name) == key }
+        TeamPlan.memberNameTaken(name, editing: id, members: existing, submitting: saving || uncertainName == trimmedName)
     }
     private var nameInvalid: Bool { trimmedName.isEmpty || trimmedName.count > VPTeamMember.maxNameLength || trimmedName.contains("@") || nameTaken }
     private var dutyInvalid: Bool { trimmedDuty.count > VPTeamMember.maxDutyLength }
@@ -86,7 +87,7 @@ struct MemberEditor: View {
     }
 
     private var canSave: Bool {
-        guard host.connection == .connected else { return false }
+        guard host.connection == .connected, host.team.hasSnapshot else { return false }
         if appearanceOnly { return true }
         return provider != nil && (effectiveCeiling != nil || !fallbacks.isEmpty) && !fallbacks.contains(where: incompatible)
             && !nameInvalid && !dutyInvalid && !handbookInvalid
@@ -107,6 +108,7 @@ struct MemberEditor: View {
                 Text(isNew ? "team.editor.new_title" : "team.editor.edit_title").font(.title3.weight(.semibold))
                 Text("team.editor.subtitle").font(.callout).foregroundStyle(.secondary)
                 MemberAvatarPicker(glyph: $glyph, color: $color)
+                    .disabled(saving)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 10)
             }
@@ -174,7 +176,10 @@ struct MemberEditor: View {
                 }
             }
             .formStyle(.grouped)
-            if let errorText {
+            .disabled(saving)
+            if !host.isConnected {
+                Label("conversation.offline", systemImage: "bolt.horizontal.circle")
+            } else if let errorText {
                 Text(verbatim: errorText)
                     .font(.callout)
                     .foregroundStyle(VeilTheme.danger)
@@ -189,7 +194,8 @@ struct MemberEditor: View {
                         .disabled(saving)
                 }
                 Spacer()
-                Button("orchestration.cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                if saving { ProgressView().controlSize(.small) }
+                Button("orchestration.cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(isNew ? "team.editor.create" : "orchestration.save") { save() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(saving || !canSave)
@@ -197,6 +203,7 @@ struct MemberEditor: View {
             }
             .padding(18)
         }
+        .interactiveDismissDisabled(saving)
         .frame(width: 640, height: min(720, (NSScreen.main?.visibleFrame.height ?? 800) - 100))
         .onChange(of: providers.map(\.id), initial: true) {
             if selection.instanceID.isEmpty, let first = TeamPlan.teamAgents(providers).first ?? providers.first {
@@ -279,16 +286,20 @@ struct MemberEditor: View {
             member.ceiling = ceiling
             member.canDelegate = canDelegate && supportsTools
         }
+        let commandID = attempt.command(for: member)
         saving = true
         errorText = nil
         Task {
-            defer { saving = false }
             do {
-                saved(try await host.save(member: member))
+                saved(try await host.save(member: member, commandID: commandID))
                 dismiss()
             } catch let error as VPRemoteError {
+                uncertainName = error.error.code == VPErrorCode.connectionClosed ? member.name : nil
+                saving = false
                 errorText = ErrorText.describe(error.error)
             } catch {
+                uncertainName = member.name
+                saving = false
                 errorText = ErrorText.describe(VPVeilError(code: VPErrorCode.connectionClosed))
             }
         }

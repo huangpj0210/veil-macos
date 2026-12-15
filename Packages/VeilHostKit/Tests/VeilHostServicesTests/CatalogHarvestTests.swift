@@ -11,6 +11,75 @@ import VeilSystem
 /// When the harvester fires and what it commits (PRV-06 caveat: probes stay
 /// passive; the harvest is the one-off lifecycle action behind ONB-04/ONB-06).
 @Suite struct CatalogHarvestTests {
+    @Test func sessionOnlyAuthenticationProfiles() {
+        #expect(ACPDriver(.antigravity).descriptor.requiresSessionForLogin)
+        #expect(ACPDriver(.kimi).descriptor.requiresSessionForLogin)
+        #expect(!ACPDriver(.kiro).descriptor.requiresSessionForLogin)
+        #expect(!ACPDriver(.devin).descriptor.requiresSessionForLogin)
+        #expect(!ACPDriver(.grok).descriptor.requiresSessionForLogin)
+    }
+
+    @Test(arguments: [true, false])
+    func sessionLoginInvalidatesCachedCatalogAndResistsPassiveProbe(startup: Bool) async throws {
+        let fixture = Fixture()
+        let driver = FakeHarvestingDriver(result: HarvestResult(models: [], error: DomainError(VPErrorCode.providerNotLoggedIn)),
+                                          sessionOnly: true)
+        let host = try await VeilHost.start(fixture.configuration(others: [driver]))
+        defer { Task { await host.shutdown() } }
+        var cached = try #require(await host.context.processor.read { $0.instances.values.first { $0.driver == driver.kind } })
+        cached.state = .ready
+        cached.models = [ModelInfo(id: "old")]
+        cached.checkedAt = Date()
+        try await host.context.processor.submit(.updateInstances([cached]))
+        let client = try await fixture.client()
+        defer { client.close() }
+        let id = cached.id.rawValue
+        let request = VPProviderRefreshRequest.with { $0.instanceID = id }
+        if startup {
+            try await host.context.probe(startup: true)
+        } else {
+            let _: VPProviderListResponse = try await client.call(.providerRefresh, request)
+        }
+        let passive: VPProviderListResponse = try await client.call(.providerRefresh, VPProviderRefreshRequest())
+        let agent = try #require(passive.providers.first { $0.id == id })
+        #expect(agent.state == .notLoggedIn)
+        #expect(agent.models.isEmpty)
+        #expect(agent.error.code == VPErrorCode.providerNotLoggedIn)
+        #expect(driver.harvests.withLock { $0.count } == 1)
+        driver.replacement.withLock { $0 = HarvestResult(models: [.init(id: "new")]) }
+        let recovered: VPProviderListResponse = try await client.call(.providerRefresh, request)
+        let fresh = try #require(recovered.providers.first { $0.id == id })
+        #expect(fresh.state == .ready)
+        #expect(fresh.models.map(\.id) == ["new"])
+        #expect(!fresh.hasError)
+    }
+
+    @Test func coldStartDoesNotPublishCachedLoginBeforeSessionVerdict() async throws {
+        let fixture = Fixture()
+        let driver = FakeHarvestingDriver(result: HarvestResult(models: []), sessionOnly: true)
+        var config = fixture.configuration(others: [driver])
+        let original = try await VeilHost.start(config)
+        var old = try #require(await original.context.processor.read { $0.instances.values.first { $0.driver == driver.kind } })
+        old.state = .ready
+        old.models = [ModelInfo(id: "stale")]
+        try await original.context.processor.submit(.updateInstances([old]))
+        await original.shutdown()
+
+        config.probeOnStart = true
+        let restarted = try await VeilHost.start(config)
+        defer { Task { await restarted.shutdown() } }
+        let id = old.id
+        let initial = try #require(await restarted.context.processor.read { $0.instances[id] })
+        #expect(!initial.state.isRunnable && initial.models.isEmpty)
+        for _ in 0..<200 {
+            if await restarted.context.processor.read({ $0.instances[id]?.state != .checking }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let final = try #require(await restarted.context.processor.read { $0.instances[id] })
+        #expect(final.state == .error && final.error?.code == VPErrorCode.providerModelUnavailable)
+        #expect(final.models.isEmpty)
+    }
+
     @Test func onlyANamedExplicitRequestHarvestsAnExistingCatalogOverVP() async throws {
         let fixture = Fixture()
         let driver = FakeHarvestingDriver(result: HarvestResult(models: [.init(id: "b/shared", providerID: "b", providerName: "Second")]),
@@ -389,12 +458,18 @@ final class CatalogFixture: Sendable {
 final class FakeHarvestingDriver: ProviderDriver, @unchecked Sendable {
     let kind = "fake"
     let harvestsSlashCommands: Bool
-    var descriptor: DriverDescriptor { DriverDescriptor(supportsCatalogHarvest: true, harvestsSlashCommands: harvestsSlashCommands) }
+    let sessionOnly: Bool
+    let replacement = OSAllocatedUnfairLock<HarvestResult?>(initialState: nil)
+    var descriptor: DriverDescriptor {
+        DriverDescriptor(supportsPassiveLoginCheck: !sessionOnly, requiresSessionForLogin: sessionOnly,
+                         supportsCatalogHarvest: true, harvestsSlashCommands: harvestsSlashCommands)
+    }
     let result: HarvestResult
     let initialModels: [ModelInfo]
     let harvests = OSAllocatedUnfairLock(initialState: [HarvestContext]())
 
-    init(result: HarvestResult, initialModels: [ModelInfo] = [], harvestsSlashCommands: Bool = false) {
+    init(result: HarvestResult, initialModels: [ModelInfo] = [], harvestsSlashCommands: Bool = false, sessionOnly: Bool = false) {
+        self.sessionOnly = sessionOnly
         self.result = result
         self.initialModels = initialModels
         self.harvestsSlashCommands = harvestsSlashCommands
@@ -410,7 +485,7 @@ final class FakeHarvestingDriver: ProviderDriver, @unchecked Sendable {
 
     func harvestCatalog(_ context: HarvestContext) async -> HarvestResult {
         harvests.withLock { $0.append(context) }
-        return result
+        return replacement.withLock { $0 } ?? result
     }
 }
 

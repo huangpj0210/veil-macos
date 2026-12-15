@@ -8,6 +8,7 @@ struct ChatPresentation: Equatable {
     var author: MessageAuthor?
     var prompt: String?
     var group = false
+    var grouping = ChatGrouping()
 }
 
 /// MA-50. Only the message row observes streamed text. The timeline continues
@@ -15,6 +16,8 @@ struct ChatPresentation: Equatable {
 struct ChatMessageRow<Details: View>: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
+    @Environment(\.veilFontScale) private var fontScale
+    @Environment(\.dynamicTypeSize) private var typeSize
     let chat: ChatPresentation
     let item: VPItem
     let store: ThreadStore
@@ -32,53 +35,48 @@ struct ChatMessageRow<Details: View>: View {
     private var long: Bool { item.text.count > 600 || item.text.split(separator: "\n").count > 10 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            if sent {
-                HStack(alignment: .top, spacing: 7) {
-                    ChatStamp(ms: timestamp).fixedSize().padding(.top, 10)
-                    outgoing
-                }
-                .padding(.top, 14)
-                .overlay(alignment: .topLeading) { floatingTools }
-                .padding(.top, -14)
-                .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in min(660, width * 0.73 + 52) }
-            } else if let author = chat.author {
-                MemberAvatarView(author, size: 26, active: item.status == .inProgress)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(verbatim: author.name)
-                            .font(.system(size: 12.5, weight: .medium))
+        let wide = !sent && ((item.text.contains("|") && item.text.contains("\n")) || item.text.contains("```") || item.text.contains("~~~"))
+        ChatMessageFrame(author: chat.author, ms: timestamp, grouping: chat.grouping,
+                         active: item.status == .inProgress, wide: wide) {
+            if sent { outgoing } else { incoming }
+        } actions: {
+            if canAct {
+                ViewThatFits(in: .horizontal) {
+                    toolbar.fixedSize()
+                    Menu { menuActions } label: {
+                        Image(systemName: copied ? "checkmark" : "ellipsis")
                             .foregroundStyle(VeilTheme.chatInk)
-                            .lineLimit(1)
-                        if let label = author.removedLabel {
-                            Text(verbatim: label)
-                                .font(.caption)
-                                .foregroundStyle(VeilTheme.chatInk)
-                        }
-                        ChatStamp(ms: timestamp).fixedSize()
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
-                    .padding(.leading, 11)
-                    incoming
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 28, height: 28)
+                    .accessibilityLabel(Text("topbar.actions"))
                 }
-                .overlay(alignment: .topTrailing) { floatingTools }
+                .opacity(hovering || copied || showingDetails ? 1 : 0)
             }
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .popover(isPresented: $showingDetails) { details.padding(12) }
-        .contextMenu {
-            if canAct {
-                Button("team.chat.reply", action: reply)
-                Button(VeilLabels.string("message.copy"), action: copy)
-                if let edit { Button(VeilLabels.string("message.edit_resend")) { edit(item) } }
-                if metadata != nil { Button("topbar.actions") { showingDetails = true } }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: sent ? .trailing : .leading)
+        .contextMenu { if canAct { menuActions } }
+        .accessibilityActions { if canAct { menuActions } }
     }
 
-    @ViewBuilder private var floatingTools: some View {
-        if canAct, hovering || copied || showingDetails { toolbar }
+    @ViewBuilder private var menuActions: some View {
+        Button("team.chat.reply", action: reply)
+        Button(VeilLabels.string("message.copy"), action: copy)
+        if let edit { Button(VeilLabels.string("message.edit_resend")) { edit(item) } }
+        if metadata != nil { Button("topbar.actions") { showingDetails = true } }
+        ForEach(["👍", "❤️", "😂"], id: \.self) { emoji in
+            Button("team.chat.insert \(emoji)") { insert(emoji) }
+        }
+    }
+
+    private func insert(_ emoji: String) {
+        host.draft(for: store.threadID).text += emoji
+        window.focusComposer()
     }
 
     private var outgoing: some View {
@@ -101,8 +99,9 @@ struct ChatMessageRow<Details: View>: View {
                             .background(.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     }
                     Text(verbatim: parts.body)
-                        .font(.system(size: 14))
-                        .lineSpacing(4)
+                        .font(.system(size: ChatLayout.bodySize * fontScale * VeilDynamicType.multiplier(for: typeSize)))
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
                         .lineLimit(long && !expanded ? 8 : nil)
                         .textSelection(.enabled)
                     if long || parts.quote != nil {
@@ -113,9 +112,7 @@ struct ChatMessageRow<Details: View>: View {
                     loadMore
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
-                .background(VeilTheme.chatSent, in: RoundedRectangle(cornerRadius: 18))
+                .chatBubble(sent: true, grouping: chat.grouping)
             }
         }
     }
@@ -132,13 +129,10 @@ struct ChatMessageRow<Details: View>: View {
                 .padding(9)
                 .background(VeilTheme.primaryText.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
             }
-            MarkdownView(item.text).equatable()
+            MarkdownView(item.text, fontSize: ChatLayout.bodySize).equatable()
             loadMore
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
-        .background(VeilTheme.chatReceived, in: RoundedRectangle(cornerRadius: 18))
-        .containerRelativeFrame(.horizontal) { width, _ in min(640, max(160, min(width * 0.73, width - 84))) }
+        .chatBubble(sent: false, grouping: chat.grouping)
     }
 
     @ViewBuilder private var loadMore: some View {
@@ -162,8 +156,7 @@ struct ChatMessageRow<Details: View>: View {
         HStack(spacing: 1) {
             ForEach(["👍", "❤️", "😂"], id: \.self) { emoji in
                 Button {
-                    host.draft(for: store.threadID).text += emoji
-                    window.focusComposer()
+                    insert(emoji)
                 } label: {
                     Text(verbatim: emoji).frame(width: 28, height: 26)
                 }

@@ -3,45 +3,110 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
 
 jobs:
   verify:
-    # Veil builds against the newest macOS SDK (FoundationModels, glass effects),
-    # so the runner image is pinned and the newest installed Xcode is selected
-    # explicitly instead of trusting the image default.
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Select the newest Xcode
-        run: |
-          xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
-          sudo xcode-select -s "$xcode"
-          xcodebuild -version
-          swift --version
-
-      # protoc regenerates VP code for check-proto; XcodeGen generates Veil.xcodeproj.
-      - name: Install tools
-        run: brew install protobuf xcodegen
-
-      - name: Check architecture, localization and generated code
-        run: make check
-
-      - name: Build every Swift target
-        run: make build
-
-      # Runs before the app build: without the CEF kernel the browser end-to-end tests skip.
-      - name: Test
-        run: make test
-
-      - name: Cache the CEF kernel
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-mac
+      - run: brew install protobuf
+      - name: Cache SwiftPM repositories and the pinned protobuf generator
         uses: actions/cache@v4
         with:
-          path: .build/browser
-          key: cef-${{ runner.os }}-${{ hashFiles('Scripts/build-browser.sh', 'Apps/VeilBrowserHost/**') }}
+          path: |
+            .build/repositories
+            .build/ci-tools/protoc-gen-swift
+          key: swiftpm-${{ env.XCODE_BUILD }}-${{ hashFiles('Package.resolved', 'Scripts/gen-proto.sh') }}
+      - name: Check architecture, localization and generated code
+        env:
+          PROTOC_GEN_SWIFT: .build/ci-tools/protoc-gen-swift
+        run: make check
+      - run: make build
+      - run: swift test --skip-build
 
-      - name: Build Veil.app
-        run: make app
+  package:
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-mac
+      - name: Cache Swift package sources
+        uses: actions/cache@v4
+        with:
+          path: .build/xcode-${{ matrix.arch }}/SourcePackages
+          key: packages-${{ env.XCODE_BUILD }}-${{ matrix.arch }}-${{ hashFiles('Package.resolved') }}
+      - name: Cache signed browser bundle
+        id: browser
+        uses: actions/cache@v4
+        with:
+          path: .build/browser/veil-browser.app
+          key: browser-${{ env.XCODE_BUILD }}-${{ matrix.arch }}-${{ hashFiles('Scripts/build-browser.sh', 'Apps/VeilBrowserHost/**') }}
+      - name: Install build tools
+        env:
+          CACHE_HIT: ${{ steps.browser.outputs.cache-hit }}
+        run: |
+          brew install xcodegen
+          if [[ "$CACHE_HIT" != true ]]; then
+            command -v cmake || brew install cmake
+            command -v ninja || brew install ninja
+          fi
+      - name: Build and verify DMG
+        env:
+          BROWSER_CACHE_HIT: ${{ steps.browser.outputs.cache-hit }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(awk -F'"' '/MARKETING_VERSION:/ {print $2}' project.yml)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
+          Scripts/package-dmg.sh "$ARCH" "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: dist
+      - name: Publish both builds and SHA-256 checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="Veil-${GITHUB_REF_NAME#v}"
+          sha256sum "$base-arm64.dmg" "$base-x86_64.dmg" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Veil $GITHUB_REF_NAME" --generate-notes \
+            --notes "Apple Silicon: arm64 · Intel: x86_64. Drag Veil into Applications. Ad-hoc signed, not notarized by Apple." \
+            "$base-arm64.dmg" "$base-x86_64.dmg" SHA256SUMS

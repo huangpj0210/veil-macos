@@ -60,8 +60,8 @@ extension HostStore {
     /// Saves a member, making it when it has no id. The failure is the
     /// caller's to show.
     @discardableResult
-    func save(member: VPTeamMember) async throws -> VPTeamMember {
-        let response: VPMemberResponse = try await request(.memberPut, VPMemberPutRequest.with { $0.member = member })
+    func save(member: VPTeamMember, commandID: String? = nil) async throws -> VPTeamMember {
+        let response: VPMemberResponse = try await request(.memberPut, VPMemberPutRequest.with { $0.member = member }, commandID: commandID)
         team.apply(response.member)
         return response.member
     }
@@ -97,8 +97,8 @@ extension HostStore {
 
     /// Makes a chat. The failure is the caller's to show.
     @discardableResult
-    func createChat(_ request: VPChatCreateRequest) async throws -> VPChatResponse {
-        let response: VPChatResponse = try await self.request(.chatCreate, request)
+    func createChat(_ request: VPChatCreateRequest, commandID: String? = nil) async throws -> VPChatResponse {
+        let response: VPChatResponse = try await self.request(.chatCreate, request, commandID: commandID)
         if response.hasChat { team.apply(response.chat) }
         return response
     }

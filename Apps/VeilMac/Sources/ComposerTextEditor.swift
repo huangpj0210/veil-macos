@@ -14,6 +14,7 @@ struct ComposerTextView: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var focused: Bool
     @Binding var isComposing: Bool
+    var minimumHeight: CGFloat = Self.minHeight
     var enabled: Bool = true
     let emojiTarget: ComposerEmojiTarget
     let focusRequest: Int
@@ -65,8 +66,12 @@ struct ComposerTextView: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let coordinator = context.coordinator
+        let changedMinimum = coordinator.parent.minimumHeight != minimumHeight
         coordinator.parent = self
         guard let textView = coordinator.textView else { return }
+        if !textView.hasMarkedText(), changedMinimum || height < minimumHeight || (text.isEmpty && height != minimumHeight) {
+            coordinator.measure()
+        }
         if textView.isEditable != enabled {
             textView.isEditable = enabled
         }
@@ -213,7 +218,7 @@ struct ComposerTextView: NSViewRepresentable {
             let bounds = (string as NSString).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude),
                                                            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
             let natural = ceil(bounds.height) + textView.textContainerInset.height * 2
-            let next = min(max(natural, ComposerTextView.minHeight), ComposerTextView.maxHeight)
+            let next = min(max(natural, parent.minimumHeight), ComposerTextView.maxHeight)
             textView.enclosingScrollView?.hasVerticalScroller = natural > ComposerTextView.maxHeight
             guard abs(next - parent.height) > 0.5 else { return }
             Task { @MainActor [weak self] in self?.parent.height = next }

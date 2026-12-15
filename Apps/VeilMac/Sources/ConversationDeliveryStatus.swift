@@ -23,6 +23,9 @@ struct ConversationDeliveryStatus: View {
                     Label("conversation.offline", systemImage: "bolt.horizontal.circle")
                         .foregroundStyle(VeilTheme.secondaryText)
                     Spacer(minLength: 4)
+                    if let failure = host.connectionError {
+                        Text(verbatim: ErrorText.describe(failure)).fixedSize(horizontal: false, vertical: true)
+                    }
                     Button("host.retry") { host.retryNow() }
                         .disabled(host.connection == .connecting)
                 }

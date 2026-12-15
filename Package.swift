@@ -71,7 +71,8 @@ let package = Package(
         .target(name: "VeilWorkspace", dependencies: ["VeilSystem"], path: "\(hostKit)/Sources/VeilWorkspace"),
         .target(name: "VeilToolchain", dependencies: ["VeilSystem"], path: "\(hostKit)/Sources/VeilToolchain"),
         // The browser control layer over the CEF kernel (§10.4, design doc 03).
-        .target(name: "VeilSurfaces", dependencies: ["VeilEngine", "VeilSystem", "VeilProtocol"], path: "\(hostKit)/Sources/VeilSurfaces"),
+        .target(name: "CVeilFile", path: "\(hostKit)/Sources/CVeilFile"),
+        .target(name: "VeilSurfaces", dependencies: ["CVeilFile", "VeilEngine", "VeilSystem", "VeilProtocol"], path: "\(hostKit)/Sources/VeilSurfaces"),
         .target(
             name: "VeilHostServices",
             dependencies: ["VeilEngine", "VeilProviders", "VeilWorkspace", "VeilToolchain", "VeilSystem", "VeilSurfaces",

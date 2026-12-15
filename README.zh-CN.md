@@ -6,7 +6,7 @@
 
 在 Mac 上通过常驻后台的本地守护进程（`veild`）并行驱动多个编码智能体。全栈原生 Swift（`SwiftUI` + `AppKit`）构建，纯本地运行、零云端中继、零遥测、无商业订阅与账号体系绑定。
 
-- **运行环境**：macOS 14+ · 仅 Apple Silicon（`arm64`）
+- **运行环境**：macOS 14+ · Apple Silicon（`arm64`）和 Intel（`x86_64`）
 - **技术栈**：Swift 6 · Protobuf（基于 Unix 域套接字的 `VP` 协议）· SQLite（`GRDB`）· CEF Alloy（`CALayerHost`）
 - **开源协议**：[Apache-2.0](./LICENSE)
 
@@ -118,11 +118,15 @@ Veil 直接运行**未经修改的官方 CLI**（自带订阅或密钥）：支�
 
 ---
 
+## 安装 Veil
+
+从 [GitHub Releases](https://github.com/veildawn/veil-macos/releases) 下载对应的 DMG。Apple Silicon 选 `arm64`，Intel 选 `x86_64`。打开镜像，把 Veil 拖入「应用程序」。当前构建使用临时签名，未经 Apple 公证，macOS 可能会拦截首次启动。
+
 ## 从源码构建
 
 ### 环境要求
 
-- **macOS 14+**，仅支持 **Apple Silicon（`arm64`）**
+- **macOS 14+**，支持 **Apple Silicon 和 Intel**
 - **Xcode**（含 **Swift 6** 工具链）
 - **Homebrew 构建工具**（用于生成应用工程与编译浏览器内核）：
 
@@ -145,7 +149,7 @@ make check   # 运行架构边界、国际化词条与 Protobuf 一致性检查
 编译内嵌 CEF 浏览器内核并构建完整的 `Veil.app`：
 
 ```bash
-make browser # 拉取经 SHA-256 校验的 CEF arm64 二进制并编译 .build/browser/veil-browser.app
+make browser # 拉取经 SHA-256 校验的 当前架构的 CEF 二进制并编译 .build/browser/veil-browser.app
 make app     # 通过 XcodeGen 生成 Veil.xcodeproj 并构建 Veil.app
 ```
 
@@ -173,6 +177,12 @@ veil doctor                                   # 运行宿主与本机环境诊�
 执行 `veil --help` 查看完整子命令列表（`approve`、`deny`、`git`、`workspace`、`wait`、`window`、`share`、`task`、`schedule`、`secret`）。
 
 ---
+
+### 打包与发布
+
+本地运行 `Scripts/package-dmg.sh arm64 0.1.0` 或 `Scripts/package-dmg.sh x86_64 0.1.0`，镜像输出到 `dist/`。两个架构共用生成的工程和浏览器目录，在同一工作区中请依次执行。
+
+CI 并行执行测试和两个架构的打包任务。手动触发仅生成构建产物。推送形如 `v0.1.0` 的标签后，所有检查通过才会将两个 DMG 和 `SHA256SUMS` 发布到 GitHub Releases。
 
 ## 设计原则与合规边界
 

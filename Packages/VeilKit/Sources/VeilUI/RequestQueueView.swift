@@ -12,6 +12,7 @@ public struct RequestDockView: View {
     public let requests: [VPRuntimeRequest]
     @Bindable public var draftStore: RequestDraftStore
     public let menuBar: Bool
+    public let compact: Bool
     public let onOpenThread: (() -> Void)?
     public let respond: (String, VPDecision) async -> Bool
 
@@ -22,6 +23,7 @@ public struct RequestDockView: View {
         requests: [VPRuntimeRequest],
         draftStore: RequestDraftStore,
         menuBar: Bool = false,
+        compact: Bool = false,
         onOpenThread: (() -> Void)? = nil,
         respond: @escaping (String, VPDecision) async -> Bool
     ) {
@@ -29,6 +31,7 @@ public struct RequestDockView: View {
         self.requests = requests
         self.draftStore = draftStore
         self.menuBar = menuBar
+        self.compact = compact
         self.onOpenThread = onOpenThread
         self.respond = respond
     }
@@ -45,6 +48,11 @@ public struct RequestDockView: View {
             }
 
             if requests.count > 1, let activeRequest {
+                if compact {
+                    RequestQueuePager(queueIndex: activeIndex, queueCount: requests.count) { index in
+                        if requests.indices.contains(index) { draftStore.selectRequest(requests[index].id, in: threadID) }
+                    }
+                }
                 queueStrip(activeID: activeRequest.id)
             }
 
@@ -56,7 +64,7 @@ public struct RequestDockView: View {
                     RequestCard(
                         activeRequest,
                         draft: draft,
-                        compact: false,
+                        compact: compact,
                         menuBar: menuBar,
                         queueIndex: activeIndex,
                         queueCount: requests.count,
@@ -76,36 +84,43 @@ public struct RequestDockView: View {
     }
 
     private func queueStrip(activeID: String) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(Array(requests.enumerated()), id: \.element.id) { idx, req in
-                    let isSelected = req.id == activeID
-                    let hasDraft = draftStore.draft(for: req).hasAnyInput(for: req)
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                            draftStore.selectRequest(req.id, in: threadID)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(Array(requests.enumerated()), id: \.element.id) { idx, req in
+                        let isSelected = req.id == activeID
+                        let hasDraft = draftStore.draft(for: req).hasAnyInput(for: req)
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                                draftStore.selectRequest(req.id, in: threadID)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: req.risk == .high ? "exclamationmark.triangle.fill" :
+                                        hasDraft ? "pencil" : ApprovalCardPresentation.iconName(for: req))
+                                    .font(.caption)
+                                    .foregroundStyle(req.risk == .high ? VeilTheme.danger : VeilTheme.secondaryText)
+                                Text(verbatim: req.sourceLabel.isEmpty ? VeilLabels.requestKind(req.kind) : req.sourceLabel)
+                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1).frame(maxWidth: 150)
+                                Text(verbatim: "\(idx + 1)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(VeilTheme.tertiaryText)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(VeilTheme.primaryText)
+                            .background(isSelected ? VeilTheme.accent.opacity(0.14) : VeilTheme.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(isSelected ? VeilTheme.accent.opacity(0.6) : VeilTheme.border))
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(hasDraft ? VeilTheme.accent : VeilTheme.warning)
-                                .frame(width: 6, height: 6)
-                            Text(verbatim: req.sourceLabel.isEmpty ? VeilLabels.requestKind(req.kind) : req.sourceLabel)
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                            Text(verbatim: "\(idx + 1)")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(VeilTheme.tertiaryText)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .foregroundStyle(VeilTheme.primaryText)
-                        .background(isSelected ? VeilTheme.accent.opacity(0.14) : VeilTheme.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(isSelected ? VeilTheme.accent.opacity(0.6) : VeilTheme.border))
+                        .buttonStyle(.plain)
+                        .id(req.id)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityIdentifier("request.queue." + req.id)
                     }
-                    .buttonStyle(.plain)
                 }
             }
+            .onChange(of: activeID, initial: true) { proxy.scrollTo(activeID, anchor: .center) }
         }
     }
 

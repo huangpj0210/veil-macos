@@ -88,7 +88,7 @@ extension TeamService {
 
     /// Makes a chat, or continues the direct chat a member already has, and
     /// starts it with `initial` when there is one.
-    func create(_ request: VPChatCreateRequest, initial: MessageInput?) async throws -> VPChatResponse {
+    func create(_ request: VPChatCreateRequest, initial: MessageInput?, receipt: AtomicHostReceipt<VPChatResponse>? = nil) async throws -> VPChatResponse {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
         if request.kind == .direct {
             guard !request.memberID.isEmpty else { throw DomainError(VPErrorCode.invalidArgument, ["field": "member_id"]) }
@@ -127,7 +127,7 @@ extension TeamService {
             $0.leadMemberID = lead
             $0.title = Self.clipped(request.title).isEmpty ? Self.clipped(project.name) : Self.clipped(request.title)
         }
-        return try await open(chat, projectID: projectID, speakerID: speaker, named: !request.initialMemberID.isEmpty, initial: initial)
+        return try await open(chat, projectID: projectID, speakerID: speaker, named: !request.initialMemberID.isEmpty, initial: initial, receipt: receipt)
     }
 
     private func openDirect(memberID: String, title: String) async throws -> VPChatResponse {
@@ -151,28 +151,39 @@ extension TeamService {
     /// thread has no mode of its own, so each member's ceiling is the cap.
     /// The chat is on record before the first message goes in: a member's
     /// turn reads the chat when it starts, and that can be moments later.
-    private func open(_ chat: VPTeamChat, projectID: ProjectID?, speakerID: String, named: Bool, initial: MessageInput?) async throws -> VPChatResponse {
+    private func open(_ chat: VPTeamChat, projectID: ProjectID?, speakerID: String, named: Bool, initial: MessageInput?, receipt: AtomicHostReceipt<VPChatResponse>? = nil) async throws -> VPChatResponse {
         guard let speaker = try self.member(id: speakerID) else { throw DomainError(VPErrorCode.teamMemberNotFound, ["member": speakerID]) }
         let role = try Self.assign(speaker, instances: await processor.read { $0.instances }, now: clock())
         var spec = NewThread(projectID: projectID, title: chat.title, workMode: .direct, workspaceMode: .main,
                              selection: role.selection, runtimeMode: .fullAccess)
         spec.chat = ChatBinding(kind: chat.kind == .group ? .group : .direct)
-        let receipt = try await processor.submit(.createThread(spec), origin: .local)
-        guard case let .thread(threadID, _) = receipt.result else { throw DomainError(VPErrorCode.hostInternal) }
-        var saved = chat
-        saved.id = threadID.rawValue
-        saved.createdAtMs = VPMap.millis(clock())
-        saved.updatedAtMs = saved.createdAtMs
-        // A member can be deleted while the thread is being allocated.
-        if let removed = try saved.memberIds.first(where: { try member(id: $0) == nil }) {
-            _ = try? await processor.submit(.setLifecycle(threadID: threadID, lifecycle: .archived, pinned: nil), origin: .system)
-            throw DomainError(VPErrorCode.teamMemberNotFound, ["member": removed])
+        if var message = initial {
+            message.role = role
+            message.cause = .init(named ? .mention : .lead)
+            spec.initialMessage = message
         }
-        try save(saved)
-        broadcast(updatedChat: [saved])
-        let turnID = try await deliver(initial, to: saved, threadID: threadID, memberID: speakerID,
-                                       cause: .init(saved.kind == .direct ? .user : (named ? .mention : .lead)))
-        return VPChatResponse.with { $0.chat = saved; $0.threadID = saved.id; $0.turnID = turnID?.rawValue ?? "" }
+        let now = VPMap.millis(clock())
+        let response: VPChatResponse = try await processor.submitAtomically(.createThread(spec), origin: .local) { db, result in
+            guard case let .thread(id, turn) = result.result else { throw DomainError(VPErrorCode.hostInternal) }
+            for memberID in chat.memberIds {
+                guard let bytes = try Data.fetchOne(db, sql: "SELECT data FROM team_member WHERE id = ?", arguments: [memberID]) else {
+                    throw DomainError(VPErrorCode.teamMemberNotFound, ["member": memberID])
+                }
+                if memberID == speakerID, try VPTeamMember(serializedBytes: bytes) != speaker {
+                    throw DomainError(VPErrorCode.invalidArgument, ["field": "member_id"])
+                }
+            }
+            var saved = chat
+            saved.id = id.rawValue
+            saved.createdAtMs = now
+            saved.updatedAtMs = now
+            try Self.write(saved, into: db)
+            let response = VPChatResponse.with { $0.chat = saved; $0.threadID = saved.id; $0.turnID = turn?.rawValue ?? "" }
+            try receipt?.write(response, in: db)
+            return response
+        }
+        broadcast(updatedChat: [response.chat])
+        return response
     }
 
     /// The first message of a chat, or one sent to a chat that already exists.
@@ -279,7 +290,8 @@ extension TeamService {
         guard await processor.read({ $0.threads[found.threadID] != nil }) else {
             throw DomainError(VPErrorCode.threadNotFound, ["thread": found.chat.id])
         }
-        let (removedChat, removedRules, removedTasks) = try await pool.write { db -> (Bool, [String], [String]) in
+        let archive = Command.setLifecycle(threadID: found.threadID, lifecycle: .archived, pinned: nil)
+        let (removedChat, removedRules, removedTasks) = try await processor.submitAtomically(archive, origin: .local) { db, _ in
             guard try Int.fetchOne(db, sql: "SELECT 1 FROM team_chat WHERE id = ?", arguments: [found.chat.id]) != nil else {
                 throw DomainError(VPErrorCode.teamChatNotFound, ["chat": found.chat.id])
             }
@@ -290,7 +302,6 @@ extension TeamService {
             try receipt?.write((), in: db)
             return (chatRemoved, rules, tasks)
         }
-        _ = try await processor.submit(.setLifecycle(threadID: found.threadID, lifecycle: .archived, pinned: nil), origin: .local)
         if removedChat || !removedRules.isEmpty {
             broadcast(removedChatIDs: removedChat ? [found.chat.id] : [], removedRuleIDs: removedRules)
         }
@@ -309,7 +320,9 @@ extension TeamService {
             throw DomainError(VPErrorCode.teamMemberNotFound, ["member": memberID])
         }
         let updatedMs = VPMap.millis(clock())
-        let (updated, archived, removedRules, removedTasks) = try await pool.write { db -> ([VPTeamChat], [ThreadID], [String], [String]) in
+        let direct = try directChat(memberID: memberID).flatMap { ThreadID(validating: $0.id) }
+        typealias Removal = ([VPTeamChat], [ThreadID], [String], [String])
+        let remove: @Sendable (Database) throws -> Removal = { db in
             guard try Data.fetchOne(db, sql: "SELECT data FROM team_member WHERE id = ?", arguments: [member.id]) != nil else {
                 throw DomainError(VPErrorCode.teamMemberNotFound, ["member": member.id])
             }
@@ -338,11 +351,20 @@ extension TeamService {
             _ = try db.execute(sql: "DELETE FROM team_memory WHERE member_id = ?", arguments: [member.id])
             _ = try db.execute(sql: "DELETE FROM team_member WHERE id = ?", arguments: [member.id])
             try receipt?.write((), in: db)
+            // Roll back if the direct chat changed while awaiting the processor.
+            guard archived == (direct.map { [$0] } ?? []) else {
+                throw DomainError(VPErrorCode.invalidArgument, ["field": "member_id"])
+            }
             return (updated, archived, rules, tasks)
         }
-        for threadID in archived {
-            _ = try? await processor.submit(.setLifecycle(threadID: threadID, lifecycle: .archived, pinned: nil), origin: .system)
+        let result: Removal
+        if let direct {
+            let archive = Command.setLifecycle(threadID: direct, lifecycle: .archived, pinned: nil)
+            result = try await processor.submitAtomically(archive, origin: .system) { db, _ in try remove(db) }
+        } else {
+            result = try await pool.write(remove)
         }
+        let (updated, archived, removedRules, removedTasks) = result
         // What the member handed out still runs. Its results go to the lead of each chat.
         for chat in updated {
             await followLead(of: chat)

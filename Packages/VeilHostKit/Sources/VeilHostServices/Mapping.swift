@@ -484,6 +484,16 @@ enum VPMap {
             $0.command = record.command ?? ""
             $0.cwd = record.cwd ?? ""
             $0.reason = record.reason ?? ""
+            if let scope = record.threadReadScope {
+                $0.threadReadScope = .with {
+                    $0.targetThreadID = scope.target?.rawValue ?? ""
+                    if let value = scope.afterOrdinal { $0.afterOrdinal = value }
+                    if let value = scope.beforeOrdinal { $0.beforeOrdinal = value }
+                    if let value = scope.limit { $0.limit = value }
+                    $0.queryHidden = scope.queryHidden
+                    $0.incomplete = scope.incomplete
+                }
+            }
             $0.paths = record.paths
             $0.options = record.options.map { option in
                 .with {

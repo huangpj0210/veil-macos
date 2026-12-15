@@ -4,6 +4,10 @@ import VeilProtocol
 import VeilUI
 
 extension VPProviderInstance {
+    var installSourceLabel: String? {
+        installedAppVersion.isEmpty ? VeilLabels.installSource(installSource) : String(localized: "agents.macos_app")
+    }
+
     var manualUpdateHint: Bool {
         state == .cannotAutoUpdate || installSource == .versionManager || installSource == .unknown
     }

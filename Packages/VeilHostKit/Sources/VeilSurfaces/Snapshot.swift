@@ -522,7 +522,7 @@ struct SnapshotBuilder: Sendable {
                 layout.byIndex[index] = backend[index]
                 if entry.positioned, entry.visible, entry.pointerEvents { layout.positioned.append(entry) }
                 if let child = contentDocuments[index] {
-                    offsets[child] = (rect.minX, rect.minY)
+                    offsets[child] = (Double(rect.minX), Double(rect.minY))
                     childDocsInDocument.append(child)
                 }
             }

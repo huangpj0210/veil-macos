@@ -1,0 +1,11 @@
+name: Set up macOS
+description: Select the newest installed Xcode and identify the toolchain for caching.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        xcode="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+        sudo xcode-select -s "$xcode"
+        xcodebuild -version
+        echo "XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_ENV"

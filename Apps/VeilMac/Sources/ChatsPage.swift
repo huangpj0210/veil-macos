@@ -21,8 +21,9 @@ final class TeamSeen {
         Int64(((seen[chatID] ?? 0) * 1000).rounded())
     }
 
-    func markSeen(_ chatID: String) {
-        seen[chatID] = Date().timeIntervalSince1970
+    func markSeen(_ chatID: String, through completion: Int64) {
+        guard completion > lastSeen(chatID) else { return }
+        seen[chatID] = Double(completion) / 1000
         defaults.set(seen, forKey: Self.storageKey)
     }
 }
@@ -33,34 +34,27 @@ struct ChatsPage: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
     let chatID: String?
-    @State private var panelOverrides: [String: Bool] = [:]
     @State private var notes = TeamNoteSessions()
     @State private var memberEditor: MemberEditorTarget?
     @State private var sheet: TeamSheet?
     @State private var resetting: VPTeamChat?
     @State private var deletingChat: VPTeamChat?
-    @State private var taskID: String?
     @State private var choosing = false
 
-    private struct ReadMarker: Equatable {
-        let chatID: String
-        let completedAt: Int64
+    private func openTask(_ threadID: String) {
+        guard let task = host.shell.threads[threadID], !task.parentThreadID.isEmpty else { return }
+        window.chatTasks[task.parentThreadID] = threadID
     }
-
-    private func openTask(_ threadID: String) { taskID = threadID }
 
     var body: some View {
         let chat = host.team.model.selectedChat(id: chatID)
         let thread = chat.flatMap { host.shell.threads[$0.id] }
-        let seen = thread.flatMap { thread in
-            TeamPlan.presence(of: thread) == .working ? nil : ReadMarker(chatID: thread.id, completedAt: thread.turnCompletedAtMs)
-        }
         VStack(spacing: 0) {
             TopBar {
                 EmptyView()
             } trailing: {
                 if let thread {
-                    Menu { ThreadActions(thread: thread, chat: true) } label: {
+                    Menu { ThreadActions(thread: thread) } label: {
                         Image(systemName: "ellipsis").frame(width: 26, height: 26)
                     }
                     .menuStyle(.button)
@@ -75,13 +69,16 @@ struct ChatsPage: View {
             .background(VeilTheme.chatSidebar)
             GeometryReader { geometry in
                 let width = geometry.size.width
-                let task = taskID.flatMap { host.shell.threads[$0] }
-                let split = task.map { $0.parentThreadID == chat?.id } ?? false
-                let listWidth = split && width < 1050 ? 0 : min(280, max(226, width * 0.226))
+                let taskID = chat.flatMap { TeamPlan.visibleTask(window.chatTasks[$0.id], chatID: $0.id, threads: host.shell.threads) }
+                let split = taskID != nil
+                let preferredListWidth = min(280, max(226, width * 0.226))
                 let panelVisible = chat.map { chat in
-                    panelOverrides[chat.id] ?? defaultPanelVisible(chat, width: width)
+                    window.chatPanels[chat.id] ?? defaultPanelVisible(chat, width: width)
                 } ?? false
                 let detailsWidth = !split && panelVisible && chat != nil ? min(360, max(300, width * 0.288)) : 0
+                // Keep the conversation readable when the inspector opens in a compact window.
+                let hideList = split ? width < 1050 : detailsWidth > 0 && width - detailsWidth - preferredListWidth < 365
+                let listWidth = hideList ? 0 : preferredListWidth
                 let available = width - listWidth - detailsWidth
                 let columns = WorkspaceColumns(width: split ? available / 2 : available, sidebar: nil, inspector: .hidden)
                 HStack(spacing: 0) {
@@ -95,7 +92,7 @@ struct ChatsPage: View {
                             HSplitView {
                                 conversation(chat, columns: columns, panelVisible: panelVisible)
                                     .frame(minWidth: 365)
-                                TeamTaskPane(threadID: taskID, columns: columns, selectTask: openTask, close: { self.taskID = nil })
+                                TeamTaskPane(threadID: taskID, columns: columns, selectTask: openTask, close: { window.chatTasks[chat.id] = nil })
                                     .frame(minWidth: 360, idealWidth: 490, maxWidth: 720)
                             }
                         } else {
@@ -104,7 +101,7 @@ struct ChatsPage: View {
                                 TeamRightPanel(chat: chat, notes: notes, editMember: { memberEditor = .edit($0) },
                                                showSettings: { sheet = .groupSettings(chat) },
                                                editRule: { sheet = .rule(chat: chat, target: $0) }, openTask: openTask,
-                                               closePanel: { panelOverrides[chat.id] = false })
+                                               closePanel: { window.chatPanels[chat.id] = false })
                                     .frame(width: detailsWidth)
                                     .overlay(alignment: .leading) { Divider() }
                             }
@@ -119,11 +116,7 @@ struct ChatsPage: View {
         }
         .background(VeilTheme.background)
         .onChange(of: chat?.id, initial: true) {
-            taskID = nil
             if let chat { window.lastChatID = chat.id }
-        }
-        .onChange(of: seen, initial: true) {
-            if let seen { TeamSeen.shared.markSeen(seen.chatID) }
         }
         .sheet(isPresented: $choosing) { NewChatPicker() }
         .sheet(item: $memberEditor) { MemberEditor(target: $0, members: host.team.members) }
@@ -160,13 +153,19 @@ struct ChatsPage: View {
     }
 
     private func conversation(_ chat: VPTeamChat, columns: WorkspaceColumns, panelVisible: Bool) -> some View {
-        VStack(spacing: 0) {
+        let taskID = TeamPlan.visibleTask(window.chatTasks[chat.id], chatID: chat.id, threads: host.shell.threads)
+        return VStack(spacing: 0) {
             ChatHeader(chat: chat, showsDetails: panelVisible && taskID == nil) {
                 if taskID != nil {
-                    taskID = nil
-                    panelOverrides[chat.id] = true
+                    window.chatTasks[chat.id] = nil
+                    window.chatPanels[chat.id] = true
                 } else {
-                    panelOverrides[chat.id] = !panelVisible
+                    window.chatPanels[chat.id] = !panelVisible
+                }
+            }
+            if host.isConnected, host.shell.hasSnapshot, host.shell.threads[chat.id] == nil {
+                Button("thread.action.reopen") {
+                    Task { await host.setLifecycle(thread: chat.id, lifecycle: .active, recordUndo: false) }
                 }
             }
             ThreadPage(store: host.threadStore(for: chat.id), columns: columns, chat: chat, openTask: openTask)

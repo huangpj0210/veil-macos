@@ -49,7 +49,7 @@ public struct AgentSetupProgress: Sendable, Equatable {
         guard flow.action == .update || flow.action == .install else { return nil }
         switch flow.phase {
         case .running:
-            if flow.showsTerminalInput, !flow.promptID.isEmpty, hasVisiblePromptRow,
+            if flow.showsTerminalInput, !flow.promptID.isEmpty, (hasVisiblePromptRow || flow.stepAction == .login),
                [.terminal, .line, .confirm].contains(flow.interaction) { return .input }
             if flow.step == 0 { return .starting }
             if flow.stepAction == .login { return .authorizing }
@@ -73,6 +73,11 @@ public struct AgentSetupProgress: Sendable, Equatable {
     /// Use the same terminal for the log and metrics. Parse completed rows
     /// once, plus the newest frame even when the transcript starts mid-redraw.
     public mutating func receive(_ event: VPProviderSetupUpdate, screen: inout TerminalScreen) {
+        if event.flow.stepAction == .login || event.flow.action == .login {
+            screen.reset()
+            hasVisiblePromptRow = false
+            return
+        }
         if event.reset {
             screen.reset()
             hasVisiblePromptRow = false

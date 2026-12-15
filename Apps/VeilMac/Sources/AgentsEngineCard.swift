@@ -18,6 +18,13 @@ struct AgentEngineHeaderCard: View {
     private var primary: VPProviderInstance { group.primary }
     private var next: SetupNextStep? { SetupNextStep.of(primary, running: setup.isRunning) }
 
+    private var appUpdateURL: URL? {
+        guard !primary.installedAppVersion.isEmpty, !primary.checkedUpdateVersion.isEmpty,
+              primary.executablePath.hasSuffix(".app"),
+              [.cannotAutoUpdate, .notLoggedIn, .versionTooLow].contains(primary.state) else { return nil }
+        return URL(fileURLWithPath: primary.executablePath, isDirectory: true)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ViewThatFits(in: .horizontal) {
@@ -69,7 +76,7 @@ struct AgentEngineHeaderCard: View {
                         } else {
                             Text(verbatim: String(localized: "agents.version \(primary.updateFromVersion)"))
                         }
-                        if let source = VeilLabels.installSource(primary.installSource) {
+                        if let source = primary.installSourceLabel {
                             Text(verbatim: "·")
                             Text(verbatim: source)
                         }
@@ -97,7 +104,9 @@ struct AgentEngineHeaderCard: View {
     }
 
     @ViewBuilder private var engineActionControl: some View {
-        if setup.isRunning && setup.setupStage != nil {
+        if setup.loginProgress?.active == true {
+            Button("login.details", action: onShowOutput).buttonStyle(PrimaryCapsuleStyle())
+        } else if setup.isRunning && setup.setupStage != nil {
             Button(setup.detailsTitle, action: onShowOutput).buttonStyle(PrimaryCapsuleStyle())
         } else if setup.isRunning {
             HStack(spacing: 6) {
@@ -117,6 +126,18 @@ struct AgentEngineHeaderCard: View {
                 .overlay(Capsule().strokeBorder(VeilTheme.border))
         } else if group.isSynthetic {
             EmptyView()
+        } else if let appUpdateURL {
+            Button("agents.open_for_update \(VeilLabels.driver(group.driver))") {
+                Task {
+                    do {
+                        _ = try await NSWorkspace.shared.openApplication(at: appUpdateURL, configuration: .init())
+                    } catch {
+                        NSAlert(error: error).runModal()
+                    }
+                }
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+            .disabled(host.connection != .connected)
         } else if primary.state == .notLoggedIn && primary.usesModelProviders && primary.availableVersion.isEmpty {
             Button("setup.action.configure_providers", action: onPrimarySetup)
                 .buttonStyle(PrimaryCapsuleStyle())
@@ -216,13 +237,16 @@ struct AgentEngineHeaderCard: View {
             .padding(10)
             .background(stage.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
         }
-        if !setup.isRunning || setup.setupStage == nil {
+        if setup.loginProgress?.active != true && (!setup.isRunning || setup.setupStage == nil) {
             providerCallout
         }
     }
 
     @ViewBuilder private var providerCallout: some View {
-        if primary.state == .updateAvailable {
+        if appUpdateURL != nil {
+            Label("agents.app_update_hint", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout).foregroundStyle(VeilTheme.secondaryText)
+        } else if primary.state == .updateAvailable {
             Label("agents.engine.non_disruptive_update", systemImage: "arrow.triangle.2.circlepath")
                 .font(.callout).foregroundStyle(VeilTheme.secondaryText)
         }
@@ -231,10 +255,10 @@ struct AgentEngineHeaderCard: View {
                 .font(.callout).foregroundStyle(VeilTheme.warning)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                 .background(VeilTheme.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
-        } else if primary.state == .cannotAutoUpdate {
+        } else if primary.state == .cannotAutoUpdate && appUpdateURL == nil {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(VeilTheme.warning)
-                Text(verbatim: String(localized: "agents.manual_update \(VeilLabels.installSource(primary.installSource) ?? VeilLabels.installSource(.unknown) ?? "")"))
+                Text(verbatim: String(localized: "agents.manual_update \(primary.installSourceLabel ?? VeilLabels.installSource(.unknown) ?? "")"))
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.primaryText)
                 Spacer(minLength: 8)

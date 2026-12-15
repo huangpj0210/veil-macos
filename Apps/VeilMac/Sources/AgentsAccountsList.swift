@@ -245,7 +245,9 @@ private struct AgentAccountCard: View {
     }
 
     @ViewBuilder private var middleInfo: some View {
-        if setup.isRunning, let stage = setup.setupStage {
+        if let login = setup.loginProgress, login.active {
+            Text(login.title).font(.callout).foregroundStyle(VeilTheme.link)
+        } else if setup.isRunning, let stage = setup.setupStage {
             SetupStatusLabel(setup: setup, stage: stage)
         } else if setup.isRunning, let flow = setup.flow {
             HStack(spacing: 6) {

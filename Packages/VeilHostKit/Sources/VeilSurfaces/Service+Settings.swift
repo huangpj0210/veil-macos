@@ -1,3 +1,4 @@
+import CVeilFile
 import Darwin
 import Foundation
 import VeilEngine

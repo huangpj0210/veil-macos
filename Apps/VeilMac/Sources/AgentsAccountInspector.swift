@@ -79,10 +79,12 @@ struct AgentAccountInspector: View {
                     .truncationMode(.middle)
                     .help(VeilLabels.instance(provider))
                 HStack(spacing: 8) {
-                    if provider.state == .ready {
+                    if provider.state == .ready && setup.loginProgress?.active != true {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(VeilTheme.added)
                     }
-                    if provider.state == .notLoggedIn && activeTab == .config && !provider.usesModelProviders {
+                    if let login = setup.loginProgress, login.active {
+                        (setup.providerStatus(for: provider)?.title ?? Text(login.title))
+                    } else if provider.state == .notLoggedIn && activeTab == .config && !provider.usesModelProviders {
                         Text("agents.log_in_hint")
                     } else {
                         Text(verbatim: VeilLabels.providerState(provider))
@@ -201,10 +203,21 @@ struct AgentAccountInspector: View {
                 .foregroundStyle(VeilTheme.secondaryText)
         } else {
             VStack(alignment: .leading, spacing: 14) {
-                if setup.isRunning, setup.setupStage == nil, let flow = setup.flow {
-                    setupProgressCard(flow)
-                } else if let outcome = setupOutcome {
-                    setupOutcomeCard(outcome)
+                if setup.providerStatus(for: provider) == nil {
+                    if let login = setup.loginProgress, login != .verified {
+                        HStack {
+                            Text(login.title)
+                            Spacer()
+                            Button("login.details", action: onShowOutput)
+                                .buttonStyle(PrimaryCapsuleStyle())
+                        }
+                        .padding(14)
+                        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+                    } else if setup.isRunning, setup.setupStage == nil, let flow = setup.flow {
+                        setupProgressCard(flow)
+                    } else if let outcome = setupOutcome {
+                        setupOutcomeCard(outcome)
+                    }
                 }
 
                 if provider.usesModelProviders {

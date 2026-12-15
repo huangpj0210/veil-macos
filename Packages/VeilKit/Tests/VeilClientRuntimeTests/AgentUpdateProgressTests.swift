@@ -228,6 +228,7 @@ extension AgentUpdateProgressTests {
         event.flow.command = "zcode login zai"
         event.output = Data("\r\nDownloading profile 9.9.9".utf8)
         progress.receive(event, screen: &screen)
+        #expect(screen.text.isEmpty)
         #expect(progress.stage(for: event.flow) == .authorizing)
         #expect(progress.reportedVersion == "4.2.1")
         event.flow.promptID = "test"

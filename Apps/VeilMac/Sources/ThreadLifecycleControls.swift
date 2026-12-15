@@ -46,7 +46,7 @@ struct UndoToastBar: View {
                 Button("action.undo") {
                     Task {
                         if let threadID = await host.undoLastLifecycleChange(),
-                           change.newLifecycle?.dismissesDisplayedThread == true {
+                           change.newLifecycle?.dismissesDisplayedThread == true, window.route != .board {
                             window.go(.thread(threadID))
                         }
                     }

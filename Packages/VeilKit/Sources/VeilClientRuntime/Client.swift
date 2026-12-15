@@ -636,3 +636,30 @@ public final class VPClient: Sendable {
         hello?.resume(throwing: error)
     }
 }
+
+/// Never include transport messages or untrusted payload bytes in the UI.
+public enum SubscriptionFailure {
+    public static func describe(_ error: Error?, operation: String) -> VPVeilError {
+        if let remote = error as? VPRemoteError { return remote.error }
+        switch error as? VPClient.Failure {
+        case let .handshakeRejected(detail): return detail
+        case .frameTooLarge: return .init(code: VPErrorCode.protocolFrameTooLarge)
+        case .unexpectedFrame: return .init(code: VPErrorCode.protocolInvalidPayload, args: ["op": operation])
+        default: return .init(code: VPErrorCode.connectionClosed)
+        }
+    }
+}
+
+/// Retain a command identity for an unchanged, unacknowledged form only.
+/// No prompt, attachment or member metadata is written to disk.
+public struct FormAttempt<Value: Equatable> {
+    private var pending: (Value, String)?
+    public init() {}
+    public mutating func command(for value: Value) -> String {
+        if let pending, pending.0 == value { return pending.1 }
+        let id = TypeID.make("cmd")
+        pending = (value, id)
+        return id
+    }
+    public mutating func clear() { pending = nil }
+}

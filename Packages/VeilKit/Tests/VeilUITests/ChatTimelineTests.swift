@@ -138,15 +138,10 @@ import VeilProtocol
         }
     }
 
-    @Test func oldAndUnknownAvatarSymbolsRenderWithoutRewritingProfiles() {
-        #expect(MemberAvatarStyle(token: "cat").form == .cat)
-        #expect(MemberAvatarStyle(token: "hare").form == .bunny)
-        #expect(MemberAvatarStyle(token: "bird").form == .drop)
-        // An existing SF Symbol called "fish" must keep its old look.
-        #expect(MemberAvatarStyle(token: "fish") == MemberAvatarStyle(form: .drop, eyes: .focus))
+    @Test func onlyVersionedAvatarTokensSelectCustomStyles() {
         #expect(MemberAvatarStyle(token: "v1.fish.round.1") == MemberAvatarStyle(form: .fish, eyes: .round))
         #expect(MemberAvatarStyle(token: "v1.cat.focus.0").animated == false)
-        for bad in ["", "missing", "v1.cat..1", "v1.bean.round.2", "v2.bird.glance.1"] {
+        for bad in ["", "missing", "cat", "hare", "bird", "fish", "v1.cat..1", "v1.bean.round.2", "v2.bird.glance.1"] {
             #expect(MemberAvatarStyle(token: bad) == MemberAvatarStyle(form: .bean))
         }
     }

@@ -36,6 +36,30 @@ private func makeProvider(_ id: String, driver: String, displayName: String = ""
 }
 
 @Suite struct AgentsDirectoryTests {
+    @MainActor @Test func sessionRecheckUpdatesListDetailAndAttentionCount() {
+        let shell = ShellStore()
+        let drivers = ["antigravity", "kimi"]
+        let old = drivers.map { makeProvider($0, driver: $0, models: [makeModel("cached")]) }
+        let other = (0..<7).map { makeProvider("other-\($0)", driver: "other-\($0)", state: .notLoggedIn) }
+        let builtIn = makeProvider("opencode", driver: "opencode", models: [makeModel("free")])
+        shell.apply(.with { $0.snapshot.providers = old + other + [builtIn] }, seq: 1)
+        func attention() -> Int {
+            AgentsDirectory.filtered(AgentsDirectory.groups(from: shell.providers.values), by: .attention).count
+        }
+        #expect(attention() == 7)
+        for (seq, phase) in [(UInt64(2), VPProviderSetupState.checking), (3, .notLoggedIn)] {
+            let updates = drivers.map { makeProvider($0, driver: $0, state: phase) }
+            shell.apply(.with { $0.delta.providers = updates }, seq: seq)
+            let groups = AgentsDirectory.groups(from: shell.providers.values)
+            for group in groups where drivers.contains(group.driver) {
+                #expect(group.readyCount == 0)
+                #expect(group.primary.state == phase && group.primary.models.isEmpty)
+            }
+        }
+        #expect(attention() == 9)
+        #expect(shell.providers[builtIn.id] == builtIn)
+    }
+
     @Test func signedOutBundleAppearsInUpdateFilter() {
         var agent = makeProvider("pin_z", driver: "zcode", state: .notLoggedIn)
         agent.version = "0.18.4"

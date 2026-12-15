@@ -277,6 +277,7 @@ public struct ACPDriver: ProviderDriver {
     public var kind: String { profile.kind }
     public var descriptor: DriverDescriptor {
         DriverDescriptor(supportsPassiveLoginCheck: profile.loginCheck != nil,
+                         requiresSessionForLogin: profile.loginCheck == nil,
                          receivesBuiltinMCP: true,
                          supportsCatalogHarvest: true,
                          harvestsSlashCommands: profile.catalogCommand == nil,

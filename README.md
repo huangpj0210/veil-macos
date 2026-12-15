@@ -6,7 +6,7 @@
 
 Run multiple AI coding agents in parallel from one native Mac workspace backed by a persistent local daemon (`veild`). Built in pure Swift (`SwiftUI` + `AppKit`), with zero cloud relays, zero telemetry, and no account or subscription lock-in.
 
-- **Platform**: macOS 14+ · Apple Silicon (`arm64`) only
+- **Platform**: macOS 14+ · Apple Silicon (`arm64`) and Intel (`x86_64`)
 - **Stack**: Swift 6 · Protobuf (`VP` over Unix domain sockets) · SQLite (`GRDB`) · CEF Alloy (`CALayerHost`)
 - **License**: [Apache-2.0](./LICENSE)
 
@@ -118,11 +118,15 @@ Built on CEF (Chromium Embedded Framework) Alloy with zero-copy `CALayerHost` su
 
 ---
 
+## Installing Veil
+
+Choose `arm64` for Apple Silicon or `x86_64` for Intel on [GitHub Releases](https://github.com/veildawn/veil-macos/releases). Open the DMG and drag Veil into Applications. These builds use ad-hoc signatures and have no Apple notarization. macOS may block the first launch.
+
 ## Building from Source
 
 ### Prerequisites
 
-- **macOS 14+** on **Apple Silicon (`arm64`)**
+- **macOS 14+** on **Apple Silicon or Intel**
 - **Xcode** with **Swift 6** toolchain
 - **Homebrew tools** (for building the full Mac app bundle and browser kernel):
 
@@ -145,7 +149,7 @@ make check   # Verifies architecture boundaries, i18n keys, and Protobuf freshne
 Build the embedded CEF browser kernel and full `Veil.app` bundle:
 
 ```bash
-make browser # Downloads SHA-256-verified CEF arm64 binary and builds .build/browser/veil-browser.app
+make browser # Downloads SHA-256-verified CEF binary for the host architecture and builds .build/browser/veil-browser.app
 make app     # Generates Veil.xcodeproj via XcodeGen and builds Veil.app
 ```
 
@@ -173,6 +177,12 @@ veil doctor                                   # Run host & environment diagnosti
 Run `veil --help` for the full command list (`approve`, `deny`, `git`, `workspace`, `wait`, `window`, `share`, `task`, `schedule`, `secret`).
 
 ---
+
+### Packaging and releases
+
+Run `Scripts/package-dmg.sh arm64 0.1.0` or `Scripts/package-dmg.sh x86_64 0.1.0` in separate checkouts or one at a time. Both use the same generated project and browser staging directory. Output goes to `dist/`.
+
+CI builds both DMGs in parallel with tests. A manual run produces artifacts only. Pushing a tag such as `v0.1.0` publishes both DMGs and `SHA256SUMS` after all jobs pass.
 
 ## Design Principles & Compliance
 

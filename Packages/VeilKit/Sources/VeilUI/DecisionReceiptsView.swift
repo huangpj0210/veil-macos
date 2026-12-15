@@ -1,6 +1,20 @@
 import SwiftUI
 import VeilProtocol
 
+/// ThreadModel supplies newest-first receipts, including late updates to older decisions.
+struct ReceiptSummary {
+    let latest: VPDecisionDelivery
+    let earlierProblems: Int
+
+    init?(_ receipts: [VPDecisionReceipt]) {
+        guard let first = receipts.first else { return nil }
+        latest = first.delivery
+        earlierProblems = receipts.dropFirst().filter { $0.delivery == .failed || $0.delivery == .uncertain }.count
+    }
+
+    var hasProblem: Bool { earlierProblems > 0 || latest == .failed || latest == .uncertain }
+}
+
 /// APR-03/05. Decisions stay read-only after the request closes, even if the
 /// transport is uncertain. Keep the summary independent of the answer payload.
 public struct DecisionReceiptsView: View {
@@ -12,34 +26,41 @@ public struct DecisionReceiptsView: View {
     }
 
     public var body: some View {
-        if let first = receipts.first {
-            let problem = receipts.first { $0.delivery == .failed || $0.delivery == .uncertain }
+        if let summary = ReceiptSummary(receipts) {
             VStack(alignment: .leading, spacing: 6) {
                 Button { expanded.toggle() } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        Text("receipt.recent", bundle: .module)
-                        Text(verbatim: receipts.count.formatted()).monospacedDigit()
-                        Spacer(minLength: 4)
-                        if !expanded { status((problem ?? first).delivery) }
+                    VStack(alignment: .leading, spacing: 4) {
+                        RequestButtonLayout(spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                Text("receipt.recent", bundle: .module)
+                                Text(verbatim: receipts.count.formatted()).monospacedDigit()
+                            }
+                            if !expanded { status(summary.latest) }
+                        }
+                        if !expanded && summary.earlierProblems > 0 {
+                            HStack(spacing: 4) {
+                                Text("receipt.earlier_problems", bundle: .module)
+                                Text(verbatim: summary.earlierProblems.formatted())
+                            }.foregroundStyle(VeilTheme.warning)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 if expanded {
                     ForEach(receipts, id: \.requestID) { receipt in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        RequestButtonLayout(spacing: 6) {
                             let time = Date(timeIntervalSince1970: Double(receipt.resolvedAtMs) / 1000)
                             Text(time, format: .dateTime.hour().minute().second()).monospacedDigit()
                             Text(verbatim: VeilLabels.receiptKind(receipt.kind))
-                            Divider().frame(height: 11)
                             Text(verbatim: VeilLabels.decision(.with { $0.kind = receipt.decision }))
-                            Spacer(minLength: 4)
                             status(receipt.delivery)
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    if problem != nil {
+                    if summary.hasProblem {
                         Text("receipt.problem", bundle: .module).foregroundStyle(VeilTheme.warning)
                     }
                     if receipts.contains(where: { $0.delivery == .sent }) {

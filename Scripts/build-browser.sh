@@ -2,18 +2,24 @@
 # Builds veil-browser.app (the CEF kernel, architecture §10.4) into .build/browser/.
 #
 # The CEF binary distribution is pinned below (OBS Project's proprietary-codecs
-# build for macOS arm64) and verified by its pinned SHA-256 before use.
+# build for macOS) and verified by its pinned SHA-256 before use.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 CEF_BRANCH="7871"
 CEF_REVISION="2"
 CEF_SHORT="150.25.31"
-CEF_SHA256="f1693ef12b28df06bbd9ebf215c9fe2d84e3066c220b905e71dc033bd5b6fbfc"
-CEF_URL="https://cdn-fastly.obsproject.com/downloads/cef_binary_${CEF_BRANCH}_macos_arm64_v${CEF_REVISION}.tar.xz"
+ARCH="${ARCH:-$(uname -m)}"
+# OBS Studio CMakePresets.json, dependencies.cef.hashes
+case "$ARCH" in
+  x86_64) CEF_SHA256="c3b4ac0dea0afdb46d637fdfbc3c8d5973d8a674678f0b57177f712be19e38d0" ;;
+  arm64) CEF_SHA256="f1693ef12b28df06bbd9ebf215c9fe2d84e3066c220b905e71dc033bd5b6fbfc" ;;
+  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+esac
+CEF_URL="https://cdn-fastly.obsproject.com/downloads/cef_binary_${CEF_BRANCH}_macos_${ARCH}_v${CEF_REVISION}.tar.xz"
 
-CEF_DIR=".build/cef/cef_${CEF_SHORT}"
-ARCHIVE=".build/cef/cef_binary_${CEF_BRANCH}_macos_arm64_v${CEF_REVISION}.tar.xz"
+CEF_DIR=".build/cef/cef_${CEF_SHORT}_${ARCH}_v${CEF_REVISION}"
+ARCHIVE=".build/cef/cef_binary_${CEF_BRANCH}_macos_${ARCH}_v${CEF_REVISION}.tar.xz"
 verify_archive() {
   local file="$1"
   local actual_sha256
@@ -52,7 +58,7 @@ fi
 
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 cmake -S Apps/VeilBrowserHost -B .build/browser -G Ninja \
-  -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCEF_ROOT="$PWD/$CEF_DIR" >/dev/null
+  -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DCEF_ROOT="$PWD/$CEF_DIR" >/dev/null
 cmake --build .build/browser --target veil-browser
 
 APP=".build/browser/veil-browser.app"

@@ -15,6 +15,7 @@ import VeilUI
 final class HostStore {
     enum Connection: Equatable { case connecting, connected, unreachable }
 
+    private(set) var connectionError: VPVeilError?
     private(set) var connection: Connection = .connecting
     let shell = ShellStore()
     let agentLibrary = AgentLibraryModel()
@@ -59,6 +60,7 @@ final class HostStore {
     @ObservationIgnored private var lastAccessed: [String: UInt64] = [:]
     @ObservationIgnored private let drafts = ThreadDraftRegistry()
     let requestDrafts = RequestDraftStore()
+    private(set) var boardReceipts = BoardReceipts()
     @ObservationIgnored private var setups: [String: SetupStore] = [:]
     @ObservationIgnored private var wakeUp: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var backoffTask: Task<Void, Never>?
@@ -167,9 +169,13 @@ final class HostStore {
     private func run() async {
         var delay = Duration.milliseconds(250)
         while !Task.isCancelled {
-            if let (client, info) = try? await connect() {
-                delay = .milliseconds(250)
+            do {
+                let (client, info) = try await connect()
+                let connectedAt = ContinuousClock.now
                 await follow(client, info: info)
+                if connectedAt.duration(to: .now) >= .seconds(5) { delay = .milliseconds(250) }
+            } catch {
+                connectionError = SubscriptionFailure.describe(error, operation: "handshake")
             }
             guard !Task.isCancelled else { break }
             drafts.attach(nil)
@@ -213,16 +219,21 @@ final class HostStore {
     }
 
     private func follow(_ client: VPClient, info: VPHostInfo) async {
+        connectionError = nil
         let canResume = shellHost?.hostID == info.hostID && shellHost?.startedAtMs == info.startedAtMs
         let stream = client.subscribe(.shellSubscribe, resume: canResume ? shell.cursor : 0)
         do {
             for try await item in stream.items {
-                let update = try VPShellUpdate(serializedBytes: item.payload)
+                guard let update = try? VPShellUpdate(serializedBytes: item.payload), update.kind != nil else {
+                    shellHost = nil
+                    throw VPClient.Failure.unexpectedFrame
+                }
                 let before = shell.model
                 shell.apply(update, seq: item.seq)
                 let providersChanged: Bool
                 if case let .delta(delta) = update.kind {
                     let deactivated = ThreadDismissal.deactivatedThreads(from: before, applying: update, to: shell.model)
+                    if !deactivated.isEmpty { boardReceipts.retainThreads(Set(shell.threads.keys)) }
                     if !delta.removedProjectIds.isEmpty {
                         var closedByProjects: Set<String> = []
                         for projectID in delta.removedProjectIds {
@@ -244,6 +255,7 @@ final class HostStore {
                     notifier.shellChanged(from: before, to: shell.model, live: before.hasSnapshot)
                 } else {
                     providersChanged = true
+                    boardReceipts.retainThreads(Set(shell.threads.keys))
                     notifier.shellChanged(from: shell.model, to: shell.model, live: false)
                 }
                 for id in Array(threads.keys) where shell.threads[id] == nil && (visibleThreads[id] ?? 0) <= 0 {
@@ -252,11 +264,16 @@ final class HostStore {
                 let justConnected = connection != .connected
                 if justConnected {
                     shellHost = info
+                    connectionError = nil
                     connection = .connected
                     notifier.hostConnected()
                     drafts.attach(client)
                     schedules.attach(client)
-                    team.attach(client)
+                    team.attach(client) { [weak self, weak client] failure in
+                        guard let self, let client, self.client === client else { return }
+                        self.connectionError = failure
+                        client.close()
+                    }
                     for store in threads.values { store.attach(client, hostStartedAtMs: info.startedAtMs) }
                     for store in setups.values { store.attach(client) }
                 }
@@ -265,17 +282,36 @@ final class HostStore {
                     Task { await agentLibrary.load(self) }
                 }
             }
-        } catch {}
+            if connectionError == nil { connectionError = SubscriptionFailure.describe(nil, operation: "shell.subscribe") }
+        } catch {
+            if connectionError == nil { connectionError = SubscriptionFailure.describe(error, operation: "shell.subscribe") }
+        }
         client.close()
         self.client = nil
     }
+
+    func retryThread(_ store: ThreadStore) {
+        if let client, let shellHost, isConnected { store.attach(client, hostStartedAtMs: shellHost.startedAtMs) }
+    }
+
+    // shellChanged subscribes all threads with pending requests. Rendering a card
+    // must not start another subscription or update eviction order.
+    func cachedThreadStore(for id: String) -> ThreadStore? { threads[id] }
 
     func threadStore(for id: String) -> ThreadStore {
         accessCounter &+= 1
         lastAccessed[id] = accessCounter
         if let existing = threads[id] { return existing }
         let store = ThreadStore(threadID: id, thread: shell.threads[id])
-        store.onChange = { [weak self] model in self?.notifier.threadChanged(model) }
+        store.onChange = { [weak self] model in
+            guard let self else { return }
+            requestDrafts.reconcile(threadID: id, openRequests: model.openRequests, resolvedQuestions: model.resolvedQuestions)
+            if shell.threads[id] != nil, boardReceipts[id] != model.recentDecisions,
+               boardReceipts[id] != nil || !model.recentDecisions.isEmpty {
+                boardReceipts.update(threadID: id, recent: model.recentDecisions)
+            }
+            notifier.threadChanged(model)
+        }
         store.onError = { [weak self] in self?.presentedError = $0 }
         store.onDeactivate = { id in WindowRegistry.closeThreads([id]) }
         threads[id] = store
@@ -289,6 +325,8 @@ final class HostStore {
             let victim = threads.compactMap { key, store -> (String, UInt64)? in
                 guard key != currentID,
                       visibleThreads[key] == nil,
+                      (shell.threads[key]?.pendingRequests ?? 0) == 0,
+                      !store.recentDecisions.contains(where: { $0.delivery == .pending }),
                       store.model.requests.isEmpty,
                       store.model.activeTurn == nil else {
                     return nil
@@ -343,10 +381,10 @@ final class HostStore {
     }
 
     /// A call whose failure the caller shows in place instead of as an alert.
-    func request<Request, Response>(_ op: VPOp<Request, Response>, _ request: Request, as _: Response.Type = Response.self) async throws -> Response {
+    func request<Request, Response>(_ op: VPOp<Request, Response>, _ request: Request, commandID: String? = nil, as _: Response.Type = Response.self) async throws -> Response {
         guard let client else { throw VPRemoteError(code: VPErrorCode.connectionHostUnreachable) }
         do {
-            return try await client.call(op, request)
+            return try await client.call(op, request, commandID: commandID)
         } catch let error as VPRemoteError {
             throw error
         } catch VPClient.Failure.frameTooLarge {
@@ -403,8 +441,8 @@ final class HostStore {
         return false
     }
 
-    func createThread(_ request: VPThreadCreateRequest) async -> String? {
-        let response: VPThreadCreateResponse? = await call(.threadCreate, request)
+    func createThread(_ request: VPThreadCreateRequest, commandID: String? = nil) async -> String? {
+        let response: VPThreadCreateResponse? = await call(.threadCreate, request, commandID: commandID)
         return response?.threadID
     }
 
@@ -448,7 +486,17 @@ final class HostStore {
 
     @discardableResult
     func respond(request: String, fromNotification: Bool = false, decision: VPDecision) async -> Bool {
-        await perform { try await $0.respond(to: request, decision: decision, fromNotification: fromNotification) } != nil
+        // Cards share their in-flight lock and inline error. Notification actions have no card.
+        if fromNotification {
+            return await perform { try await $0.respond(to: request, decision: decision, fromNotification: true) } != nil
+        }
+        guard let client, isConnected else { return false }
+        do {
+            try await client.respond(to: request, decision: decision)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Model, effort and permission mode for the thread's next turn (MA-20, APR-01).
@@ -517,7 +565,7 @@ final class HostStore {
     @discardableResult
     func requestSetup(instance: String, action: VPSetupAction, loginTarget: String) -> Task<Void, Never>? {
         let store = setupStore(for: instance)
-        let tracked = action == .update || action == .install
+        let tracked = action == .update || action == .install || action == .login
         if tracked {
             guard !store.isRunning else { return nil }
             store.beginSetup(shell.providers[instance], action: action, target: loginTarget)
@@ -534,7 +582,7 @@ final class HostStore {
 
     func cancelSetup(instance: String) async {
         let store = setupStore(for: instance)
-        if store.setupStage != nil { store.cancelling = true }
+        if store.isRunning { store.cancelling = true }
         let response: VPEmpty? = await call(.providerSetupCancel, VPProviderSetupCancelRequest.with { $0.instanceID = instance })
         if response == nil { store.cancelling = false }
     }
@@ -662,6 +710,8 @@ final class HostStore {
         recordUndo: Bool = true
     ) async -> Bool {
         let prior = shell.threads[thread] ?? fallbackSummary
+        if let lifecycle, lifecycle != .active,
+           prior.map(TeamPlan.isChat) == true || team.model.chatsByID[thread] != nil { return false }
         guard await perform({ try await $0.setLifecycle(thread: thread, lifecycle, pinned: pinned) }) != nil else { return false }
         lifecycleRevision &+= 1
         if recordUndo, let prior, (lifecycle != nil || pinned != nil) {
@@ -719,7 +769,7 @@ final class HostStore {
             }
         }
         var seen: Set<String> = []
-        return combined
+        return TeamPlan.ordinary(combined)
             .filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
             .sorted { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
     }

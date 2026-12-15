@@ -35,6 +35,7 @@ struct SetupOutputSheet: View {
     @Environment(\.dismiss) private var dismiss
     let provider: VPProviderInstance
     let setup: SetupStore
+    var isLoginAttempt = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -51,8 +52,12 @@ struct SetupOutputSheet: View {
         }
         .padding(22)
         .frame(width: 640)
+        // A new login can finish before the first render. Keep manually opened history readable.
+        .onChange(of: setup.loginProgress, initial: isLoginAttempt) { _, login in
+            if login == .verified || login == .cancelled { dismiss() }
+        }
         .onChange(of: setup.flow?.phase) { old, phase in
-            if setup.setupStage == nil && phase == .succeeded && (old == .verifying || old == .running) { dismiss() }
+            if setup.loginProgress == nil && setup.setupStage == nil && phase == .succeeded && (old == .verifying || old == .running) { dismiss() }
         }
         .onExitCommand { dismiss() }
     }
@@ -92,7 +97,10 @@ private struct SetupProgress: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let stage = setup.setupStage {
+            if let login = setup.loginProgress {
+                AgentSheetHeader(provider: provider, subtitle: VeilLabels.driver(provider.driver))
+                LoginTaskDetails(provider: provider, setup: setup, phase: login)
+            } else if let stage = setup.setupStage {
                 AgentSheetHeader(provider: provider, subtitle: setup.startingSetup || setup.startFailed ? nil : setup.flow?.command)
                 SetupTaskDetails(provider: host.shell.providers[provider.id] ?? provider, setup: setup, stage: stage)
             } else {
@@ -104,9 +112,6 @@ private struct SetupProgress: View {
                         Button("setup.action.cancel", role: .destructive) { Task { await host.cancelSetup(instance: provider.id) } }
                     }
                 }
-            }
-            if setup.isRunning, setup.link != nil {
-                Button("agents.continue_in_browser") { setup.openLogin() }
             }
             if let flow = setup.activePrompt, (!expanded || setup.setupStage == .input),
                flow.interaction == .confirm || flow.interaction == .line {
@@ -123,7 +128,7 @@ private struct SetupProgress: View {
                     }
                 }
             }
-            if !setup.startingSetup && !setup.startFailed {
+            if setup.loginProgress == nil && !setup.startingSetup && !setup.startFailed {
                 let label: LocalizedStringKey = setup.setupStage == nil ? "setup.output.show" : "update.diagnostics"
                 DisclosureGroup(label, isExpanded: $expanded) {
                     if expanded {
@@ -191,7 +196,7 @@ struct UpdateAllSheet: View {
                                     HStack(spacing: 9) {
                                         AgentTile(row.provider.driver, size: 26)
                                         Text(verbatim: VeilLabels.driver(row.provider.driver)).font(.system(size: 13, weight: .medium))
-                                        if let source = VeilLabels.installSource(row.provider.installSource) {
+                                        if let source = row.provider.installSourceLabel {
                                             Text(verbatim: source).font(.callout).foregroundStyle(.secondary)
                                         }
                                     }
@@ -322,7 +327,7 @@ struct AgentDetailSheet: View {
                                 .textSelection(.enabled)
                         }
                     }
-                    if let source = VeilLabels.installSource(live.installSource) {
+                    if let source = live.installSourceLabel {
                         LabeledContent("agents.detail.source") { Text(verbatim: source) }
                     }
                     if live.checkedAtMs > 0 {

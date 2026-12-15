@@ -30,10 +30,11 @@ actor SetupFlows {
         var refreshEnvironment: @Sendable () async -> Void
         var nativeSettingsChanged: @Sendable (InstanceID) async throws -> Void = { _ in }
         /// Runs the passive probe; `commit` records the result on the instance.
-        var probe: @Sendable (InstanceID, _ commit: Bool) async -> ProviderSetupState?
+        var probe: @Sendable (InstanceID, _ commit: Bool, _ loginTarget: String?) async -> ProviderSetupState?
         /// Shows a transitional state (installing, logging in) on the instance.
         var mark: @Sendable (InstanceID, ProviderSetupState) async -> Void
         var observer: any ProcessObserver
+        var loginTimeout: Duration = .seconds(600)
         var loginPollInterval: Duration = .seconds(3)
     }
 
@@ -45,6 +46,8 @@ actor SetupFlows {
         var process: PseudoTerminalProcess?
         var cancelled = false
         var loggedIn = false
+        var login: LoginInteraction?
+        var deadline: Task<Void, Never>?
         var task: Task<Void, Never>?
     }
 
@@ -118,6 +121,7 @@ actor SetupFlows {
             $0.phase = .running
             $0.steps = UInt32(plan.steps.count)
             $0.driver = entry.driver
+            $0.loginTarget = loginTarget
             $0.startedAtMs = VPMap.millis(Date())
         })
         broadcast(id, output: Data(), reset: true)
@@ -127,18 +131,50 @@ actor SetupFlows {
     func cancel(_ id: InstanceID) async {
         guard var flow = flows[id], [.running, .verifying].contains(flow.state.phase) else { return }
         flow.cancelled = true
+        flow.login = nil
+        flow.state.acceptsInput = false
+        flow.state.promptID = ""
+        flow.deadline?.cancel()
         flow.task?.cancel()
         flows[id] = flow
+        broadcast(id, output: Data())
         await flow.process?.terminate(grace: .seconds(1))
+    }
+
+    private func expire(_ id: InstanceID, started: Int64) async {
+        guard !Task.isCancelled, let flow = flows[id], flow.state.startedAtMs == started,
+              !flow.cancelled, [.running, .verifying].contains(flow.state.phase) else { return }
+        flows[id]?.state.loginTimedOut = true
+        await cancel(id)
     }
 
     func input(_ id: InstanceID, _ data: Data, promptID: String = "") {
         guard let flow = flows[id], !flow.cancelled, flow.state.acceptsInput, flow.process != nil,
               promptID.isEmpty || flow.state.promptID == promptID else { return }
+        if flow.state.stepAction == .login {
+            guard !promptID.isEmpty, let login = flow.login,
+                  Self.validLoginInput(data, kind: login.challenge.kind) else { return }
+            if LoginDestination.interaction(for: flow.state.driver) == .synchronizedMenu, login.challenge.kind == .choice,
+               !login.challenge.choices.contains(login.challenge.selection), data != Data([27]) { return }
+            if data.count > 1 && data.first != 27 { flow.process?.suppressEcho() }
+            flows[id]?.login?.answered(data)
+            change(id) { $0.promptID = UUID().uuidString }
+            flow.process?.write(data)
+            return
+        }
         flow.settle?.cancel()
         flows[id]?.interaction.manual = true
         change(id) { $0.promptID = ""; $0.interaction = .none }
         flows[id]?.process?.write(data)
+    }
+
+    static func validLoginInput(_ data: Data, kind: VPLoginChallenge.Kind) -> Bool {
+        guard data.count <= 8192, let value = String(data: data, encoding: .utf8) else { return false }
+        if ["\u{1b}[A", "\u{1b}[B", "\u{1b}", "\r"].contains(value) { return true }
+        guard value.hasSuffix("\r"), value.count > 1,
+              !value.dropLast().unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return false }
+        if kind == .confirm { return value == "y\r" || value == "n\r" }
+        return kind != .choice && kind != .enter
     }
 
     #if DEBUG
@@ -152,6 +188,7 @@ actor SetupFlows {
     func forget(_ id: InstanceID) async {
         if let flow = flows.removeValue(forKey: id) {
             flow.task?.cancel()
+            flow.deadline?.cancel()
             if let process = flow.process {
                 await process.terminate()
             }
@@ -190,6 +227,7 @@ actor SetupFlows {
         }
         return .with {
             $0.flow = flow.state
+            if let login = flow.login { $0.login = login.challenge }
             $0.output = flow.transcript.data
             $0.reset = true
         }
@@ -199,6 +237,7 @@ actor SetupFlows {
         guard let flow = flows[id] else { return }
         let update = VPProviderSetupUpdate.with {
             $0.flow = flow.state
+            if let login = flow.login { $0.login = login.challenge }
             $0.output = reset ? flow.transcript.data : output
             $0.reset = reset
         }
@@ -213,6 +252,16 @@ actor SetupFlows {
 
     private func append(_ id: InstanceID, _ chunk: Data, process: PseudoTerminalProcess) {
         guard flows[id]?.process === process else { return }
+        if let state = flows[id]?.state, state.stepAction == .login {
+            guard !state.loginTimedOut, flows[id]?.cancelled == false else { return }
+            let previous = flows[id]?.login?.challenge
+            flows[id]?.login?.feed(chunk, driver: state.driver, acceptsInput: state.acceptsInput)
+            if previous != flows[id]?.login?.challenge {
+                if state.acceptsInput { flows[id]?.state.promptID = UUID().uuidString }
+                broadcast(id, output: Data())
+            }
+            return
+        }
         if let state = flows[id]?.state, state.acceptsInput, state.stepAction != .configure {
             flows[id]?.settle?.cancel()
             let previous = flows[id]?.interaction.visibleLine
@@ -250,10 +299,17 @@ actor SetupFlows {
     private func run(_ id: InstanceID, plan: SetupPlan, entry: ManifestEntry) async {
         for (index, step) in plan.steps.enumerated() {
             guard flows[id]?.cancelled == false else { return await finish(id, phase: .cancelled) }
-            if step.action == .login, index > 0 {
+            if step.action == .login, index > 0, flows[id]?.state.loginTarget.isEmpty == true {
                 // The installer may leave the agent logged in already.
                 await hooks.refreshEnvironment()
-                if await hooks.probe(id, false)?.isRunnable == true { break }
+                if await hooks.probe(id, false, nil)?.isRunnable == true { break }
+            }
+            if step.action == .login, let started = flows[id]?.state.startedAtMs {
+                flows[id]?.login = LoginInteraction()
+                flows[id]?.deadline = Task { [weak self, timeout = hooks.loginTimeout] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.expire(id, started: started)
+                }
             }
             change(id) {
                 $0.stepAction = VPMap.action(step.action)
@@ -306,8 +362,12 @@ actor SetupFlows {
             if let state = flows[id]?.state { flows[id]?.interaction = SetupInteractionEngine(flow: state) }
             flows[id]?.process = process
 
+            if step.action == .login && step.acceptsTerminalInput {
+                change(id) { $0.promptID = UUID().uuidString }
+            }
+
             // During login only passive probes tell whether it worked.
-            let poller = step.action == .login && hooks.supportsPassiveLoginCheck(entry.driver)
+            let poller = step.action == .login && !record.state.isRunnable && hooks.supportsPassiveLoginCheck(entry.driver)
                 ? Task { await self.pollLogin(id, process: process) } : nil
             let drainTask = Task { [weak self] in
                 for await chunk in process.output {
@@ -325,8 +385,14 @@ actor SetupFlows {
             poller?.cancel()
             hooks.observer.exited(process.stamp)
             flows[id]?.process = nil
+            flows[id]?.login = nil
             flows[id]?.settle?.cancel()
-            change(id) { $0.interaction = .none; $0.promptID = ""; $0.acceptsInput = false }
+            change(id) {
+                $0.interaction = .none
+                $0.promptID = ""
+                $0.acceptsInput = false
+                if step.action == .login && (code == 0 || $0.phase == .verifying) { $0.phase = .verifying }
+            }
 
             if code == 0, flows[id]?.cancelled == false {
                 do { try prepared.complete(exitCode: code) }
@@ -344,7 +410,8 @@ actor SetupFlows {
         }
         change(id) { $0.phase = .verifying }
         await hooks.refreshEnvironment()
-        let state = await hooks.probe(id, true)
+        let target = flows[id]?.state.stepAction == .login ? flows[id]?.state.loginTarget : nil
+        let state = await hooks.probe(id, true, target)
         // An install-only plan (Pi/OpenCode) ends at a detected CLI. A plan
         // that actually requested login still requires authenticated readiness.
         let installOnly = plan.action == .install && plan.steps.map(\.action) == [.install]
@@ -360,8 +427,11 @@ actor SetupFlows {
         while !Task.isCancelled {
             try? await Task.sleep(for: hooks.loginPollInterval)
             guard !Task.isCancelled, process.exitStatus == nil else { return }
-            if await hooks.probe(id, false)?.isRunnable == true {
+            if await hooks.probe(id, false, nil)?.isRunnable == true {
+                guard !Task.isCancelled, flows[id]?.process === process, flows[id]?.cancelled == false else { return }
                 flows[id]?.loggedIn = true
+                flows[id]?.login = nil
+                change(id) { $0.phase = .verifying; $0.acceptsInput = false; $0.promptID = "" }
                 // Some login commands linger after success; they are no longer needed.
                 await process.terminate(grace: .seconds(2))
                 return
@@ -370,19 +440,31 @@ actor SetupFlows {
     }
 
     private func finish(_ id: InstanceID, phase: VPSetupPhase, error: DomainError? = nil, probed: Bool = false) async {
+        flows[id]?.login = nil
+        let loginTarget = flows[id]?.state.stepAction == .login ? flows[id]?.state.loginTarget : nil
         if !probed && !stopping && flows[id] != nil {
             let hooks = self.hooks
             await Task {
                 await hooks.refreshEnvironment()
-                _ = await hooks.probe(id, true)
+                _ = await hooks.probe(id, true, loginTarget)
             }.value
         }
+        flows[id]?.deadline?.cancel()
+        let cancelled = flows[id]?.cancelled == true
         change(id) {
-            $0.phase = phase
-            if let error { $0.error = VPMap.error(error) }
+            $0.phase = $0.loginTimedOut ? .failed : cancelled ? .cancelled : phase
+            if $0.phase == .succeeded, probed, let loginTarget {
+                $0.verifiedLoginTarget = loginTarget
+            }
+            $0.acceptsInput = false
+            $0.promptID = ""
+            if !cancelled, let error {
+                // A vendor failure can carry stderr or a callback in its arguments.
+                $0.error = loginTarget == nil ? VPMap.error(error) : VPVeilError(code: error.code)
+            }
         }
         flows[id]?.task = nil
-        if let error { log.info("setup \(id.rawValue, privacy: .public) ended: \(error.code, privacy: .public)") }
+        if let error, loginTarget == nil { log.info("setup \(id.rawValue, privacy: .public) ended: \(error.code, privacy: .public)") }
     }
 }
 

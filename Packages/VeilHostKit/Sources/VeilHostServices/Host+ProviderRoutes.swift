@@ -73,7 +73,10 @@ extension HostContext {
             throw DomainError(VPErrorCode.providerInstanceInUse, ["instance": id.rawValue])
         }
         let existing = await processor.read { $0.instances[id] }
-        let receipt = try await submit(.deleteInstance(id: id), commandID: call.commandID, origin: .local)
+        let commandID = call.commandID
+        let receipt = try await team.whileUnassigned(id) {
+            try await self.submit(.deleteInstance(id: id), commandID: commandID, origin: .local)
+        }
         guard case let .instance(fallbackID) = receipt.result else { throw DomainError(VPErrorCode.hostInternal) }
         if let existing, existing.isDefault {
             try? store.setSetting("instance.\(existing.driver)", fallbackID.rawValue)

@@ -101,7 +101,7 @@ struct ComposerCard<Accessory: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: chat == nil ? 8 : 5) {
             if let recordingError = recorder.lastError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -227,7 +227,7 @@ struct ComposerCard<Accessory: View>: View {
             }
             if chat != nil {
                 editor.padding(.horizontal, 4)
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     inputOptions
                     Button {
                         showingEmoji.toggle()
@@ -279,8 +279,8 @@ struct ComposerCard<Accessory: View>: View {
             }
         }
         .padding(.leading, chat == nil ? 16 : 12)
-        .padding(.trailing, chat == nil ? 16 : 9)
-        .padding(.vertical, chat == nil ? 12 : 9)
+        .padding(.trailing, chat == nil ? 16 : 10)
+        .padding(.vertical, chat == nil ? 12 : 10)
         .background {
             // Clicking the empty margins focuses the editor, without taking
             // clicks or text selection away from the controls above it.
@@ -288,10 +288,7 @@ struct ComposerCard<Accessory: View>: View {
                 if chat == nil {
                     ComposerSurface(focused: editorFocused)
                 } else {
-                    RoundedRectangle(cornerRadius: VeilTheme.Metrics.composerRadius, style: .continuous)
-                        .fill(VeilTheme.chatSidebar)
-                        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.composerRadius, style: .continuous).stroke(
-                            editorFocused ? VeilTheme.chatAccent.opacity(0.65) : VeilTheme.border))
+                    ChatComposerSurface(focused: editorFocused)
                 }
             }
             .onTapGesture { if !isSecondarySplitPane { window.focusComposer() } }
@@ -366,7 +363,7 @@ struct ComposerCard<Accessory: View>: View {
 
     private var editor: some View {
         ComposerTextView(text: $draft, height: $height, focused: $editorFocused, isComposing: $isComposing,
-                         enabled: inThread || enabled,
+                         minimumHeight: chat == nil ? ComposerTextView.minHeight : 36, enabled: inThread || enabled,
                          emojiTarget: emojiTarget, focusRequest: isSecondarySplitPane ? 0 : focusRequest, clickAcceptNonce: clickAcceptNonce, submit: { if canSend { send() } },
                          submitBackground: sendBackground.map { bg in { if canSend { bg() } } },
                          pasteFiles: { urls in add(urls) },

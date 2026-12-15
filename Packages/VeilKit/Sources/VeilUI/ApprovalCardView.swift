@@ -60,7 +60,13 @@ enum ApprovalCardPresentation: Sendable {
         !compact && !menuBar && request.risk != .high
     }
 
-    static func decision(for option: VPDecisionOption, feedback: String) -> VPDecision {
+    static func shortcutIndex(_ characters: String, modifiers: EventModifiers, focused: Bool, writingNote: Bool) -> Int? {
+        guard focused, !writingNote, modifiers.subtracting([.numericPad, .capsLock]).isEmpty,
+              characters.count == 1, let digit = Int(characters), (1...9).contains(digit) else { return nil }
+        return digit - 1
+    }
+
+    static func decision(for option: VPDecisionOption, feedback: String = "") -> VPDecision {
         .with {
             $0.kind = option.kind
             $0.optionID = option.id
@@ -70,10 +76,14 @@ enum ApprovalCardPresentation: Sendable {
         }
     }
 
-    static func declineDecision(for request: VPRuntimeRequest, feedback: String) -> VPDecision {
-        if let option = request.options.first(where: { $0.kind == .decline })
+    static func declineOption(for request: VPRuntimeRequest) -> VPDecisionOption? {
+        options(for: request).first(where: { $0.kind == .decline })
             ?? request.options.first(where: { $0.kind == .declineForSession })
-            ?? request.options.first(where: { $0.kind == .cancel }) {
+            ?? request.options.first(where: { $0.kind == .cancel })
+    }
+
+    static func declineDecision(for request: VPRuntimeRequest, feedback: String) -> VPDecision {
+        if let option = declineOption(for: request) {
             return decision(for: option, feedback: feedback)
         }
         return .with {
@@ -90,8 +100,32 @@ enum ApprovalCardPresentation: Sendable {
     /// real execution. Hidden control characters are still visualized so nothing
     /// invisible rides along.
     static func reviewableCommand(_ command: String) -> String {
-        HiddenControlVisuals.visualize(command.trimmingCharacters(in: .whitespacesAndNewlines))
+        HiddenControlVisuals.visualize(command).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    static let threadReadTool = "veil_thread_read"
+
+    static func threadReadScope(_ request: VPRuntimeRequest) -> VPThreadReadScope? {
+        guard request.kind == .permissionApproval, request.hasThreadReadScope else { return nil }
+        return request.threadReadScope
+    }
+
+    static func needsCommandDisclosure(_ command: String) -> Bool {
+        AttentionRules.needsCommandDisclosure(reviewableCommand(command))
+    }
+
+    static func compactChoiceEnabled(_ option: VPDecisionOption, command: String, expanded: Bool) -> Bool {
+        expanded || !needsCommandDisclosure(command) || [.decline, .declineForSession, .cancel].contains(option.kind)
+    }
+
+    static func requiresThreadReview(_ request: VPRuntimeRequest) -> Bool {
+        request.risk == .high || options(for: request).count > 3
+    }
+
+    static func needsScrollControls(height: CGFloat, viewport: CGFloat) -> Bool {
+        viewport > 0 && height > viewport + 1
+    }
+
 }
 
 /// Unified approval card matching the `AskCardView` / `BrowserHandoffCardView` design
@@ -109,9 +143,14 @@ public struct ApprovalCardView: View {
     public let respond: (VPDecision) async -> Bool
 
     @State private var submittingIndex: Int?
-    @State private var lastDecision: VPDecision?
+    @State private var expandedCommand = false
+    @State private var commandHeight: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 0
+    private enum CommandAnchor { case start, end }
     @State private var copiedCommand = false
     @FocusState private var noteFocused: Bool
+    @FocusState private var cardFocused: Bool
+    @State private var showAllPaths = false
 
     public init(
         request: VPRuntimeRequest,
@@ -191,47 +230,62 @@ public struct ApprovalCardView: View {
                 riskPill
             }
 
-            if !compactPreview.isEmpty {
+            let longCommand = ApprovalCardPresentation.needsCommandDisclosure(request.command)
+            if let scope = ApprovalCardPresentation.threadReadScope(request) {
+                threadReadBlock(scope)
+            }
+            if longCommand && !expandedCommand {
                 Text(verbatim: compactPreview)
-                    .font(.system(size: 12, design: request.command.isEmpty ? .default : .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(VeilTheme.secondaryText)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-            }
-
-            if draft.deliveryError {
-                RequestDeliveryErrorBanner(isSubmitting: draft.isSubmitting) {
-                    guard let lastDecision else { return }
-                    submit(lastDecision, optionIndex: nil)
+                    .lineLimit(3)
+                Button { expandedCommand = true } label: {
+                    Label { Text("request.command.expand", bundle: .module) } icon: { Image(systemName: "chevron.down") }
                 }
+                .buttonStyle(.link)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("request.command.expand")
+            } else if !request.command.isEmpty {
+                commandBlock()
+            } else if ApprovalCardPresentation.threadReadScope(request) == nil && !compactPreview.isEmpty {
+                Text(verbatim: HiddenControlVisuals.visualize(compactPreview))
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            if (request.risk == .high || options.count > 3), let onOpenThread {
-                HStack(spacing: 8) {
+            if draft.deliveryError { approvalFailure }
+            if draft.isSubmitting { ProgressView().controlSize(.small) }
+
+            if ApprovalCardPresentation.requiresThreadReview(request), let onOpenThread {
+                RequestButtonLayout(spacing: 8) {
                     Button(action: onOpenThread) {
                         Text("request.approval.action.review_in_thread", bundle: .module)
                     }
                     .buttonStyle(PrimaryCapsuleStyle())
                     .disabled(draft.isSubmitting)
 
-                    Button {
-                        submit(ApprovalCardPresentation.declineDecision(for: request, feedback: draft.declineFeedback), optionIndex: nil)
-                    } label: {
-                        Text("decision.decline", bundle: .module)
+                    if let decline = ApprovalCardPresentation.declineOption(for: request) {
+                        Button {
+                            submit(ApprovalCardPresentation.decision(for: decline), optionIndex: nil)
+                        } label: {
+                            Text(verbatim: VeilLabels.decision(decline))
+                        }
+                        .buttonStyle(SecondaryCapsuleStyle())
+                        .disabled(draft.isSubmitting)
                     }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(draft.isSubmitting)
                 }
             } else {
                 RequestButtonLayout(spacing: 8) {
                     ForEach(Array(ApprovalCardPresentation.choices(for: request).enumerated()), id: \.offset) { idx, choice in
                         Button {
-                            submit(ApprovalCardPresentation.decision(for: choice.option, feedback: draft.declineFeedback), optionIndex: idx)
+                            submit(ApprovalCardPresentation.decision(for: choice.option), optionIndex: idx)
                         } label: {
                             Text(verbatim: choice.label)
                         }
                         .buttonStyle(AnyCapsuleStyle(primary: choice.option.kind == .accept))
-                        .disabled(draft.isSubmitting)
+                        .disabled(draft.isSubmitting || !ApprovalCardPresentation.compactChoiceEnabled(
+                            choice.option, command: request.command, expanded: expandedCommand))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -245,11 +299,18 @@ public struct ApprovalCardView: View {
         )
     }
 
+    // A failed decision may have come from another view. Do not replay it
+    // implicitly, especially when the user switches between board and dock.
+    private var approvalFailure: some View {
+        Text("request.approval.choose_again", bundle: .module)
+            .font(.callout).foregroundStyle(VeilTheme.danger)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("request.approval.failed")
+    }
+
     private var compactPreview: String {
         let root = request.cwd.isEmpty ? nil : request.cwd
         if !request.command.isEmpty {
-            // Same decision-boundary fidelity as the full card: the two-line
-            // truncation honestly signals compression, rewriting must not.
             return ApprovalCardPresentation.reviewableCommand(request.command)
         }
         if request.kind == .surfaceAccess {
@@ -287,12 +348,8 @@ public struct ApprovalCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             headerBar
 
-            if draft.deliveryError {
-                RequestDeliveryErrorBanner(isSubmitting: draft.isSubmitting) {
-                    guard let lastDecision else { return }
-                    submit(lastDecision, optionIndex: nil)
-                }
-            }
+            if draft.deliveryError { approvalFailure }
+            if draft.isSubmitting && submittingIndex == nil { ProgressView().controlSize(.small) }
 
             payloadSection
             decisionRows
@@ -301,10 +358,22 @@ public struct ApprovalCardView: View {
                 declineNoteBar
             }
 
-            if !menuBar {
-                Text(request.risk == .high ? "request.approval.high_risk.hint" : "request.approval.keyboard.hint", bundle: .module)
+            if !menuBar && !draft.writingNote {
+                if numericShortcutsEnabled {
+                    Button { cardFocused = true } label: {
+                        Label {
+                            Text(cardFocused ? "request.approval.keyboard.hint" : "request.approval.keyboard.focus", bundle: .module)
+                        } icon: { Image(systemName: "keyboard") }
+                    }
+                    .buttonStyle(.plain)
                     .font(.system(size: 11))
-                    .foregroundStyle(VeilTheme.tertiaryText)
+                    .foregroundStyle(cardFocused ? VeilTheme.accent : VeilTheme.secondaryText)
+                    .accessibilityIdentifier("request.approval.focus")
+                } else {
+                    Text("request.approval.high_risk.hint", bundle: .module)
+                        .font(.system(size: 11))
+                        .foregroundStyle(VeilTheme.tertiaryText)
+                }
             }
         }
         .padding(14)
@@ -313,7 +382,9 @@ public struct ApprovalCardView: View {
             RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous)
                 .strokeBorder(request.risk == .high ? VeilTheme.danger.opacity(0.45) : VeilTheme.border)
         )
-        .onKeyPress { press in handleKeyPress(press) }
+        .focusable(numericShortcutsEnabled)
+        .focused($cardFocused)
+        .onKeyPress(phases: .down) { press in handleKeyPress(press) }
     }
 
     private var headerBar: some View {
@@ -361,7 +432,7 @@ public struct ApprovalCardView: View {
                 Image(systemName: "globe")
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.accent)
-                Text(verbatim: request.reason)
+                Text(verbatim: HiddenControlVisuals.visualize(request.reason))
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(VeilTheme.primaryText)
                     .textSelection(.enabled)
@@ -376,7 +447,9 @@ public struct ApprovalCardView: View {
             pathsBlock(workspaceRoot: root)
         }
 
-        if request.kind == .surfaceAccess {
+        if let scope = ApprovalCardPresentation.threadReadScope(request) {
+            threadReadBlock(scope)
+        } else if request.kind == .surfaceAccess {
             Text(request.reason == "device" ? "request.surface_access.explain.device" : "request.surface_access.explain.browser", bundle: .module)
                 .font(.system(size: 13))
                 .foregroundStyle(VeilTheme.primaryText)
@@ -403,6 +476,39 @@ public struct ApprovalCardView: View {
         }
     }
 
+    private func threadReadBlock(_ scope: VPThreadReadScope) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("request.read.tool \(ApprovalCardPresentation.threadReadTool)", bundle: .module).font(.system(.callout, design: .monospaced))
+            let validTarget = TypeID.isValid(scope.targetThreadID, prefix: "thr")
+            if validTarget {
+                Text("request.read.target", bundle: .module).font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: scope.targetThreadID).monospaced().textSelection(.enabled)
+                if scope.hasAfterOrdinal { Text("request.read.after \(scope.afterOrdinal)", bundle: .module) }
+                if scope.hasBeforeOrdinal { Text("request.read.before \(scope.beforeOrdinal)", bundle: .module) }
+                if scope.hasLimit { Text("request.read.limit \(scope.limit)", bundle: .module) }
+                if scope.queryHidden { Text("request.read.query", bundle: .module).foregroundStyle(.secondary) }
+            }
+            if !validTarget || scope.incomplete {
+                Label { Text("request.read.unknown", bundle: .module) } icon: { Image(systemName: "exclamationmark.triangle") }
+                    .foregroundStyle(VeilTheme.warning)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func commandText(_ rendered: String) -> some View {
+        Text(verbatim: rendered)
+            .font(.system(size: 12.5, design: .monospaced))
+            .foregroundStyle(VeilTheme.primaryText)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+    }
+
     private func commandBlock() -> some View {
         let rendered = ApprovalCardPresentation.reviewableCommand(request.command)
         return VStack(alignment: .leading, spacing: 0) {
@@ -411,11 +517,11 @@ public struct ApprovalCardView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(VeilTheme.secondaryText)
                 if !request.cwd.isEmpty {
-                    Text(verbatim: ActivityPathFormatter.relative(request.cwd, workspaceRoot: nil))
-                        .font(.system(size: 11))
-                        .foregroundStyle(VeilTheme.tertiaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    Text(verbatim: HiddenControlVisuals.visualize(request.cwd))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
                 Spacer(minLength: 4)
                 Button {
@@ -429,27 +535,56 @@ public struct ApprovalCardView: View {
                     HStack(spacing: 4) {
                         Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 10.5))
-                        Text(copiedCommand ? "request.approval.action.copied" : "request.approval.action.copy_command", bundle: .module)
-                            .font(.system(size: 11, weight: .medium))
+                        if !compact {
+                            Text(copiedCommand ? "request.approval.action.copied" : "request.approval.action.copy_command", bundle: .module)
+                                .font(.system(size: 11, weight: .medium))
+                        }
                     }
                     .foregroundStyle(copiedCommand ? VeilTheme.added : VeilTheme.secondaryText)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text("request.approval.action.copy_command", bundle: .module))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
 
             Divider()
 
-            ScrollView {
-                Text(verbatim: rendered)
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .foregroundStyle(VeilTheme.primaryText)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+            if compact {
+                // The board column already scrolls. Keep every wrapped line in its layout.
+                commandText(rendered)
+            } else {
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        if ApprovalCardPresentation.needsScrollControls(height: commandHeight, viewport: viewportHeight) {
+                            HStack(spacing: 6) {
+                                Text("request.command.scroll", bundle: .module).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                                Button { proxy.scrollTo(CommandAnchor.start, anchor: .top) } label: { Image(systemName: "arrow.up.to.line") }
+                                    .accessibilityLabel(Text("request.command.start", bundle: .module))
+                                    .help(Text("request.command.start", bundle: .module))
+                                Button { proxy.scrollTo(CommandAnchor.end, anchor: .bottom) } label: { Image(systemName: "arrow.down.to.line") }
+                                    .accessibilityLabel(Text("request.command.end", bundle: .module))
+                                    .help(Text("request.command.end", bundle: .module))
+                            }
+                            .controlSize(.small).padding(7)
+                            Divider()
+                        }
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Color.clear.frame(height: 1).id(CommandAnchor.start)
+                                commandText(rendered)
+                                Color.clear.frame(height: 1).id(CommandAnchor.end)
+                            }
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { commandHeight = $0 }
+                        }
+                        .scrollIndicators(.visible)
+                        .frame(height: min(160, commandHeight > 0 ? commandHeight : 60))
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
+                    }
+                }
             }
-            .frame(maxHeight: 160)
         }
         .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
@@ -462,11 +597,11 @@ public struct ApprovalCardView: View {
                     Image(systemName: "globe")
                         .font(.system(size: 11.5))
                         .foregroundStyle(VeilTheme.secondaryText)
-                    Text(verbatim: request.reason)
+                    Text(verbatim: HiddenControlVisuals.visualize(request.reason))
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(VeilTheme.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             if !request.paths.isEmpty {
@@ -489,7 +624,7 @@ public struct ApprovalCardView: View {
     }
 
     private func pathsBlock(workspaceRoot: String?) -> some View {
-        let shown = Array(request.paths.prefix(6))
+        let shown = showAllPaths ? request.paths : Array(request.paths.prefix(6))
         let overflow = request.paths.count - shown.count
         return VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(shown.enumerated()), id: \.offset) { _, path in
@@ -500,14 +635,16 @@ public struct ApprovalCardView: View {
                     Text(verbatim: HiddenControlVisuals.visualize(ActivityPathFormatter.relative(path, workspaceRoot: workspaceRoot)))
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(VeilTheme.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             if overflow > 0 {
-                Text("request.approval.more_files \(overflow)", bundle: .module)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
+                Button { showAllPaths = true } label: {
+                    Text("request.approval.more_files \(overflow)", bundle: .module)
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.link)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -539,11 +676,11 @@ public struct ApprovalCardView: View {
                     iconName: optionIconName(for: choice.option.kind),
                     iconTint: optionIconTint(for: choice.option.kind),
                     label: choice.label,
-                    shortcut: numericShortcutsEnabled && idx < 9 ? "\(idx + 1)" : nil,
+                    shortcut: numericShortcutsEnabled && cardFocused && !draft.writingNote && idx < 9 ? "\(idx + 1)" : nil,
                     isSubmittingThisRow: submittingIndex == idx,
                     isDisabled: draft.isSubmitting
                 ) {
-                    submit(ApprovalCardPresentation.decision(for: choice.option, feedback: draft.declineFeedback), optionIndex: idx)
+                    submit(ApprovalCardPresentation.decision(for: choice.option), optionIndex: idx)
                 }
             }
 
@@ -552,7 +689,7 @@ public struct ApprovalCardView: View {
                     iconName: "text.bubble",
                     iconTint: VeilTheme.secondaryText,
                     label: VeilLabels.pipelineGate(request) == nil ? VeilLabels.string("request.decline_with_note") : VeilLabels.string("request.pipeline.feedback"),
-                    shortcut: numericShortcutsEnabled && options.count < 9 ? "\(options.count + 1)" : nil,
+                    shortcut: numericShortcutsEnabled && cardFocused && options.count < 9 ? "\(options.count + 1)" : nil,
                     isSubmittingThisRow: false,
                     isDisabled: draft.isSubmitting,
                     secondaryLabel: true
@@ -569,6 +706,7 @@ public struct ApprovalCardView: View {
             TextField(VeilLabels.string("request.feedback.placeholder"), text: $draft.declineFeedback)
                 .textFieldStyle(.roundedBorder)
                 .focused($noteFocused)
+                .onExitCommand { cancelDeclineNote() }
                 .onSubmit {
                     if !draft.declineFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         submitDeclineNote()
@@ -581,7 +719,7 @@ public struct ApprovalCardView: View {
             .disabled(draft.isSubmitting || draft.declineFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             Button {
-                draft.writingNote = false
+                cancelDeclineNote()
             } label: {
                 Text("request.decline.cancel_note", bundle: .module)
                     .font(.system(size: 12))
@@ -620,23 +758,24 @@ public struct ApprovalCardView: View {
         }
     }
 
+    private func cancelDeclineNote() {
+        guard !draft.isSubmitting else { return }
+        draft.cancelDeclineNote()
+        if numericShortcutsEnabled { cardFocused = true }
+    }
+
     private func submitDeclineNote() {
+        guard draft.writingNote, !draft.declineFeedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         submit(ApprovalCardPresentation.declineDecision(for: request, feedback: draft.declineFeedback), optionIndex: nil)
     }
 
     private func submit(_ decision: VPDecision, optionIndex: Int?) {
-        guard !draft.isSubmitting else { return }
-        lastDecision = decision
+        guard draft.beginSubmission() else { return }
         submittingIndex = optionIndex
-        draft.deliveryError = false
-        draft.isSubmitting = true
         Task { @MainActor in
             let ok = await respond(decision)
-            draft.isSubmitting = false
+            draft.finishSubmission(decision.kind, accepted: ok)
             submittingIndex = nil
-            if !ok {
-                draft.deliveryError = true
-            }
         }
     }
 
@@ -647,16 +786,16 @@ public struct ApprovalCardView: View {
 
     private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
         if press.key == .escape, draft.writingNote {
-            draft.writingNote = false
+            cancelDeclineNote()
             return .handled
         }
-        guard numericShortcutsEnabled, !noteFocused, !draft.isSubmitting else { return .ignored }
-        guard let ch = press.characters.first, let num = Int(String(ch)), (1...9).contains(num) else {
+        guard numericShortcutsEnabled, !noteFocused, !draft.isSubmitting,
+              let idx = ApprovalCardPresentation.shortcutIndex(press.characters, modifiers: press.modifiers,
+                                                               focused: cardFocused, writingNote: draft.writingNote) else {
             return .ignored
         }
-        let idx = num - 1
         if idx < options.count {
-            submit(ApprovalCardPresentation.decision(for: options[idx], feedback: draft.declineFeedback), optionIndex: idx)
+            submit(ApprovalCardPresentation.decision(for: options[idx]), optionIndex: idx)
             return .handled
         } else if idx == options.count && supportsNote {
             draft.writingNote = true

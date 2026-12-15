@@ -746,3 +746,141 @@ extension TeamEndToEndTests {
         #expect(page.items.filter { $0.kind == .userMessage }.map(\.text).sorted() == ["Opening 0", "Opening 1"])
     }
 }
+
+extension TeamEndToEndTests {
+    @Test func atomicChatAndMemberFailuresLeaveNoOrphans() async throws {
+        let fixture = Fixture()
+        defer { cleanup(fixture) }
+        let agents: Agents = (TeamRecordingDriver(kind: "replay"), TeamRecordingDriver(kind: "second"))
+        let rig = try await start(fixture, agents)
+        let client = rig.client
+        let team = rig.host.context.team
+        let processor = rig.host.context.processor
+        let member = try await member(client, name: "Fox", duty: "Review", handbook: "", instance: rig.instances[0])
+        let repo = try await fixture.repository()
+        let project: VPProjectAddResponse = try await client.call(.projectAdd, VPProjectAddRequest.with { $0.path = repo })
+        let group = VPChatCreateRequest.with { $0.kind = .group; $0.memberIds = [member.id]; $0.projectID = project.projectID }
+        enum Injected: Error { case receipt }
+        let count = await processor.read { $0.threads.count }
+        let broken = AtomicHostReceipt<VPChatResponse>(op: .chatCreate, commandID: TypeID.make("cmd")) { _ in throw Injected.receipt }
+        await #expect(throws: Injected.self) { try await team.create(group, initial: nil, receipt: broken) }
+        #expect(await processor.read { $0.threads.count } == count)
+        #expect(try await team.chats().isEmpty)
+        let direct: VPChatResponse = try await client.call(.chatCreate, VPChatCreateRequest.with { $0.kind = .direct; $0.memberID = member.id })
+        let id = try #require(ThreadID(validating: direct.threadID))
+        for op in [VPOperation.chatDelete, .memberDelete] {
+            let broken = AtomicHostReceipt<Void>(op: op, commandID: TypeID.make("cmd")) { _ in throw Injected.receipt }
+            await #expect(throws: Injected.self) {
+                if op == .chatDelete {
+                    _ = try await team.delete(VPChatDeleteRequest.with { $0.chatID = direct.threadID }, receipt: broken)
+                } else {
+                    _ = try await team.delete(VPMemberDeleteRequest.with { $0.memberID = member.id }, receipt: broken)
+                }
+            }
+            #expect(try await team.chat(threadID: id) != nil)
+            #expect(try await team.member(id: member.id) != nil)
+            #expect(await processor.read { $0.threads[id]?.lifecycle } == .active)
+        }
+        client.close()
+        await rig.host.shutdown()
+    }
+
+    @Test func teamReferencesAndReceiptsSurviveReconnection() async throws {
+        let fixture = Fixture()
+        defer { cleanup(fixture) }
+        let agents: Agents = (TeamRecordingDriver(kind: "replay"), TeamRecordingDriver(kind: "second"))
+        let rig = try await start(fixture, agents)
+        let client = rig.client
+        let put = VPMemberPutRequest.with {
+            $0.member.name = "Reviewer"
+            $0.member.selection.instanceID = rig.instances[0]
+            $0.member.fallbacks = [.with { $0.instanceID = rig.instances[1] }]
+            $0.member.ceiling = .autoAcceptEdits
+        }
+        let command = TypeID.make("cmd")
+        let first: VPMemberResponse = try await client.call(.memberPut, put, commandID: command)
+        for id in rig.instances {
+            let code = await failure {
+                let _: VPEmpty = try await client.call(.providerDelete, VPProviderDeleteRequest.with { $0.instanceID = id })
+            }
+            #expect(code == VPErrorCode.providerInstanceInUse)
+        }
+        let direct: VPChatResponse = try await client.call(.chatCreate, VPChatCreateRequest.with {
+            $0.kind = .direct; $0.memberID = first.member.id
+        })
+        for lifecycle in [VPThreadLifecycle.done, .later, .archived] {
+            let code = await failure { try await client.setLifecycle(thread: direct.threadID, lifecycle) }
+            #expect(code == VPErrorCode.invalidArgument)
+        }
+        let id = try #require(ThreadID(validating: direct.threadID))
+        _ = try await rig.host.context.processor.submit(.setLifecycle(threadID: id, lifecycle: .later, pinned: nil))
+        let key = TypeID.make("cmd")
+        let request = VPThreadCreateRequest.with {
+            $0.workspaceMode = .scratch; $0.selection.instanceID = rig.instances[0]
+            $0.initialMessage.text = "Review"; $0.initialMessage.clientMessageID = key
+        }
+        let made: VPThreadCreateResponse = try await client.call(.threadCreate, request, commandID: key)
+        _ = try await settle(client, made.threadID, made.turnID)
+        client.close()
+        await rig.host.shutdown()
+        let next = try await start(fixture, agents)
+        let retry: VPMemberResponse = try await next.client.call(.memberPut, put, commandID: command)
+        #expect(retry.member.id == first.member.id)
+        let replay: VPThreadCreateResponse = try await next.client.call(.threadCreate, request, commandID: key)
+        #expect(made == replay)
+        #expect(try await snapshot(next.client).chats.contains { $0.id == id.rawValue })
+        try await next.client.setLifecycle(thread: id.rawValue, .active)
+        #expect(await next.host.context.processor.read { $0.threads[id]?.lifecycle } == .active)
+        next.client.close()
+        await next.host.shutdown()
+    }
+}
+
+extension TeamEndToEndTests {
+    @Test func projectHistoryPagesBeforeFilteringAndGroupRetriesOnce() async throws {
+        let fixture = Fixture()
+        defer { cleanup(fixture) }
+        let agents: Agents = (TeamRecordingDriver(kind: "replay"), TeamRecordingDriver(kind: "second"))
+        let rig = try await start(fixture, agents)
+        let client = rig.client
+        let repo = try await fixture.repository()
+        let project: VPProjectAddResponse = try await client.call(.projectAdd, VPProjectAddRequest.with { $0.path = repo })
+        let reviewer = try await member(client, name: "Reviewer", duty: "Review", handbook: "", instance: rig.instances[0])
+        let second = repo + "-other"
+        try FileManager.default.createDirectory(atPath: second, withIntermediateDirectories: true)
+        let other: VPProjectAddResponse = try await client.call(.projectAdd, VPProjectAddRequest.with { $0.path = second })
+        for index in 0..<52 {
+            let opened: VPThreadCreateResponse = try await client.call(.threadCreate, VPThreadCreateRequest.with {
+                $0.selection.instanceID = rig.instances[0]
+                $0.projectID = index < 2 ? project.projectID : other.projectID
+                $0.title = "Thread \(index)"
+            })
+            try await client.setLifecycle(thread: opened.threadID, .done)
+        }
+        var request = VPThreadListRequest.with { $0.group = .done; $0.projectID = project.projectID; $0.limit = 1 }
+        let first: VPThreadListResponse = try await client.call(.threadList, request)
+        #expect(first.threads.count == 1 && !first.nextPageToken.isEmpty)
+        request.pageToken = first.nextPageToken
+        let last: VPThreadListResponse = try await client.call(.threadList, request)
+        #expect(last.threads.count == 1 && last.nextPageToken.isEmpty)
+        #expect(first.threads.first?.id != last.threads.first?.id)
+        #expect((first.threads + last.threads).allSatisfy { $0.projectID == project.projectID })
+
+        let command = TypeID.make("cmd")
+        let group = VPChatCreateRequest.with {
+            $0.kind = .group; $0.memberIds = [reviewer.id]; $0.projectID = project.projectID
+            $0.initialMessage.text = "Review"; $0.initialMessage.clientMessageID = command
+        }
+        let created: VPChatResponse = try await client.call(.chatCreate, group, commandID: command)
+        _ = try await settle(client, created.threadID, created.turnID)
+        client.close()
+        await rig.host.shutdown()
+        let restarted = try await start(fixture, agents)
+        let replay: VPChatResponse = try await restarted.client.call(.chatCreate, group, commandID: command)
+        #expect(replay == created)
+        #expect(try await snapshot(restarted.client).chats.count == 1)
+        #expect(agents.fox.spoken.count == 1)
+        restarted.client.close()
+        await restarted.host.shutdown()
+    }
+}

@@ -124,6 +124,9 @@ final class WindowModel {
     var showingWhatsNew = false
     /// Return to the same conversation and profile when switching rail destinations.
     var lastChatID: String?
+    // Navigation state belongs to this window; never persist message contents here.
+    var chatPanels: [String: Bool] = [:]
+    var chatTasks: [String: String] = [:]
     var selectedMemberID: String?
     private var navigation = WindowNavigation<Route>()
     var splitThreadID: String? {

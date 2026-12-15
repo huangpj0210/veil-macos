@@ -75,7 +75,8 @@ struct TeamRoutes: Sendable {
             ? VPMap.message(opening, attachments: try blobs.resolve(opening.attachments, allowHostPaths: true,
                                                                      dataDirectory: DataDirectory(dataDirectory)))
             : nil
-        return try await team.create(request, initial: initial)
+        let receipt = AtomicHostReceipt<VPChatResponse>(op: .chatCreate, commandID: call.commandID) { try $0.serializedBytes() }
+        return try await team.create(request, initial: initial, receipt: receipt)
     }
 
     func handleChatUpdate(_ request: VPChatUpdateRequest, _ call: CallContext) async throws -> VPChatResponse {

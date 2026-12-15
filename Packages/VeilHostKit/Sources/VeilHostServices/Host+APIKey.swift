@@ -45,7 +45,7 @@ extension HostContext {
             try await library.setAPIKey(trimmed, for: id, environmentVariable: envVar)
         }
 
-        return try await finalizeAPIKeyChange(id: id, driver: driver, support: support)
+        return try await finalizeAPIKeyChange(id: id, driver: driver, support: support, adding: modelProvider)
     }
 
     func deleteProviderAPIKey(_ request: VPProviderAPIKeyDeleteRequest, commandID: String, origin: Origin) async throws -> VPProviderUpdateResponse {
@@ -119,11 +119,23 @@ extension HostContext {
     private func finalizeAPIKeyChange(
         id: InstanceID,
         driver: any ProviderDriver,
-        support: APIKeySupport
+        support: APIKeySupport, adding target: String = ""
     ) async throws -> VPProviderUpdateResponse {
         let revision = try await library.invalidate(id)
         try await processor.submit(.environmentRevisions([id: revision]))
         await driver.closeInstance(id)
+        if !target.isEmpty, case .modelProviders = support {
+            guard let record = await processor.read({ $0.instances[id] }) else { throw DomainError(VPErrorCode.providerNotFound) }
+            let result = await Self.isolatedProbe(driver, record, library, observer: observer)
+            let candidate = Self.applying(result, to: record, entry: manifest.first { $0.driver == record.driver },
+                                          latest: releases.latest(record.driver, path: result.executablePath))
+            guard let verified = await Self.verifyProvider(target, previous: record, candidate: candidate,
+                                                          probe: result, harvester: harvester) else {
+                throw DomainError(VPErrorCode.providerModelUnavailable, ["driver": record.driver])
+            }
+            try await processor.submit(.updateInstances([verified]))
+            return VPProviderUpdateResponse.with { $0.provider = VPMap.instance(verified) }
+        }
         try? await probe(only: id)
         if case .modelProviders = support {
             try? await harvester.refresh(id)

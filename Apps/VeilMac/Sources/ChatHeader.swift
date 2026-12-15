@@ -23,18 +23,17 @@ struct ChatHeader: View {
     var body: some View {
         let presence = host.shell.threads[chat.id].map(TeamPlan.presence(of:)) ?? .idle
         let tasks = TeamPlan.taskActivityByChat(in: host.shell.threads.values)[chat.id]
-        HStack(spacing: 4) {
-            Spacer(minLength: 68)
+        HStack(spacing: 12) {
             Button(action: toggleDetails) {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     if let member {
-                        MemberAvatarView(member.author, size: 23, active: presence == .working)
+                        MemberAvatarView(member.author, size: ChatLayout.avatar, active: presence == .working)
                     } else {
-                        ChatGroupAvatar(chat: chat, size: 24)
+                        ChatGroupAvatar(chat: chat, size: ChatLayout.avatar)
                     }
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: member?.name ?? chat.title)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(VeilTheme.primaryText)
                         if presence == .needsYou {
                             Text("team.status.needs_you")
@@ -49,22 +48,16 @@ struct ChatHeader: View {
                         }
                     }
                     .lineLimit(1)
-                    .font(.system(size: 11))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(VeilTheme.chatInk)
                 }
-                .padding(.leading, 9)
-                .padding(.trailing, 16)
-                .frame(height: 42)
-                .background(VeilTheme.background, in: Capsule())
-                .overlay(Capsule(style: .circular).stroke(VeilTheme.border, lineWidth: 0.8))
-                .contentShape(Capsule())
+                .multilineTextAlignment(.leading)
+                .frame(minHeight: 42)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(Text("team.chat.show_details"))
-            Spacer(minLength: 68)
-        }
-        .frame(height: 56)
-        .overlay(alignment: .trailing) {
+            Spacer(minLength: 0)
             HStack(spacing: 4) {
                 RoundToolbarButton(icon: "magnifyingglass", help: "menu.find", diameter: 32, action: window.openFind)
                 RoundToolbarButton(icon: "sidebar.right", help: showsDetails ? "team.panel.hide" : "team.panel.show",
@@ -72,9 +65,12 @@ struct ChatHeader: View {
                     .accessibilityAddTraits(showsDetails ? .isSelected : [])
                     .accessibilityIdentifier("team.panel.toggle")
             }
-            .padding(.trailing, 10)
+            .fixedSize()
         }
-        .padding(.horizontal, 10)
+        .frame(maxWidth: ChatLayout.column, minHeight: 60)
+        .padding(.horizontal, ChatLayout.inset)
+        .frame(maxWidth: .infinity)
         .background(WindowDragArea())
+        .overlay(alignment: .bottom) { Divider() }
     }
 }

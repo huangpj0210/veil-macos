@@ -130,17 +130,22 @@ public final class TeamStore {
     public func name(ofMember memberID: String) -> String { model.name(ofMember: memberID) }
     public func memory(memberID: String, projectID: String) -> VPMemory? { memories["\(memberID)|\(projectID)"] }
 
-    public func attach(_ client: VPClient) {
+    public func attach(_ client: VPClient, onFailure: @escaping @MainActor (VPVeilError) -> Void = { _ in }) {
         subscriptionTask?.cancel()
         subscriptionTask = Task { [weak self] in
             let stream = client.subscribe(.teamSubscribe, VPTeamSubscribeRequest())
             do {
                 for try await item in stream.items {
                     guard !Task.isCancelled, let self else { break }
-                    let update = try VPTeamUpdate(serializedBytes: item.payload)
+                    guard let update = try? VPTeamUpdate(serializedBytes: item.payload), update.kind != nil else {
+                        throw VPClient.Failure.unexpectedFrame
+                    }
                     self.receive(update)
                 }
-            } catch {}
+                if !Task.isCancelled { onFailure(SubscriptionFailure.describe(nil, operation: "team.subscribe")) }
+            } catch {
+                if !Task.isCancelled { onFailure(SubscriptionFailure.describe(error, operation: "team.subscribe")) }
+            }
         }
     }
 

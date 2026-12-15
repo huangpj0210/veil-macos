@@ -240,7 +240,7 @@ struct StatusBanner: View {
                 }.buttonStyle(SecondaryCapsuleStyle()).disabled(resuming)
             }
             if thread.statusError.recovery.contains(where: { if case .runSetup = $0.kind { true } else { false } }) {
-                if let provider = host.shell.providers[thread.selection.instanceID],
+                if let target = TeamPlan.setupTarget(thread.statusError), let provider = host.shell.providers[target],
                    let step = SetupNextStep.of(provider, running: false) {
                     switch step {
                     case .configureProviders:

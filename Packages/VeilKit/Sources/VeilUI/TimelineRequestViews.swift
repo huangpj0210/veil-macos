@@ -73,6 +73,7 @@ public struct RequestCard: View {
         case .browserHandoff:
             BrowserHandoffCardView(
                 request: request,
+                draft: externalDraft ?? fallbackDraft,
                 compact: compact,
                 queueIndex: queueIndex,
                 queueCount: queueCount,
@@ -136,6 +137,7 @@ struct RequestQueuePager: View {
                 Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("request.queue.previous", bundle: .module))
             .disabled(queueIndex == 0)
             Text(verbatim: "\(queueIndex + 1)/\(queueCount)")
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
@@ -144,6 +146,7 @@ struct RequestQueuePager: View {
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("request.queue.next", bundle: .module))
             .disabled(queueIndex >= queueCount - 1)
         }
         .padding(.horizontal, 7)

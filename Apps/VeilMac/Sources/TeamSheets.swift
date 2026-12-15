@@ -34,6 +34,7 @@ struct GroupEditor: View {
     @State private var memberIDs: [String]
     @State private var leadMemberID: String
     @State private var firstMessage = ""
+    @State private var attempt = FormAttempt<VPChatCreateRequest>()
     @State private var saving = false
     @State private var errorText: String?
 
@@ -55,7 +56,8 @@ struct GroupEditor: View {
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedMessage: String { firstMessage.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var canSave: Bool {
-        !saving && host.connection == .connected && !chosen.isEmpty && (!isNew || !projectID.isEmpty)
+        !saving && host.connection == .connected && !chosen.isEmpty && chosen.count == memberIDs.count
+            && (!isNew || host.shell.projects[projectID] != nil)
     }
 
     var body: some View {
@@ -116,15 +118,29 @@ struct GroupEditor: View {
                 }
                 if isNew {
                     Section {
-                        TextField("team.group.first_message", text: $firstMessage, axis: .vertical)
-                            .lineLimit(1...4)
+                        TextEditor(text: $firstMessage)
+                            .font(.body)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, minHeight: 126, alignment: .topLeading)
+                            .accessibilityLabel(Text("team.group.first_message"))
                             .accessibilityIdentifier("team.group.first_message")
+                        if !trimmedMessage.isEmpty,
+                           let recipient = TeamPlan.groupRecipient(message: trimmedMessage, members: chosen, leadID: leadBinding.wrappedValue) {
+                            Label("team.group.recipient \(recipient.name)", systemImage: "arrow.turn.down.right")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("team.group.first_message")
                     } footer: {
                         Text("team.group.first_message_explain")
                     }
                 }
             }
             .formStyle(.grouped)
+            .disabled(saving)
+            if chosen.count != memberIDs.count {
+                Button("team.group.remove_missing") { memberIDs = chosen.map(\.id) }.disabled(saving)
+            }
             if let errorText {
                 Text(verbatim: errorText)
                     .font(.callout)
@@ -133,7 +149,8 @@ struct GroupEditor: View {
             }
             HStack {
                 Spacer()
-                Button("orchestration.cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                if saving { ProgressView().controlSize(.small) }
+                Button("orchestration.cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
                 Button(isNew ? "team.group.create" : "orchestration.save") { save() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
@@ -141,7 +158,8 @@ struct GroupEditor: View {
             }
         }
         .padding(22)
-        .frame(width: 520, height: 600)
+        .interactiveDismissDisabled(saving)
+        .frame(width: 570, height: min(isNew ? 720 : 600, (NSScreen.main?.visibleFrame.height ?? 800) - 90))
     }
 
     /// The name a new group gets when its own is left empty: the project's.
@@ -190,7 +208,7 @@ struct GroupEditor: View {
                     })
                 } else {
                     let addressed = TeamPlan.mentioned(in: trimmedMessage, among: chosen)?.id ?? ""
-                    let response = try await host.createChat(.with {
+                    var request = VPChatCreateRequest.with {
                         $0.kind = .group
                         $0.projectID = projectID
                         $0.title = trimmedTitle
@@ -200,10 +218,12 @@ struct GroupEditor: View {
                         if !trimmedMessage.isEmpty {
                             $0.initialMessage = .with {
                                 $0.text = trimmedMessage
-                                $0.clientMessageID = UUID().uuidString
                             }
                         }
-                    })
+                    }
+                    let commandID = attempt.command(for: request)
+                    if request.hasInitialMessage { request.initialMessage.clientMessageID = commandID }
+                    let response = try await host.createChat(request, commandID: commandID)
                     if !response.threadID.isEmpty { window.go(.chats(chatID: response.threadID)) }
                 }
                 dismiss()

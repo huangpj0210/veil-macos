@@ -319,6 +319,7 @@ extension DecisionContext {
                                     sourceLabel: sourceLabel, createdAt: now,
                                     autoApproveAfterGuardrails: agentRequest.autoApproveAfterGuardrails,
                                     builtinVeilMCP: agentRequest.builtinVeilMCP)
+        request.threadReadScope = agentRequest.threadReadScope
         if thread.lifecycle == .done || thread.lifecycle == .archived {
             request.status = .cancelled
             request.cancelReason = thread.lifecycle == .archived ? "thread_archived" : "thread_done"

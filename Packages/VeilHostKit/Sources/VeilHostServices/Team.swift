@@ -10,6 +10,19 @@ import VeilProtocol
 /// chat live here and are read again for every turn, so an edit takes effect
 /// even on a turn that was already waiting.
 actor TeamService {
+    private var removingInstances = Set<String>()
+
+    // Member writes share this actor. Reserve across the processor await so
+    // an edit cannot bind a member after the check and before removal.
+    func whileUnassigned<T: Sendable>(_ id: InstanceID, remove: @Sendable () async throws -> T) async throws -> T {
+        guard !removingInstances.contains(id.rawValue), try !members().contains(where: { member in
+            ([member.selection] + member.fallbacks).contains { $0.instanceID == id.rawValue }
+        }) else { throw DomainError(VPErrorCode.providerInstanceInUse, ["instance": id.rawValue]) }
+        removingInstances.insert(id.rawValue)
+        defer { removingInstances.remove(id.rawValue) }
+        return try await remove()
+    }
+
     static let maxMembers = 64
     static let maxMembersPerChat = 16
     static let maxTitleLength = 80
@@ -268,6 +281,14 @@ actor TeamService {
         let saved = Self.decorate(members, instances: instances, now: clock())
         try pool.write { db in
             for member in members {
+                // The processor snapshot used for validation may predate a deletion.
+                for pick in [member.selection] + member.fallbacks {
+                    guard !removingInstances.contains(pick.instanceID),
+                          try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM instance WHERE id = ?)",
+                                            arguments: [pick.instanceID]) == true else {
+                        throw DomainError(VPErrorCode.providerNotFound, ["instance": pick.instanceID])
+                    }
+                }
                 let data = try member.serializedData()
                 try db.execute(sql: """
                     INSERT INTO team_member (id, sort, updated_at_ms, data) VALUES (?, ?, ?, ?)

@@ -8,12 +8,13 @@ import VeilUI
 /// can be answered on the card itself.
 struct BoardPage: View {
     @Environment(HostStore.self) private var host
-    @State private var done: [VPThreadSummary] = []
+    @Environment(WindowModel.self) private var window
+    @State private var history = BoardHistory()
     @AppStorage("board.project") private var projectFilter = ""
 
     private var columns: [BoardColumn: [VPThreadSummary]] {
         let active = Array(host.shell.threads.values)
-        let finished = done.filter { host.shell.threads[$0.id] == nil }
+        let finished = history.threads.filter { host.shell.threads[$0.id] == nil }
         return BoardColumn.arrange((active + finished).filter { projectFilter.isEmpty || $0.projectID == projectFilter })
     }
 
@@ -21,7 +22,7 @@ struct BoardPage: View {
     private static let columnGap: CGFloat = 12
     // Allow all three lanes to narrow before resorting to horizontal scrolling.
     private static let minimumWidth: CGFloat = {
-        let count = CGFloat(BoardColumn.allCases.count)
+        let count = CGFloat(BoardColumn.lanes.count)
         return count * 216 + (count - 1) * columnGap + 2 * gutter
     }()
 
@@ -35,13 +36,29 @@ struct BoardPage: View {
             } trailing: {
                 projectMenu
             }
+            HStack(spacing: 12) {
+                Text("board.scope").font(.callout).foregroundStyle(VeilTheme.secondaryText)
+                Spacer(minLength: 0)
+                let chats = BoardColumn.activeChats(host.shell.threads.values, project: projectFilter)
+                if let first = chats.first {
+                    Button { window.go(.chats(chatID: first.id)) } label: {
+                        Label("board.chatActivity \(chats.count)", systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("board.openActiveChat")
+                }
+            }
+            .padding(.horizontal, Self.gutter).padding(.top, 6)
             // Columns share the width; below the minimum the board scrolls sideways.
             GeometryReader { geometry in
                 let groups = columns
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: Self.columnGap) {
-                        ForEach(BoardColumn.allCases) { column in
-                            BoardColumnView(column: column, threads: groups[column] ?? [])
+                        ForEach(BoardColumn.lanes) { column in
+                            BoardColumnView(column: column, threads: groups[column] ?? [],
+                                            idle: column == .inProgress ? groups[.idle] ?? [] : [], history: history) {
+                                Task { await loadDone(more: !history.next.isEmpty) }
+                            }
                         }
                     }
                     .padding(.horizontal, Self.gutter)
@@ -55,7 +72,7 @@ struct BoardPage: View {
         .onAppear(perform: clearStaleProjectFilter)
         .onChange(of: host.shell.projects.keys.sorted()) { clearStaleProjectFilter() }
         .onChange(of: host.shell.hasSnapshot) { clearStaleProjectFilter() }
-        .task(id: "\(host.connection)-\(membership)-\(host.shell.projects.keys.sorted().joined(separator: ","))") {
+        .task(id: "\(host.connection)-\(projectFilter)-\(host.lifecycleRevision)-\(membership)-\(host.shell.projects.keys.sorted().joined(separator: ","))") {
             if host.connection == .connected { await loadDone() }
         }
     }
@@ -66,12 +83,12 @@ struct BoardPage: View {
         }
     }
 
-    private func loadDone() async {
-        let response: VPThreadListResponse? = try? await host.request(.threadList, VPThreadListRequest.with {
-            $0.group = .done
-            $0.limit = 50
-        })
-        if let response { done = response.threads }
+    private func loadDone(more: Bool = false) async {
+        guard host.connection == .connected, !Task.isCancelled else { return }
+        let (ticket, request) = history.begin(project: projectFilter, more: more)
+        let response: VPThreadListResponse? = try? await host.request(.threadList, request)
+        guard !Task.isCancelled, request.projectID == projectFilter else { return }
+        history.finish(ticket, request: request, response: response)
     }
 
     private var projectMenu: some View {
@@ -98,6 +115,9 @@ struct BoardPage: View {
 struct BoardColumnView: View {
     let column: BoardColumn
     let threads: [VPThreadSummary]
+    let idle: [VPThreadSummary]
+    let history: BoardHistory
+    let loadMore: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -113,12 +133,35 @@ struct BoardColumnView: View {
             .accessibilityAddTraits(.isHeader)
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    if threads.isEmpty {
+                    if threads.isEmpty && !(column == .done && (history.loading || history.failed || !history.next.isEmpty)) {
                         Text(empty).font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                     }
                     ForEach(threads, id: \.id) { thread in BoardCard(thread: thread) }
+                    if !idle.isEmpty {
+                        HStack {
+                            Label("board.idle", systemImage: "pause.circle")
+                            Spacer()
+                            Text(verbatim: String(idle.count)).monospacedDigit()
+                        }
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .padding(.top, 8)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
+                        ForEach(idle, id: \.id) { thread in BoardCard(thread: thread) }
+                    }
+                    if column == .done {
+                        if history.loading {
+                            ProgressView().controlSize(.small)
+                        } else if history.failed {
+                            Text("board.loadFailed").font(.callout).foregroundStyle(VeilTheme.warning)
+                            Button("conversation.retry", action: loadMore)
+                        } else if !history.next.isEmpty {
+                            Button("board.more", action: loadMore)
+                        }
+                    }
                 }
                 .padding(.bottom, 8)
             }
@@ -133,6 +176,7 @@ struct BoardColumnView: View {
         switch column {
         case .needsYou: "board.column.needs_you"
         case .inProgress: "board.column.in_progress"
+        case .idle: "board.idle"
         case .done: "board.column.done"
         }
     }
@@ -140,7 +184,7 @@ struct BoardColumnView: View {
     private var empty: LocalizedStringKey {
         switch column {
         case .needsYou: "board.empty.needs_you"
-        case .inProgress: "board.empty.in_progress"
+        case .inProgress, .idle: "board.empty.in_progress"
         case .done: "board.empty.done"
         }
     }
@@ -149,6 +193,7 @@ struct BoardColumnView: View {
         switch column {
         case .needsYou: VeilTheme.warning
         case .inProgress: VeilTheme.badge
+        case .idle: VeilTheme.secondaryText
         case .done: VeilTheme.added
         }
     }
@@ -164,19 +209,48 @@ struct BoardCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Button { window.go(.thread(thread.id)) } label: { summary }
                 .buttonStyle(.plain)
-            if thread.pendingRequests > 0, let request = host.threadStore(for: thread.id).openRequests.first {
-                RequestCard(
-                    request,
-                    draft: host.requestDrafts.draft(for: request),
-                    compact: true,
-                    onOpenThread: {
+            let store = host.cachedThreadStore(for: thread.id)
+            let requests = store?.openRequests ?? []
+            if let receipts = host.boardReceipts[thread.id] {
+                DecisionReceiptsView(receipts)
+            }
+            if thread.pendingRequests > 0 {
+                if let store, store.failed != nil {
+                    Text("board.loadFailed").foregroundStyle(VeilTheme.warning)
+                    Button("conversation.retry") { host.retryThread(store) }.disabled(!host.isConnected)
+                    Button("board.openRequests") { window.go(.thread(thread.id)) }
+                } else if requests.isEmpty {
+                    if host.isConnected && store?.snapshotGeneration == 0 { ProgressView().controlSize(.small) }
+                    Button("board.openRequests") { window.go(.thread(thread.id)) }
+                } else {
+                    RequestDockView(threadID: thread.id, requests: requests, draftStore: host.requestDrafts,
+                                    compact: true, onOpenThread: {
+                        let selected = host.requestDrafts.activeRequestID(for: thread.id, among: requests)
+                        let handoff = requests.first(where: { $0.id == selected })?.kind == .browserHandoff
+                        if handoff { window.closeSplit() }
                         window.go(.thread(thread.id))
-                        if request.kind == .browserHandoff {
+                        if handoff {
                             window.presentBrowser(surfaceID: nil, for: thread.id)
                         }
-                    },
-                    respondAsync: { decision in await host.respond(request: request.id, decision: decision) }
-                )
+                    }, respond: { id, decision in
+                        guard host.connection == .connected,
+                              host.cachedThreadStore(for: thread.id)?.openRequests.contains(where: { $0.id == id }) == true else { return false }
+                        return await host.respond(request: id, decision: decision)
+                    })
+                    .disabled(host.connection != .connected)
+                }
+            } else if !host.requestDrafts.withdrawnNotices(for: thread.id).isEmpty {
+                RequestDockView(threadID: thread.id, requests: [], draftStore: host.requestDrafts,
+                                compact: true, respond: { _, _ in false })
+            }
+            if let parent = BoardColumn.requestAncestor(thread, threads: host.shell.threads) {
+                Button("board.parentRequests") {
+                    if let parentStore = host.cachedThreadStore(for: parent.id) {
+                        host.requestDrafts.selectRequest(from: thread.id, in: parent.id, among: parentStore.openRequests)
+                    }
+                    window.go(TeamPlan.isChat(parent) ? .chats(chatID: parent.id) : .thread(parent.id))
+                }
+                .disabled(!host.isConnected)
             }
         }
         .padding(12)
@@ -196,6 +270,15 @@ struct BoardCard: View {
                 if thread.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(VeilTheme.tertiaryText) }
             }
             StatusBadge(thread.status)
+            if !thread.parentThreadID.isEmpty {
+                if thread.isQuestion {
+                    Label("board.question", systemImage: "bubble.left.and.bubble.right").font(.caption).foregroundStyle(.secondary)
+                } else if let parent = host.shell.threads[thread.parentThreadID], TeamPlan.isChat(parent) {
+                    Label("board.chatTask", systemImage: "bubble.left").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Label("board.child", systemImage: "arrow.turn.down.right").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !thread.completionSummary.isEmpty && !thread.status.isActive {
                 Text(verbatim: HiddenControlVisuals.visualize(thread.completionSummary))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(3)

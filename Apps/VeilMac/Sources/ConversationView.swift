@@ -228,12 +228,15 @@ struct ThreadPageContent: View, Equatable {
                                     Label("conversation.unavailable", systemImage: "exclamationmark.triangle")
                                 } description: {
                                     Text(verbatim: ErrorText.describe(failed))
+                                } actions: {
+                                    Button("host.retry") { host.retryThread(store) }.disabled(!host.isConnected)
                                 }
                                 .padding(.bottom, dockHeight)
                             } else {
                                 timeline(viewportHeight: geometry.size.height)
                             }
                             bottomDock(availableHeight: geometry.size.height, draft: draft, dockedPlan: dockedPlan)
+                                .disabled(store.failed != nil)
                                 .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { dockHeight = $0 }
                         }
                         .frame(width: geometry.size.width, height: geometry.size.height)
@@ -482,11 +485,10 @@ struct ThreadPageContent: View, Equatable {
 
     // MARK: Timeline
 
-    private func timeline(viewportHeight: CGFloat) -> some View {
-        let rowSpacing: CGFloat = chat == nil ? 18 : 14
+    private func timelineScroll(viewportHeight: CGFloat, proxy: ScrollViewProxy) -> some View {
+        let rowSpacing: CGFloat = chat == nil ? 18 : ChatLayout.rowGap
         let activeTurn = store.activeTurn?.id
         let awaitingUser = awaitingUser
-        let messages = store.timeline.userMessages
         let workspaceRoot = thread?.workspacePath.isEmpty == false ? thread?.workspacePath : nil
         let isGit = thread?.isGit(project: project) == true
         var rollbackCache: [String: Bool] = [:]
@@ -504,8 +506,8 @@ struct ThreadPageContent: View, Equatable {
         let timeLeads = ThreadPageContent.timeLeads(store.timeline.rows, turns: store.turns, chat: chat) {
             store.timeline.isRowHidden($0, expandedTurns: expandedTurns)
         }
-        return ScrollViewReader { proxy in
-            ScrollView {
+        let groups = chatGroups(expandedTurns: expandedTurns, separators: timeLeads, prompts: prompts)
+        return ScrollView {
                 VStack(alignment: .leading, spacing: rowSpacing) {
                     if store.hasMoreBefore {
                         Button("conversation.load_earlier") {
@@ -564,7 +566,7 @@ struct ThreadPageContent: View, Equatable {
                                 isGit: isGit,
                                 canRollback: cachedCanRollback(row.turnID),
                                 canRetry: canRetry,
-                                chat: chatPresentation(for: row, prompts: prompts),
+                                chat: chatPresentation(for: row, prompts: prompts, grouping: groups[row.id] ?? .init()),
                                 scheduleRevision: row.isActivity ? scheduleRevision : 0,
                                 planThreadStatus: row.id == store.timeline.latestPlan?.id ? planThreadStatus : nil,
                                 onToggleActivityExpanded: { toggleActivityExpanded(row.id) },
@@ -580,7 +582,7 @@ struct ThreadPageContent: View, Equatable {
                             )
                             .equatable()
                             .environment(\.veilChatActivity, chat != nil)
-                            .padding(.leading, chat != nil && row.isActivity ? 34 : 0)
+                            .padding(.leading, chat != nil && row.isActivity ? ChatLayout.gutter : 0)
                             .contextMenu {
                                 if chat == nil, let info = rowForkRollbackInfo(row) {
                                     Button("thread.action.fork_from_here") {
@@ -636,10 +638,10 @@ struct ThreadPageContent: View, Equatable {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .padding(.leading, 34)
+                            .padding(.leading, ChatLayout.gutter)
                         } else {
                             BottomLiveStatusView(bottomLiveStatus)
-                                .padding(.leading, chat == nil ? 0 : 34)
+                                .padding(.leading, chat == nil ? 0 : ChatLayout.gutter)
                         }
                     }
                     ForEach(store.resolvedQuestions, id: \.id) { questionRequest in
@@ -653,12 +655,13 @@ struct ThreadPageContent: View, Equatable {
                     }
                     // The scroll target ends *after* the space under the floating
                     // controls. Together with row spacing this leaves a 24 pt gap.
-                    Color.clear.frame(height: dockHeight + 6).id("bottom")
+                    Color.clear.frame(height: dockHeight + (chat == nil ? 6 : 14)).id("bottom")
                 }
-                .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : 960)
-                .padding(.horizontal, chat == nil ? columns.conversationInset : 16)
+                .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : ChatLayout.column)
+                .padding(.horizontal, chat == nil ? columns.conversationInset : ChatLayout.inset)
                 .padding(.top, chat == nil ? 20 : 8)
                 .frame(maxWidth: .infinity, minHeight: chat == nil ? nil : viewportHeight, alignment: .bottom)
+                .modifier(ChatReadMarker(chatID: chat?.chatID, store: store))
                 .onGeometryChange(for: ScrollViewportMetrics?.self) { geometry in
                     guard let visible = geometry.bounds(of: .scrollView) else { return nil }
                     return ScrollViewportMetrics.quantized(
@@ -670,6 +673,13 @@ struct ThreadPageContent: View, Equatable {
                     viewport.syncMetrics(metrics, proxy: proxy, reduceMotion: reduceMotion, showsScrollToBottom: &showsScrollToBottom)
                 }
             }
+    }
+
+    private func timeline(viewportHeight: CGFloat) -> some View {
+        let messages = store.timeline.userMessages
+        let workspaceRoot = thread?.workspacePath.isEmpty == false ? thread?.workspacePath : nil
+        return ScrollViewReader { proxy in
+            timelineScroll(viewportHeight: viewportHeight, proxy: proxy)
             .overlay(alignment: .top) {
                 if chat != nil {
                     LinearGradient(colors: [VeilTheme.background, VeilTheme.background.opacity(0)],
@@ -803,13 +813,15 @@ struct ThreadPageContent: View, Equatable {
                             }
                             StatusBanner(thread: errorThread, openAgents: { window.go(.agents) }, onRetry: retryFailed, onDismiss: dismiss)
                         }
+                        if host.requestDrafts.activeApproval(in: store.threadID, among: store.openRequests) {
+                            ApprovalGuide()
+                        }
                         RequestDockView(
                             threadID: store.threadID,
                             requests: store.openRequests,
                             draftStore: host.requestDrafts,
                             respond: { id, decision in await host.respond(request: id, decision: decision) }
                         )
-                        .guide(.approval)
                         .environment(\.veilOpenBrowser, viewport.openBrowserAction)
                         .environment(\.veilBrowserVisible, window.rightPane(for: store.threadID) == .tools && window.splitThreadID == nil && window.isShowingBrowser(for: store.threadID))
                     }
@@ -859,7 +871,21 @@ struct ThreadPageContent: View, Equatable {
                                  changeMode: { mode in Task { await host.setSelection(thread: thread.id, runtimeMode: mode) } },
                                  changeSelection: { selection in choose(selection, for: thread) },
                                  send: send, stop: stop) {
-                        if thread.hasContextUsage { ContextUsageButton(usage: thread.contextUsage, showsTitle: chat != nil) }
+                        if usesChatJump && showsScrollToBottom {
+                            Button { scrollToBottomToken &+= 1 } label: {
+                                Image(systemName: "arrow.down.to.line")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(VeilTheme.chatAccent)
+                                    .frame(width: 28, height: 28)
+                                    .background(VeilTheme.chatSelected, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("conversation.scroll_to_bottom"))
+                            .help(Text("conversation.scroll_to_bottom"))
+                        }
+                        if thread.hasContextUsage {
+                            ContextUsageButton(usage: thread.contextUsage, showsTitle: chat != nil && !showsScrollToBottom)
+                        }
                     }
                         .opacity(activeQuestionOpen ? 0.65 : 1)
                         .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { composerHeight = $0 }
@@ -872,22 +898,8 @@ struct ThreadPageContent: View, Equatable {
             let result = await host.orchestration(thread: store.threadID)
             if !Task.isCancelled { orchestration = result }
         }
-        .onAppear {
-            host.requestDrafts.reconcile(
-                threadID: store.threadID,
-                openRequests: store.openRequests,
-                resolvedQuestions: store.resolvedQuestions
-            )
-        }
-        .onChange(of: store.openRequests) {
-            host.requestDrafts.reconcile(
-                threadID: store.threadID,
-                openRequests: store.openRequests,
-                resolvedQuestions: store.resolvedQuestions
-            )
-        }
-        .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : 960)
-        .padding(.bottom, chat == nil ? 20 : 12)
+        .frame(maxWidth: chat == nil ? VeilTheme.Metrics.conversationMaxWidth : ChatLayout.column)
+        .padding(.bottom, chat == nil ? 20 : 16)
         .background {
             // Soften text as it passes under the top edge, including when a
             // request is open. Keep the gaps between controls free of text.
@@ -900,7 +912,7 @@ struct ThreadPageContent: View, Equatable {
             .padding(.top, -24)
             .allowsHitTesting(false)
         }
-        .padding(.horizontal, chat == nil ? columns.conversationInset : 16)
+        .padding(.horizontal, chat == nil ? columns.conversationInset : ChatLayout.inset)
         .frame(maxWidth: .infinity)
     }
 
@@ -958,5 +970,29 @@ struct ThreadPageContent: View, Equatable {
             ModelPickerSwitchDiff.modeChange(from: thread.selection.instanceID, to: $0, mode: thread.runtimeMode, inThread: true)
         }
         Task { await host.setSelection(thread: thread.id, selection: selection, runtimeMode: runtimeMode) }
+    }
+}
+
+private struct ChatReadMarker: ViewModifier {
+    let chatID: String?
+    let store: ThreadStore
+    @Environment(HostStore.self) private var host
+    @Environment(\.controlActiveState) private var focus
+    @State private var atBottom = false
+
+    private var completion: Int64? {
+        guard let chatID, let thread = store.thread, thread.id == chatID else { return nil }
+        return TeamPlan.seenCompletion(thread, atBottom: atBottom, focused: focus == .key,
+                                       live: host.isConnected && store.snapshotGeneration > 0)
+    }
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: Bool.self) { geo in
+            guard chatID != nil, let visible = geo.bounds(of: .scrollView) else { return false }
+            return visible.height > 0 && visible.maxY >= geo.size.height - 2
+        } action: { atBottom = $0 }
+        .onChange(of: completion, initial: true) { _, value in
+            if let chatID, let value { TeamSeen.shared.markSeen(chatID, through: value) }
+        }
     }
 }

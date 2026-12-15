@@ -60,12 +60,33 @@ public final class RequestDraftState {
     public var declineFeedback: String = ""
     public var isSubmitting: Bool = false
     public var deliveryError: Bool = false
+    public private(set) var failedAnswer = false
     public var isCollapsed: Bool = false
     public var autoAdvance: Bool = true
     public var validationQuestionID: String?
     private var seededQuestionIDs: Set<String> = []
 
     public init() {}
+
+    /// Acquire synchronously, before creating a Task, so two surfaces cannot submit together.
+    public func beginSubmission() -> Bool {
+        guard !isSubmitting else { return false }
+        isSubmitting = true
+        deliveryError = false
+        failedAnswer = false
+        return true
+    }
+
+    public func finishSubmission(_ kind: VPDecisionKind, accepted: Bool) {
+        isSubmitting = false
+        deliveryError = !accepted
+        failedAnswer = !accepted && kind == .answer
+    }
+
+    public func cancelDeclineNote() {
+        writingNote = false
+        declineFeedback = ""
+    }
 
     public func seedPrefills(from request: VPRuntimeRequest) {
         for question in request.questions where seededQuestionIDs.insert(question.id).inserted {
@@ -211,6 +232,7 @@ public final class RequestDraftStore {
     private var drafts: [String: RequestDraftState] = [:]
     private var activeSelectionByThread: [String: String] = [:]
     private var noticesByThread: [String: [WithdrawnDraftNotice]] = [:]
+    private var openIDsByThread: [String: Set<String>] = [:]
     private var trackedOpenQuestions: [String: [String: VPRuntimeRequest]] = [:]
 
     public init() {}
@@ -233,6 +255,19 @@ public final class RequestDraftStore {
             return selected
         }
         return requests.first?.id
+    }
+
+    public func activeApproval(in threadID: String, among requests: [VPRuntimeRequest]) -> Bool {
+        let id = activeRequestID(for: threadID, among: requests)
+        guard let request = requests.first(where: { $0.id == id }) else { return false }
+        return request.kind != .question && request.kind != .browserHandoff
+    }
+
+    public func selectRequest(from childID: String, in parentID: String, among requests: [VPRuntimeRequest]) {
+        guard let match = requests.first(where: {
+            $0.threadID == childID && $0.presentThreadID == parentID && $0.status == .open
+        }) else { return }
+        selectRequest(match.id, in: parentID)
     }
 
     public func selectRequest(_ requestID: String, in threadID: String) {
@@ -266,7 +301,12 @@ public final class RequestDraftStore {
             drafts[id] = nil
         }
 
-        // Also clean up non-question drafts whose requests closed.
+        // Retire closed approval notes and delivery errors as well as questions.
+        let retired = (openIDsByThread[threadID] ?? []).subtracting(openIDs)
+        openIDsByThread[threadID] = openIDs.isEmpty ? nil : openIDs
+        for id in retired where !openIDsByThread.values.contains(where: { $0.contains(id) }) {
+            drafts[id] = nil
+        }
         for request in openRequests {
             _ = draft(for: request)
         }

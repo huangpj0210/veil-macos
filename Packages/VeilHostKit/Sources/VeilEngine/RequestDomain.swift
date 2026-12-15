@@ -94,6 +94,18 @@ public struct Resolution: Codable, Sendable, Equatable {
     }
 }
 
+/// An agent-reported scope for presentation only. No free-form inputs, query
+/// text, or authorization decisions cross the protocol boundary here.
+public struct ThreadReadScope: Codable, Sendable, Equatable {
+    public var target: ThreadID?
+    public var afterOrdinal: Int64?
+    public var beforeOrdinal: Int64?
+    public var limit: Int64?
+    public var queryHidden = false
+    public var incomplete = true
+    public init() {}
+}
+
 public struct RequestRecord: Codable, Sendable, Equatable {
     public var id: RequestID
     public var threadID: ThreadID
@@ -113,6 +125,7 @@ public struct RequestRecord: Codable, Sendable, Equatable {
     public var options: [DecisionOption]
     public var questions: [QuestionRecord]
     public var sourceLabel: String?
+    public var threadReadScope: ThreadReadScope?
     public var resolution: Resolution?
     public var cancelReason: String?
     public var createdAt: Date

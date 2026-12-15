@@ -48,7 +48,7 @@ for p in swift_files(["Apps/VeilMac", "Apps/VeilCLI", "Packages/VeilKit"], exclu
 
 # The declared dependency graph (root Package.swift and project.yml) must agree:
 # no client target may reach a host module, directly or transitively.
-HOST_TARGETS = {"CVeilPTY", "VeilSystem", "VeilEngine", "VeilProviders", "VeilWorkspace", "VeilToolchain",
+HOST_TARGETS = {"CVeilFile", "CVeilPTY", "VeilSystem", "VeilEngine", "VeilProviders", "VeilWorkspace", "VeilToolchain",
                 "VeilSurfaces", "VeilHostServices", "VeilAccountUsage", "veild"}
 CLIENT_TARGETS = {"VeilProtocol", "VeilTransport", "VeilClientRuntime", "VeilMedia", "VeilUI", "veil",
                   "VeilProtocolTests", "VeilTransportTests", "VeilClientRuntimeTests", "VeilUITests", "VeilCLITests"}

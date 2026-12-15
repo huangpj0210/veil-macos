@@ -94,6 +94,7 @@ public struct AgentRequest: Sendable, Equatable {
     public var questions: [QuestionRecord]
     public var sourceLabel: String?
     public var autoApproveAfterGuardrails: Bool
+    public var threadReadScope: ThreadReadScope?
     public var builtinVeilMCP: Bool
     public var stageReportApproval: Bool
 

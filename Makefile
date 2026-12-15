@@ -35,7 +35,7 @@ project: browser
 	xcodegen generate
 
 app: project
-	xcodebuild -project Veil.xcodeproj -scheme VeilMac -configuration Debug -derivedDataPath .build/xcode -destination 'platform=macOS,arch=arm64' build
+	xcodebuild -project Veil.xcodeproj -scheme VeilMac -configuration Debug -derivedDataPath .build/xcode -destination 'platform=macOS,arch=$(shell uname -m)' build
 
 # A development host with its own data, worktrees and socket; never touches ~/.veil.
 run-host:

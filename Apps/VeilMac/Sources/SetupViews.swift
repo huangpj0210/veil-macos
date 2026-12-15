@@ -26,6 +26,10 @@ final class SetupStore {
 
     func beginSetup(_ provider: VPProviderInstance?, action: VPSetupAction, target: String) {
         progress = AgentSetupProgress(provider: action == .update ? provider : nil)
+        challenge = .init()
+        disconnected = false
+        cancelling = false
+        screen.reset()
         requestedAction = action
         loginTarget = target
         startFailed = false
@@ -37,13 +41,14 @@ final class SetupStore {
     }
 
     var setupStage: AgentSetupProgress.Stage? {
+        if loginProgress != nil { return nil }
         if startingSetup { return .starting }
         if startFailed { return .failed }
         return flow.flatMap { progress.stage(for: $0) }
     }
 
     var activePrompt: VPSetupFlow? {
-        guard !startingSetup, !startFailed, let flow, flow.showsTerminalInput,
+        guard loginProgress == nil, !startingSetup, !startFailed, let flow, flow.showsTerminalInput,
               !flow.promptID.isEmpty, flow.interaction != .none,
               setupStage == nil || setupStage == .input else { return nil }
         return flow
@@ -55,42 +60,30 @@ final class SetupStore {
     var lastLine: String? {
         screen.lines.lazy.reversed().map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
     }
-    private(set) var link: URL?
-    @ObservationIgnored private var login = TerminalScreen(maxLines: 32)
-    @ObservationIgnored private var launch: Task<Void, Never>?
-    @ObservationIgnored private var browser = SetupAuthorization()
-
-    private func authorization(_ update: VPProviderSetupUpdate) {
-        let state = update.flow
-        launch?.cancel()
-        if update.reset || state.step != flow?.step || state.startedAtMs != flow?.startedAtMs {
-            login.reset()
-            link = nil
-            browser = SetupAuthorization()
+    private(set) var challenge = VPLoginChallenge()
+    private var disconnected = false
+    var loginProgress: LoginProgress? {
+        if let requestedAction {
+            guard requestedAction == .login else { return nil }
+            if startFailed { return .startFailed }
+            return disconnected ? .disconnected : .preparing
         }
-        guard state.phase == .running, state.stepAction == .login else { link = nil; return }
-        // A subscription snapshot can include installer output. Never act on it.
-        let candidate = browser.receive(driver: state.driver, bytes: update.output, snapshot: update.reset)
-        guard !update.reset || state.action == .login else { return }
-        login.feed(update.output)
-        let text = login.text
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-            link = detector.matches(in: text, range: NSRange(text.startIndex..., in: text))
-                .compactMap(\.url).last { $0.scheme == "https" || $0.scheme == "http" } ?? link
-        }
-        guard let url = candidate else { return }
-        link = url
-        launch = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
-            self?.openLogin()
-        }
+        guard let flow, flow.action == .login || flow.stepAction == .login else { return nil }
+        if disconnected && isRunning { return .disconnected }
+        if cancelling && isRunning { return .cancelling }
+        return LoginProgress(flow: flow, challenge: challenge)
     }
 
+    var link: URL? { LoginDestination.url(challenge.authorizationURL, driver: flow?.driver ?? "") }
+
     func openLogin() {
-        guard let link else { return }
-        browser.suppress()
-        launch?.cancel()
+        guard isRunning, !cancelling, let link else { return }
         SafeExternalOpen.open(link)
+    }
+
+    private func lostConnection() {
+        challenge = .init()
+        disconnected = true
     }
 
     func attach(_ client: VPClient) {
@@ -104,12 +97,30 @@ final class SetupStore {
                     receive(update)
                 }
             } catch {}
+            if !Task.isCancelled { lostConnection() }
         }
     }
 
     func receive(_ update: VPProviderSetupUpdate) {
-        authorization(update)
         let next = update.flow
+        guard next.instanceID == instanceID else { return }
+        let reconnected = disconnected
+        disconnected = false
+        // An old subscription snapshot can race the start request.
+        if let requestedAction, !reconnected, update.reset,
+           next.phase == .idle || next.action != requestedAction ||
+           next.startedAtMs == flow?.startedAtMs || (startingSetup && next.phase != .running && next.phase != .verifying) {
+            return
+        }
+        // A delayed result from another target must not replace the requested login.
+        if !loginTarget.isEmpty, next.stepAction == .login || next.action == .login,
+           requestedAction != nil || next.startedAtMs == flow?.startedAtMs,
+           next.loginTarget != loginTarget { return }
+        if reconnected && next.phase == .idle && loginProgress != nil {
+            requestedAction = .login
+            startFailed = true
+        }
+        challenge = next.phase == .running && next.stepAction == .login ? update.login : .init()
         if next.startedAtMs != flow?.startedAtMs || next.action != flow?.action {
             if requestedAction == nil {
                 progress = AgentSetupProgress()
@@ -121,7 +132,10 @@ final class SetupStore {
             }
             cancelling = false
         }
-        if next.action == .update || next.action == .install {
+        if next.action == .login || next.stepAction == .login {
+            screen.reset()
+            loginTarget = next.loginTarget
+        } else if next.action == .update || next.action == .install {
             progress.receive(update, screen: &screen)
         } else {
             if update.reset { screen.reset() }
@@ -132,7 +146,7 @@ final class SetupStore {
     }
 
     func detach() {
-        launch?.cancel()
+        if isRunning { lostConnection() }
         task?.cancel()
         task = nil
     }
@@ -199,7 +213,8 @@ struct AccountLoginSheet: View {
 
     var body: some View {
         if started {
-            SetupOutputSheet(provider: host.shell.providers[provider.id] ?? provider, setup: host.setupStore(for: provider.id))
+            SetupOutputSheet(provider: host.shell.providers[provider.id] ?? provider,
+                             setup: host.setupStore(for: provider.id), isLoginAttempt: true)
         } else {
             SetupConfirmSheet(provider: provider, plan: plan, loginTarget: target, dismissOnRun: false) {
                 host.requestSetup(instance: provider.id, action: plan.action, loginTarget: target)
@@ -289,7 +304,7 @@ struct SetupConfirmSheet: View {
             Text(title).font(.title3.weight(.semibold))
             if plan.action == .update {
                 UpdateVersions(current: provider.updateFromVersion, checked: provider.checkedUpdateVersion, manual: plan.manual)
-                if let source = VeilLabels.installSource(provider.installSource) {
+                if let source = provider.installSourceLabel {
                     LabeledContent("agents.detail.source") { Text(verbatim: source) }
                 }
                 if provider.state == .versionTooLow {
@@ -414,7 +429,7 @@ struct SetupTerminal: View {
                 .onChange(of: store.screen) { proxy.scrollTo("end", anchor: .bottom) }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
-            if let flow = store.flow, flow.showsTerminalInput {
+            if store.loginProgress == nil, let flow = store.flow, flow.showsTerminalInput {
                 let guided = store.setupStage != nil
                 if guided && store.activePrompt == nil {
                     Toggle("update.manualInput", isOn: $manualInput).toggleStyle(.checkbox)

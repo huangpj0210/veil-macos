@@ -148,6 +148,18 @@ public final class PseudoTerminalProcess: Sendable {
     }
 
     /// Keystrokes from the user, written as typed.
+    /// Prevent kernel line-discipline echo before handing a secret to the CLI.
+    /// The setup flow also drops output: a TUI can draw its own echo.
+    public func suppressEcho() {
+        master.withFD { fd in
+            guard let fd else { return }
+            var settings = termios()
+            guard tcgetattr(fd, &settings) == 0 else { return }
+            settings.c_lflag &= ~tcflag_t(ECHO | ECHONL)
+            _ = tcsetattr(fd, TCSANOW, &settings)
+        }
+    }
+
     public func write(_ data: Data) {
         guard exitStatus == nil else { return }
         data.withUnsafeBytes { raw in

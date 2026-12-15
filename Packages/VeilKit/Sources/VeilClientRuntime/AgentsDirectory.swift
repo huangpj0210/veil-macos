@@ -51,6 +51,9 @@ public struct AgentEngineGroup: Identifiable, Equatable, Sendable {
         }
     }
 
+    // Keep a login discoverable when the user opened it from Attention.
+    public var inAttentionFilter: Bool { needsAttention || accounts.contains { $0.state == .loggingIn } }
+
     public var hasUpdate: Bool {
         !isSynthetic && !isUnsupported && accounts.contains {
             !$0.availableVersion.isEmpty || [.updateAvailable, .versionTooLow, .cannotAutoUpdate].contains($0.state)
@@ -103,7 +106,7 @@ public enum AgentsDirectory {
         case .all:
             groups
         case .attention:
-            groups.filter(\.needsAttention)
+            groups.filter(\.inAttentionFilter)
         case .updatable:
             groups.filter(\.hasUpdate)
         }
