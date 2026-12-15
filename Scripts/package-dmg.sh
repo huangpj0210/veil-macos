@@ -11,7 +11,7 @@ browser=.build/browser/veil-browser.app
 if [[ "${BROWSER_CACHE_HIT:-false}" != true ]]; then
   ARCH="$arch" Scripts/build-browser.sh
 fi
-lipo -verify_arch "$arch" "$browser/Contents/MacOS/veil-browser"
+lipo "$browser/Contents/MacOS/veil-browser" -verify_arch "$arch"
 codesign --verify --deep --strict "$browser"
 xcodegen generate
 lock_dir=Veil.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
@@ -34,7 +34,7 @@ contents="$app/Contents"
 for binary in "$contents"/MacOS/{Veil,veild,veil-browser} \
   "$contents"/Frameworks/*.app/Contents/MacOS/* \
   "$contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework"; do
-  lipo -verify_arch "$arch" "$binary"
+  lipo "$binary" -verify_arch "$arch"
 done
 [[ "$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")" == "$version" ]]
 
