@@ -41,6 +41,31 @@ struct AgentReleasesTests {
         #expect(probe(.ready, version: "0.100.0").state == .versionTooLow)
     }
 
+    @Test func versionSourceIsIndependentOfCompatibilityAndRecommendation() throws {
+        let record = InstanceRecord(id: InstanceID("codex_test"), driver: "codex", authMode: .vendorCLI,
+                                    state: .versionTooLow, capabilities: Capabilities(), models: [])
+        var entry = try #require(ProviderManifest.entry(for: "codex"))
+        entry.recommendedVersion = "0.175.0"
+        let probe = ProbeResult(state: .versionTooLow, version: "0.174.0", capabilities: Capabilities(),
+                                error: DomainError(VPErrorCode.isolationUnsupported, ["minimum": "0.175.0"]))
+        let recommended = HostContext.applying(probe, to: record, entry: entry)
+        #expect(recommended.availableVersion == "0.175.0")
+        #expect(!VPMap.instance(recommended).availableVersionChecked)
+        let confirmed = HostContext.applying(probe, to: recommended, entry: entry, latest: SemanticVersion("0.175.0"))
+        let wire = try VPProviderInstance(serializedBytes: VPMap.instance(confirmed).serializedData())
+        #expect(wire.availableVersionChecked)
+        #expect(wire.availableVersion == wire.error.args["minimum"])
+        let newer = VPMap.instance(HostContext.applying(probe, to: confirmed, entry: entry, latest: SemanticVersion("0.180.0")))
+        #expect(newer.availableVersionChecked)
+        #expect(newer.availableVersion == "0.180.0")
+        #expect(newer.error.args["minimum"] == "0.175.0")
+        entry.recommendedVersion = nil
+        let minimumOnly = VPMap.instance(HostContext.applying(probe, to: confirmed, entry: entry))
+        #expect(minimumOnly.availableVersion.isEmpty)
+        #expect(!minimumOnly.availableVersionChecked)
+        #expect(minimumOnly.error.args["minimum"] == "0.175.0")
+    }
+
     @Test func bundleVersionIsSeparateFromCLI() throws {
         let app = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
@@ -56,6 +81,7 @@ struct AgentReleasesTests {
         #expect(check("4.2.0").availableVersion == nil)
         #expect(check("4.2.1").availableVersion == "4.2.1")
         #expect(check("4.2.1").version == "0.18.4")
+        #expect(VPMap.instance(check("4.2.1")).availableVersionChecked)
     }
 
     @Test func packageChannelsAreIndependent() async throws {

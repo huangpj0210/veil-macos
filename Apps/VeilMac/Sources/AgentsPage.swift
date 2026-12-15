@@ -24,7 +24,11 @@ struct AgentsPage: View {
 
     private var providers: [VPProviderInstance] { AgentOrder.sorted(host.shell.providers.values) }
     private var groups: [AgentEngineGroup] {
-        AgentsDirectory.groups(from: host.shell.providers.values, driverName: VeilLabels.driver)
+        let visible = host.shell.providers.values.map { provider in
+            let setup = host.setupStore(for: provider.id)
+            return provider.presentingInstallation(setup.isInstall && setup.isRunning)
+        }
+        return AgentsDirectory.groups(from: visible, driverName: VeilLabels.driver)
     }
     private var filteredGroups: [AgentEngineGroup] {
         AgentsDirectory.filtered(groups, by: filter)
@@ -32,9 +36,6 @@ struct AgentsPage: View {
     private var selectedGroup: AgentEngineGroup? {
         if let selectedDriver, let match = filteredGroups.first(where: { $0.driver == selectedDriver }) {
             return match
-        }
-        if let selectedDriver, let fallback = groups.first(where: { $0.driver == selectedDriver }), filter == .all {
-            return fallback
         }
         return filteredGroups.first
     }
@@ -50,7 +51,7 @@ struct AgentsPage: View {
     /// Installs Veil may update by itself (ONB-05); deduplicate by driver so
     /// multiple accounts sharing one CLI update once.
     private var updatable: [VPProviderInstance] {
-        var seen: Set<String> = []
+        var seen = Set(groups.filter { host.engineSetup($0).isRunning }.map(\.driver))
         return providers.filter {
             $0.state == .updateAvailable && !$0.isSynthetic && seen.insert($0.driver).inserted
         }
@@ -182,7 +183,7 @@ struct AgentsPage: View {
             }
         }
         .onAppear { syncSelection() }
-        .onChange(of: groups.map(\.driver)) { syncSelection() }
+        .onChange(of: filteredGroups.map(\.driver)) { syncSelection() }
         .onChange(of: filter) { syncSelection() }
         .onChange(of: selectedDriver) { syncAccountSelection() }
         .task(id: host.connection == .connected ? providers.map { [$0.id, $0.version, $0.error.code] } : nil) {
@@ -194,6 +195,7 @@ struct AgentsPage: View {
         }
         .sheet(item: $addAccountDriver) { selection in
             AddAccountSheet(initialDriver: selection.driver) { created in
+                filter = .all
                 selectedDriver = created.driver
                 selectedAccountID = created.id
                 activeTab = .config
@@ -217,11 +219,13 @@ struct AgentsPage: View {
 
     private func syncSelection() {
         let visible = filteredGroups
+        // An empty filter has no detail view. Keep the previous engine and account for the return trip.
+        guard !visible.isEmpty else { return }
         if let selectedDriver, visible.contains(where: { $0.driver == selectedDriver }) {
             syncAccountSelection()
             return
         }
-        selectedDriver = visible.first?.driver ?? groups.first?.driver
+        selectedDriver = visible.first?.driver
         syncAccountSelection()
     }
 
@@ -245,7 +249,7 @@ struct AgentsPage: View {
                 let checked = response.providers.filter { !$0.isSynthetic && (instance.isEmpty || $0.id == instance) }
                 let failures = response.updateCheckFailures.map(VeilLabels.driver).joined(separator: ", ")
                 checkFailed = !failures.isEmpty
-                let count = Set(checked.filter { !$0.availableVersion.isEmpty }.map(\.driver)).count
+                let count = Set(checked.filter { !$0.checkedUpdateVersion.isEmpty }.map(\.driver)).count
                 if checkFailed {
                     checkResult = String(localized: "agents.check_failed \(failures)")
                 } else if count > 0 {
@@ -426,6 +430,8 @@ struct AgentCard: View {
         if let next, next == .logIn || next == .setUp, !provider.usesModelProviders, !provider.capabilities.accountLoginTargets.isEmpty {
             Menu(next.title) { AccountLoginButtons(provider: provider) }
                 .fixedSize()
+        } else if setup.isRunning && setup.setupStage != nil {
+            Button(setup.detailsTitle) { sheet = .output }.buttonStyle(SecondaryCapsuleStyle())
         } else if let next {
             Button(action: primary) { Text(next.title) }
                 .buttonStyle(AnyCapsule(primary: next.isProminent))
@@ -443,7 +449,9 @@ struct AgentCard: View {
 
     @ViewBuilder private var details: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if setup.isRunning, let flow = setup.flow {
+            if let stage = setup.setupStage {
+                SetupStatusLabel(setup: setup, stage: stage)
+            } else if setup.isRunning, let flow = setup.flow {
                 line(flow.phaseText ?? "", .primary)
                 if let last = setup.lastLine {
                     Text(verbatim: last).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(VeilTheme.tertiaryText).lineLimit(1)
@@ -477,8 +485,8 @@ struct AgentCard: View {
             line(String(localized: provider.usesModelProviders ? "agents.providers.hint" : "agents.log_in_hint"), .tertiary, lines: 2)
         case .ready, .updateAvailable, .cannotAutoUpdate:
             // 可更新 shows current → new instead of the plain version (§5.4).
-            if provider.state != .ready, !provider.availableVersion.isEmpty {
-                line(String(localized: "agents.version_arrow \(provider.updateFromVersion) \(provider.availableVersion)"), .primary)
+            if provider.state != .ready, !provider.checkedUpdateVersion.isEmpty {
+                line(String(localized: "agents.version_arrow \(provider.updateFromVersion) \(provider.checkedUpdateVersion)"), .primary)
             } else {
                 line(summary, .secondary)
             }
@@ -528,7 +536,9 @@ struct AgentCard: View {
                 Menu(provider.accountLoginTitle) { AccountLoginButtons(provider: provider) }
                     .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
             }
-            if showsOutput { footerLink("setup.output.show") { sheet = .output } }
+            if setup.setupStage != nil {
+                if !setup.isRunning { footerLink(setup.detailsTitle) { sheet = .output } }
+            } else if showsOutput { footerLink("setup.output.show") { sheet = .output } }
             if browserLink != nil { footerLink("agents.continue_in_browser") { setup.openLogin() } }
             if showsDiagnostics { footerLink("agents.diagnostics") { sheet = .diagnostics } }
             if installed, !showsOutput, browserLink == nil, !showsDiagnostics {

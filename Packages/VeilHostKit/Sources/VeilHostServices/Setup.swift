@@ -215,12 +215,19 @@ actor SetupFlows {
         guard flows[id]?.process === process else { return }
         if let state = flows[id]?.state, state.acceptsInput, state.stepAction != .configure {
             flows[id]?.settle?.cancel()
-            flows[id]?.state.interaction = .none
-            flows[id]?.state.promptID = ""
+            let previous = flows[id]?.interaction.visibleLine
             flows[id]?.interaction.feed(chunk)
-            flows[id]?.settle = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-                await self?.settled(id, process: process)
+            let current = flows[id]?.interaction.visibleLine
+            // Cosmetic redraws must not revoke an outstanding prompt or mint a new ID.
+            if current == nil || current != previous || state.promptID.isEmpty {
+                flows[id]?.state.interaction = .none
+                flows[id]?.state.promptID = ""
+                if current != nil {
+                    flows[id]?.settle = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                        await self?.settled(id, process: process)
+                    }
+                }
             }
         }
         flows[id]?.transcript.append(chunk)
@@ -296,7 +303,7 @@ actor SetupFlows {
                 return await finish(id, phase: .failed, error: DomainError(VPErrorCode.setupStepFailed, ["command": step.display, "code": "spawn"]))
             }
             hooks.observer.started(process.stamp, kind: "setup", owner: id.rawValue)
-            flows[id]?.interaction = SetupInteractionEngine()
+            if let state = flows[id]?.state { flows[id]?.interaction = SetupInteractionEngine(flow: state) }
             flows[id]?.process = process
 
             // During login only passive probes tell whether it worked.
@@ -338,7 +345,11 @@ actor SetupFlows {
         change(id) { $0.phase = .verifying }
         await hooks.refreshEnvironment()
         let state = await hooks.probe(id, true)
-        if state?.isRunnable == true || ([.configure, .update].contains(plan.action) && state == .notLoggedIn) {
+        // An install-only plan (Pi/OpenCode) ends at a detected CLI. A plan
+        // that actually requested login still requires authenticated readiness.
+        let installOnly = plan.action == .install && plan.steps.map(\.action) == [.install]
+        let allowsSignedOut = installOnly || plan.action == .configure || plan.action == .update
+        if state?.isRunnable == true || (allowsSignedOut && state == .notLoggedIn) {
             await finish(id, phase: .succeeded, probed: true)
         } else {
             await finish(id, phase: .failed, error: DomainError(VPErrorCode.setupNotReady, ["state": state?.rawValue ?? "unknown"]), probed: true)

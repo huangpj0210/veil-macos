@@ -9,7 +9,6 @@ import VeilUI
 struct AgentEngineHeaderCard: View {
     @Environment(HostStore.self) private var host
     let group: AgentEngineGroup
-    let environment: VPAgentEnvironment?
     let setup: SetupStore
     let onRefresh: () -> Void
     let onDiagnostics: () -> Void
@@ -20,69 +19,87 @@ struct AgentEngineHeaderCard: View {
     private var next: SetupNextStep? { SetupNextStep.of(primary, running: setup.isRunning) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerRow
-            metadataGrid
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    identity.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    actions.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    identity
+                    actions
+                }
+            }
             statusCallout
-            Divider()
-            capabilitiesMatrix
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let intro = VeilLabels.agentIntro(group.driver) {
+                        Text(verbatim: intro).foregroundStyle(VeilTheme.secondaryText)
+                    }
+                    metadataGrid
+                    capabilitiesMatrix
+                }
+                .padding(.vertical, 10)
+            } label: {
+                Text("agents.engine.details").fontWeight(.medium)
+            }
+            .font(.callout)
         }
-        .padding(18)
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
-    private var headerRow: some View {
-        HStack(alignment: .top, spacing: 14) {
-            AgentTile(group.driver, size: 46)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(verbatim: VeilLabels.driver(group.driver))
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(VeilTheme.primaryText)
-                    if let environment, environment.isolated {
-                        Label("agents.engine.isolated_badge", systemImage: "lock.shield")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(VeilTheme.added)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2.5)
-                            .background(VeilTheme.added.opacity(0.12), in: Capsule())
-                    }
-                    if primary.state == .updateAvailable {
-                        Text("agents.engine.non_disruptive_update")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(VeilTheme.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2.5)
-                            .background(VeilTheme.accent.opacity(0.12), in: Capsule())
-                    }
-                }
-                if let intro = VeilLabels.agentIntro(group.driver) {
-                    Text(verbatim: intro)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 12)
-            HStack(spacing: 8) {
-                if !group.isSynthetic {
-                    Button(action: onDiagnostics) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "stethoscope")
-                            Text("agents.diagnostics")
+    private var identity: some View {
+        HStack(spacing: 12) {
+            AgentTile(group.driver, size: 42)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: VeilLabels.driver(group.driver))
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(VeilTheme.primaryText)
+                HStack(spacing: 6) {
+                    if group.isSynthetic {
+                        Text("agents.engine.builtin")
+                    } else if setup.isRunning && setup.isInstall {
+                        Text("install.versionPending")
+                    } else if setup.isRunning && !setup.progress.current.isEmpty {
+                        Text(verbatim: String(localized: "agents.version \(setup.progress.current)"))
+                    } else if !primary.updateFromVersion.isEmpty {
+                        if !setup.isRunning && !primary.checkedUpdateVersion.isEmpty {
+                            Text(verbatim: String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.checkedUpdateVersion)"))
+                                .foregroundStyle(VeilTheme.link)
+                        } else {
+                            Text(verbatim: String(localized: "agents.version \(primary.updateFromVersion)"))
                         }
+                        if let source = VeilLabels.installSource(primary.installSource) {
+                            Text(verbatim: "·")
+                            Text(verbatim: source)
+                        }
+                    } else {
+                        Text(verbatim: VeilLabels.providerState(primary))
                     }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(host.connection != .connected)
                 }
-                engineActionControl
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(VeilTheme.secondaryText)
             }
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            if !group.isSynthetic {
+                Button(action: onDiagnostics) {
+                    Label("agents.diagnostics", systemImage: "stethoscope")
+                }
+                .buttonStyle(SecondaryCapsuleStyle())
+                .disabled(host.connection != .connected)
+            }
+            engineActionControl
         }
     }
 
     @ViewBuilder private var engineActionControl: some View {
-        if setup.isRunning {
+        if setup.isRunning && setup.setupStage != nil {
+            Button(setup.detailsTitle, action: onShowOutput).buttonStyle(PrimaryCapsuleStyle())
+        } else if setup.isRunning {
             HStack(spacing: 6) {
                 Button("setup.output.show", action: onShowOutput)
                     .buttonStyle(SecondaryCapsuleStyle())
@@ -100,15 +117,19 @@ struct AgentEngineHeaderCard: View {
                 .overlay(Capsule().strokeBorder(VeilTheme.border))
         } else if group.isSynthetic {
             EmptyView()
+        } else if primary.state == .notLoggedIn && primary.usesModelProviders && primary.availableVersion.isEmpty {
+            Button("setup.action.configure_providers", action: onPrimarySetup)
+                .buttonStyle(PrimaryCapsuleStyle())
+                .disabled(host.connection != .connected)
         } else if primary.state == .notLoggedIn && !primary.availableVersion.isEmpty {
-            Button("setup.action.update", action: onPrimarySetup)
+            Button(primary.manualUpdateHint ? "setup.manualReview" : "setup.action.update", action: onPrimarySetup)
                 .buttonStyle(SecondaryCapsuleStyle())
                 .disabled(host.connection != .connected)
         } else if let next, [.setUp, .update, .copyCommand, .retry].contains(next) {
             Button(action: {
                 if next == .retry { onRefresh() } else { onPrimarySetup() }
             }) {
-                Text(next.title)
+                Text(next == .copyCommand || (next == .update && primary.manualUpdateHint) ? "setup.manualReview" : next.title)
             }
             .buttonStyle(AnyCapsule(primary: next.isProminent))
             .disabled(host.connection != .connected)
@@ -126,26 +147,6 @@ struct AgentEngineHeaderCard: View {
 
     private var metadataGrid: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 10, alignment: .top)], spacing: 10) {
-            metaBox(title: "agents.detail.version") {
-                if !primary.availableVersion.isEmpty {
-                    Text(verbatim: String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.availableVersion)"))
-                        .foregroundStyle(VeilTheme.accent)
-                } else if !primary.updateFromVersion.isEmpty {
-                    Text(verbatim: primary.updateFromVersion)
-                } else {
-                    Text("agents.engine.not_installed")
-                        .foregroundStyle(VeilTheme.secondaryText)
-                }
-            }
-            metaBox(title: "agents.detail.source") {
-                if let source = VeilLabels.installSource(primary.installSource) {
-                    Text(verbatim: source)
-                } else if group.isSynthetic {
-                    Text("agents.engine.builtin")
-                } else {
-                    Text("agents.engine.unknown_source").foregroundStyle(VeilTheme.secondaryText)
-                }
-            }
             metaBox(title: "agents.detail.path") {
                 if primary.executablePath.isEmpty {
                     Text("agents.engine.no_path").foregroundStyle(VeilTheme.secondaryText)
@@ -198,15 +199,45 @@ struct AgentEngineHeaderCard: View {
     }
 
     @ViewBuilder private var statusCallout: some View {
-        if primary.state == .cannotAutoUpdate {
+        if let stage = setup.setupStage {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    SetupStatusLabel(setup: setup, stage: stage)
+                    Spacer()
+                    if !setup.isRunning {
+                        Button(setup.detailsTitle, action: onShowOutput).buttonStyle(SecondaryCapsuleStyle())
+                    } else if let reported = setup.progress.reportedVersion {
+                        SetupReportedVersion(version: reported, isInstall: setup.isInstall)
+                            .font(.callout)
+                    }
+                }
+                if setup.isRunning { SetupMetrics(setup: setup, stage: stage) }
+            }
+            .padding(10)
+            .background(stage.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+        }
+        if !setup.isRunning || setup.setupStage == nil {
+            providerCallout
+        }
+    }
+
+    @ViewBuilder private var providerCallout: some View {
+        if primary.state == .updateAvailable {
+            Label("agents.engine.non_disruptive_update", systemImage: "arrow.triangle.2.circlepath")
+                .font(.callout).foregroundStyle(VeilTheme.secondaryText)
+        }
+        if primary.state == .versionTooLow {
+            Label { Text(verbatim: primary.updateRequirement) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                .font(.callout).foregroundStyle(VeilTheme.warning)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                .background(VeilTheme.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+        } else if primary.state == .cannotAutoUpdate {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(VeilTheme.warning)
                 Text(verbatim: String(localized: "agents.manual_update \(VeilLabels.installSource(primary.installSource) ?? VeilLabels.installSource(.unknown) ?? "")"))
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.primaryText)
                 Spacer(minLength: 8)
-                Button("setup.action.copy_command", action: onPrimarySetup)
-                    .buttonStyle(SecondaryCapsuleStyle())
             }
             .padding(10)
             .background(VeilTheme.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -256,7 +287,7 @@ struct AgentEngineHeaderCard: View {
                     featureChip("agents.cap.compaction", supported: caps.compaction)
                     featureChip("agents.cap.images", supported: caps.imageInput)
                     featureChip("agents.cap.subagents", supported: caps.nativeSubagents)
-                    featureChip(mcpLabel(caps.mcp), supported: caps.mcp != .none)
+                    featureChip(mcpLabel(caps.mcp), supported: caps.mcp == .http || caps.mcp == .stdio)
                     featureChip("agents.cap.account_usage", supported: caps.accountUsage)
                 }
             }

@@ -42,6 +42,11 @@ public struct TerminalScreen: Sendable, Equatable {
     public init(maxLines: Int = 5000) { self.maxLines = max(1, maxLines) }
 
     public var lines: [String] { rows.map(\.text) }
+    /// A PTY read can end halfway through a carriage-return redraw. The old
+    /// suffix still belongs on screen, but must not be parsed as new bytes.
+    var updateLine: String { String(rows[row].cells.prefix(column)) }
+
+    func lastLines(_ count: Int) -> [String] { rows.suffix(max(0, count)).map(\.text) }
     public var text: String { lines.joined(separator: "\n") }
 
     /// The command viewer snapshots the same scrollback many times. Reuse

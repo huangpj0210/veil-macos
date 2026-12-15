@@ -14,6 +14,15 @@ public enum VeilLabels {
         return value == "\u{0}" ? fallback() : value
     }
 
+    /// The same installer phase can belong to a fresh install or an update.
+    public static func installingAgent(isInstall: Bool) -> String {
+        isInstall ? string("install.installing") : string("update.installing")
+    }
+
+    public static func reportedVersion(isInstall: Bool) -> String {
+        isInstall ? string("install.reported") : string("update.reported")
+    }
+
     public static func status(_ status: VPThreadStatus) -> String {
         switch status {
         case .idle: string("thread.status.idle")

@@ -2924,7 +2924,7 @@ public nonisolated struct VPProviderInstance: @unchecked Sendable {
   /// Clears the value of `account`. Subsequent reads from it will return its default value.
   public mutating func clearAccount() {_uniqueStorage()._account = nil}
 
-  /// Newer release (ONB-05), independent of account login.
+  /// Newer checked release or manifest recommendation (ONB-05), independent of login.
   public var availableVersion: String {
     get {_storage._availableVersion}
     set {_uniqueStorage()._availableVersion = newValue}
@@ -2964,6 +2964,12 @@ public nonisolated struct VPProviderInstance: @unchecked Sendable {
   public var installedAppVersion: String {
     get {_storage._installedAppVersion}
     set {_uniqueStorage()._installedAppVersion = newValue}
+  }
+
+  /// True only when available_version came from the installation channel's release check.
+  public var availableVersionChecked: Bool {
+    get {_storage._availableVersionChecked}
+    set {_uniqueStorage()._availableVersionChecked = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -6068,7 +6074,7 @@ nonisolated extension VPProviderPreferences: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderInstance"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}driver\0\u{3}display_name\0\u{1}state\0\u{1}version\0\u{3}executable_path\0\u{3}auth_mode\0\u{1}models\0\u{1}capabilities\0\u{1}error\0\u{3}checked_at_ms\0\u{3}install_source\0\u{1}account\0\u{3}available_version\0\u{3}is_default\0\u{3}created_at_ms\0\u{1}preferences\0\u{3}slash_commands\0\u{3}cloud_provider\0\u{3}installed_app_version\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}driver\0\u{3}display_name\0\u{1}state\0\u{1}version\0\u{3}executable_path\0\u{3}auth_mode\0\u{1}models\0\u{1}capabilities\0\u{1}error\0\u{3}checked_at_ms\0\u{3}install_source\0\u{1}account\0\u{3}available_version\0\u{3}is_default\0\u{3}created_at_ms\0\u{1}preferences\0\u{3}slash_commands\0\u{3}cloud_provider\0\u{3}installed_app_version\0\u{3}available_version_checked\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -6091,6 +6097,7 @@ nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._
     var _slashCommands: [VPSlashCommand] = []
     var _cloudProvider: String = String()
     var _installedAppVersion: String = String()
+    var _availableVersionChecked: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -6121,6 +6128,7 @@ nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._
       _slashCommands = source._slashCommands
       _cloudProvider = source._cloudProvider
       _installedAppVersion = source._installedAppVersion
+      _availableVersionChecked = source._availableVersionChecked
     }
   }
 
@@ -6159,6 +6167,7 @@ nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._
         case 18: try { try decoder.decodeRepeatedMessageField(value: &_storage._slashCommands) }()
         case 19: try { try decoder.decodeSingularStringField(value: &_storage._cloudProvider) }()
         case 20: try { try decoder.decodeSingularStringField(value: &_storage._installedAppVersion) }()
+        case 21: try { try decoder.decodeSingularBoolField(value: &_storage._availableVersionChecked) }()
         default: break
         }
       }
@@ -6231,6 +6240,9 @@ nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._
       if !_storage._installedAppVersion.isEmpty {
         try visitor.visitSingularStringField(value: _storage._installedAppVersion, fieldNumber: 20)
       }
+      if _storage._availableVersionChecked != false {
+        try visitor.visitSingularBoolField(value: _storage._availableVersionChecked, fieldNumber: 21)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -6260,6 +6272,7 @@ nonisolated extension VPProviderInstance: SwiftProtobuf.Message, SwiftProtobuf._
         if _storage._slashCommands != rhs_storage._slashCommands {return false}
         if _storage._cloudProvider != rhs_storage._cloudProvider {return false}
         if _storage._installedAppVersion != rhs_storage._installedAppVersion {return false}
+        if _storage._availableVersionChecked != rhs_storage._availableVersionChecked {return false}
         return true
       }
       if !storagesAreEqual {return false}

@@ -4,6 +4,21 @@ import VeilProtocol
 @testable import VeilUI
 
 @Suite struct LabelsTests {
+    @Test func installationAndUpdateUseDistinctLabels() {
+        let installing = VeilLabels.installingAgent(isInstall: true)
+        let updating = VeilLabels.installingAgent(isInstall: false)
+        let installer = VeilLabels.reportedVersion(isInstall: true)
+        let updater = VeilLabels.reportedVersion(isInstall: false)
+        #expect(installing == VeilLabels.string("install.installing"))
+        #expect(updating == VeilLabels.string("update.installing"))
+        #expect(installer == VeilLabels.string("install.reported"))
+        #expect(updater == VeilLabels.string("update.reported"))
+        #expect(installing != updating && installer != updater)
+        for label in [installing, updating, installer, updater] {
+            #expect(!label.isEmpty && !label.hasPrefix("install.") && !label.hasPrefix("update."))
+        }
+    }
+
     @Test func receiptKindsAreLabelsInsteadOfPrompts() {
         for kind in VPRequestKind.allCases {
             let label = VeilLabels.receiptKind(kind)

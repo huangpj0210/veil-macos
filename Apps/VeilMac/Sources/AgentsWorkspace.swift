@@ -27,44 +27,41 @@ enum AgentInspectorTab: String, CaseIterable, Identifiable {
 
 // MARK: - Left Master List (Engines)
 
+extension HostStore {
+    func engineSetup(_ group: AgentEngineGroup) -> SetupStore {
+        let stores = group.accounts.map { setupStore(for: $0.id) }
+        return stores.first { $0.isRunning && $0.setupStage != nil }
+            ?? stores.first { $0.isRunning && $0.instanceID == group.primary.id }
+            ?? stores.filter { $0.setupStage != nil }.max { ($0.flow?.startedAtMs ?? 0) < ($1.flow?.startedAtMs ?? 0) }
+            ?? setupStore(for: group.primary.id)
+    }
+}
+
 struct AgentsEngineList: View {
+    @Environment(HostStore.self) private var host
     let allGroups: [AgentEngineGroup]
     let filteredGroups: [AgentEngineGroup]
     @Binding var filter: AgentEngineFilter
     @Binding var selectedDriver: String?
 
-    private var engineGroups: [AgentEngineGroup] { filteredGroups.filter { !$0.isSynthetic } }
-    private var exampleGroups: [AgentEngineGroup] { filteredGroups.filter(\.isSynthetic) }
-    private var attentionCount: Int { allGroups.filter(\.needsAttention).count }
-    private var updatableCount: Int { allGroups.filter(\.hasUpdate).count }
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var listFocused: Bool
+    @State private var hoveredDriver: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             filterBar
             Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    if !engineGroups.isEmpty {
-                        sectionHeader("agents.section.engines")
-                        ForEach(engineGroups) { group in
-                            engineRow(group)
-                        }
-                    } else if exampleGroups.isEmpty {
-                        Text("agents.filter.empty")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 28)
-                    }
-                    if !exampleGroups.isEmpty {
-                        Divider().padding(.vertical, 8)
-                        sectionHeader("agents.section.examples")
-                        ForEach(exampleGroups) { group in
-                            engineRow(group)
-                        }
-                    }
+            if filteredGroups.isEmpty {
+                VStack(spacing: 10) {
+                    Text("agents.filter.empty")
+                        .foregroundStyle(VeilTheme.secondaryText)
+                    Button("agents.filter.all") { filter = .all }
                 }
-                .padding(10)
+                .font(.callout)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                engineList
             }
             Divider()
             complianceFooter
@@ -73,145 +70,192 @@ struct AgentsEngineList: View {
         .frame(maxHeight: .infinity)
         .background(VeilTheme.sidebar)
         .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(VeilTheme.separator)
-                .frame(width: 1)
-                .allowsHitTesting(false)
+            Rectangle().fill(VeilTheme.separator).frame(width: 1).allowsHitTesting(false)
         }
+    }
+
+    private var engineList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    section("agents.section.engines", groups: filteredGroups.filter { !$0.isSynthetic })
+                    section("agents.section.examples", groups: filteredGroups.filter(\.isSynthetic))
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
+            }
+            .focusable()
+            .focused($listFocused)
+            .focusEffectDisabled()
+            .onKeyPress(.upArrow) { moveSelection(-1) }
+            .onKeyPress(.downArrow) { moveSelection(1) }
+            .onChange(of: selectedDriver, initial: true) {
+                if let selectedDriver { proxy.scrollTo(selectedDriver) }
+            }
+        }
+    }
+
+    private func moveSelection(_ offset: Int) -> KeyPress.Result {
+        guard let index = filteredGroups.firstIndex(where: { $0.driver == selectedDriver }) else { return .ignored }
+        let next = index + offset
+        if filteredGroups.indices.contains(next) {
+            selectedDriver = filteredGroups[next].driver
+        }
+        return .handled
     }
 
     private var filterBar: some View {
-        HStack(spacing: 4) {
-            filterPill(.all, label: "agents.filter.all", count: allGroups.filter { !$0.isSynthetic }.count)
-            filterPill(.attention, label: "agents.filter.attention", count: attentionCount)
-            filterPill(.updatable, label: "agents.filter.updatable", count: updatableCount)
+        HStack(spacing: 2) {
+            filterTab(.all, label: "agents.filter.all", count: allGroups.filter { !$0.isSynthetic }.count)
+            filterTab(.attention, label: "agents.filter.attention", count: allGroups.filter(\.needsAttention).count)
+            filterTab(.updatable, label: "agents.filter.updatable", count: allGroups.filter(\.hasUpdate).count)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
+        .padding(3)
+        .background(VeilTheme.rowSelected, in: RoundedRectangle(cornerRadius: 9))
+        .padding(10)
     }
 
-    private func filterPill(_ value: AgentEngineFilter, label: LocalizedStringKey, count: Int) -> some View {
+    private func filterTab(_ value: AgentEngineFilter, label: LocalizedStringKey, count: Int) -> some View {
         let active = filter == value
+        let fill = colorScheme == .dark ? Color.white.opacity(0.19) : VeilTheme.surfaceRaised
         return Button {
             filter = value
         } label: {
             HStack(spacing: 4) {
                 Text(label)
-                if count > 0 || value == .all {
-                    Text(verbatim: "\(count)")
-                        .monospacedDigit()
-                        .foregroundStyle(active ? VeilTheme.primaryText : VeilTheme.tertiaryText)
-                }
+                Text(verbatim: String(count)).monospacedDigit()
             }
-            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-            .foregroundStyle(active ? VeilTheme.primaryText : VeilTheme.secondaryText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(active ? VeilTheme.surfaceRaised : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay {
-                if active {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(VeilTheme.border)
-                }
-            }
+            .font(.system(size: 11.5, weight: .medium))
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .foregroundStyle(active ? VeilTheme.primaryText : VeilTheme.composerSecondaryText)
+            .frame(maxWidth: .infinity, minHeight: 24)
+            .background(active ? fill : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func sectionHeader(_ key: LocalizedStringKey) -> some View {
-        Text(key)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(VeilTheme.tertiaryText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+    @ViewBuilder private func section(_ title: LocalizedStringKey, groups: [AgentEngineGroup]) -> some View {
+        if !groups.isEmpty {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(VeilTheme.secondaryText)
+                .padding(.horizontal, 9)
+                .padding(.top, 14)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(groups) { group in
+                engineRow(group).id(group.driver)
+            }
+        }
     }
 
     private func engineRow(_ group: AgentEngineGroup) -> some View {
         let selected = selectedDriver == group.driver
-        let primary = group.primary
+        let setup = host.engineSetup(group)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
             selectedDriver = group.driver
+            listFocused = true
         } label: {
             HStack(spacing: 10) {
-                AgentTile(group.driver, size: 32)
+                AgentLogo(group.driver, size: 22)
+                    .environment(\.colorScheme, .light)
+                    .frame(width: 30, height: 30)
+                    .background(colorScheme == .dark ? Color.white.opacity(0.92) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7))
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(verbatim: VeilLabels.driver(group.driver))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(VeilTheme.primaryText)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if !group.isSynthetic && group.isInstalled {
-                            Text(verbatim: "\(group.accounts.count)")
-                                .font(.system(size: 11, weight: .medium))
-                                .monospacedDigit()
+                        Spacer(minLength: 0)
+                        if !group.isSynthetic && group.accounts.count > 1 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "person.2")
+                                Text(verbatim: String(group.accounts.count))
+                            }
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(VeilTheme.secondaryText)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.primary.opacity(0.07), in: Capsule())
-                        }
-                        if group.needsAttention {
-                            Circle().fill(VeilTheme.warning).frame(width: 6, height: 6)
+                                .accessibilityLabel(Text("agents.summary.accounts \(group.accounts.count)"))
                         }
                     }
-                    HStack(spacing: 5) {
-                        Circle().fill(statusTint(group)).frame(width: 6, height: 6)
-                        Text(verbatim: subline(group, primary: primary))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(sublineColor(group))
-                            .lineLimit(1)
+                    if let stage = setup.setupStage, setup.isRunning || (stage == .failed && filter != .updatable) {
+                        SetupStatusLabel(setup: setup, stage: stage)
+                    } else {
+                        status(group)
                     }
                 }
+                .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 8)
-            .background(selected ? VeilTheme.surfaceRaised : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.vertical, 6)
+            .background(selected ? VeilTheme.accent.opacity(0.14) :
+                hoveredDriver == group.driver ? VeilTheme.rowHover : Color.clear, in: shape)
             .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.accent.opacity(0.65), lineWidth: 1)
-                }
+                if selected && listFocused { shape.strokeBorder(VeilTheme.link.opacity(0.65)) }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { inside in
+            if inside { hoveredDriver = group.driver }
+            else if hoveredDriver == group.driver { hoveredDriver = nil }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("agents.engine.\(group.driver)")
     }
 
-    private func subline(_ group: AgentEngineGroup, primary: VPProviderInstance) -> String {
-        if group.isSynthetic { return VeilLabels.provider(primary.state) }
-        if primary.state == .unsupported {
-            return primary.executablePath.isEmpty
-                ? String(localized: "agents.state.unsupported.missing")
-                : String(localized: "agents.state.unsupported.installed")
+    private func status(_ group: AgentEngineGroup) -> some View {
+        let summary = statusSummary(group)
+        return HStack(spacing: 5) {
+            Image(systemName: summary.icon)
+                .foregroundStyle(summary.color)
+                .frame(width: 12)
+                .accessibilityHidden(true)
+            Text(verbatim: summary.text)
+                .foregroundStyle(VeilTheme.composerSecondaryText)
+                .help(summary.text)
         }
-        if primary.state == .notInstalled { return VeilLabels.provider(.notInstalled) }
-        if !primary.availableVersion.isEmpty {
-            return String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.availableVersion)")
-        }
-        if group.unloggedInCount > 0 {
-            if group.accounts.count == 1 { return VeilLabels.providerState(primary) }
-            return String(localized: "agents.engine.unlogged \(group.unloggedInCount)")
-        }
-        if !primary.updateFromVersion.isEmpty {
-            return String(localized: "agents.version \(primary.updateFromVersion)")
-        }
-        return VeilLabels.provider(primary.state)
+        .font(.system(size: 11.5))
     }
 
-    private func statusTint(_ group: AgentEngineGroup) -> Color {
-        if group.isUnsupported { return VeilTheme.tertiaryText }
-        if group.primary.state == .error { return VeilTheme.danger }
-        if group.needsAttention || group.primary.state == .cannotAutoUpdate { return VeilTheme.warning }
-        if group.primary.state == .checking || group.primary.state == .installing || group.primary.state == .loggingIn {
-            return VeilTheme.secondaryText
+    private func statusSummary(_ group: AgentEngineGroup) -> (text: String, icon: String, color: Color) {
+        let primary = group.primary
+        if group.isUnsupported {
+            let text = group.isInstalled ? String(localized: "agents.state.unsupported.installed")
+                : String(localized: "agents.state.unsupported.missing")
+            return (text, "minus.circle", VeilTheme.secondaryText)
         }
-        return VeilTheme.added
-    }
-
-    private func sublineColor(_ group: AgentEngineGroup) -> Color {
-        if group.primary.state == .updateAvailable { return VeilTheme.accent }
-        if group.needsAttention { return VeilTheme.warning }
-        return VeilTheme.secondaryText
+        if filter != .updatable && group.needsAttention {
+            if group.accounts.contains(where: { $0.state == .error }) {
+                return (VeilLabels.provider(.error), "exclamationmark.circle.fill", VeilTheme.danger)
+            }
+            if let problem = group.accounts.first(where: { [.notInstalled, .versionTooLow].contains($0.state) }) {
+                return (VeilLabels.providerState(problem), "exclamationmark.circle", VeilTheme.warning)
+            }
+            if group.unloggedInCount > 0 {
+                let text = group.accounts.count == 1 ? VeilLabels.providerState(primary)
+                    : String(localized: "agents.engine.unlogged \(group.unloggedInCount)")
+                return (text, "person.crop.circle", VeilTheme.warning)
+            }
+            return (VeilLabels.provider(.error), "exclamationmark.circle.fill", VeilTheme.danger)
+        }
+        if group.hasUpdate {
+            let text = !primary.checkedUpdateVersion.isEmpty && !primary.updateFromVersion.isEmpty
+                ? String(localized: "agents.version_arrow \(primary.updateFromVersion) \(primary.checkedUpdateVersion)")
+                : VeilLabels.provider(primary.state == .cannotAutoUpdate ? .cannotAutoUpdate : .updateAvailable)
+            return (text, "arrow.up.circle.fill", VeilTheme.link)
+        }
+        if primary.state == .ready {
+            let text = primary.updateFromVersion.isEmpty || group.isSynthetic ? VeilLabels.provider(.ready)
+                : String(localized: "agents.version \(primary.updateFromVersion)")
+            return (text, "checkmark.circle.fill", VeilTheme.added)
+        }
+        return (VeilLabels.providerState(primary), "clock", VeilTheme.secondaryText)
     }
 
     private var complianceFooter: some View {
@@ -251,17 +295,13 @@ struct AgentEngineWorkspace: View {
         return group.primary
     }
 
-    private var primaryEnvironment: VPAgentEnvironment? {
-        host.agentLibrary.catalog.environments.first { $0.instanceID == group.primary.id }
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                let engineSetup = host.engineSetup(group)
                 AgentEngineHeaderCard(
                     group: group,
-                    environment: primaryEnvironment,
-                    setup: host.setupStore(for: group.primary.id),
+                    setup: engineSetup,
                     onRefresh: { onRefreshInstance(group.primary.id) },
                     onDiagnostics: { showDiagnostics = true },
                     onPrimarySetup: {
@@ -269,31 +309,41 @@ struct AgentEngineWorkspace: View {
                             onUpdate(group.primary)
                         } else { onOpenSetupPlan(group.primary) }
                     },
-                    onShowOutput: { showSetupOutputFor = SetupOutputTarget(provider: group.primary) }
+                    onShowOutput: { showSetupOutputFor = SetupOutputTarget(provider: host.shell.providers[engineSetup.instanceID] ?? group.primary) }
                 )
 
-                AgentAccountsSection(
-                    group: group,
-                    selectedAccountID: selectedAccount?.id,
-                    onSelect: { selectedAccountID = $0.id },
-                    onAddAccount: { onAddAccount(group.driver) },
-                    onPrimarySetup: onOpenSetupPlan
-                )
+                if group.primary.state != .installing { Divider() }
+                let needsInstallation = group.primary.state == .notInstalled || group.primary.state == .unsupported
+                let showAccounts = !needsInstallation && group.primary.state != .installing
+                if needsInstallation || (showAccounts && group.accounts.count > 1) {
+                    AgentAccountsSection(
+                        group: group,
+                        selectedAccountID: selectedAccount?.id,
+                        onSelect: { selectedAccountID = $0.id },
+                        onAddAccount: { onAddAccount(group.driver) }
+                    )
+                }
 
-                if let selectedAccount, group.primary.state != .notInstalled, group.primary.state != .unsupported {
+                if let selectedAccount, showAccounts {
                     AgentAccountInspector(
                         provider: selectedAccount,
+                        singleAccount: group.accounts.count == 1,
                         activeTab: $activeTab,
                         onAddAccount: { onAddAccount(group.driver) },
                         onRefresh: { onRefreshInstance(selectedAccount.id) },
                         onOpenSetupPlan: { onOpenSetupPlan(selectedAccount) },
                         onShowOutput: { showSetupOutputFor = SetupOutputTarget(provider: selectedAccount) }
                     )
+                    .id(selectedAccount.id)
                 }
             }
             .frame(maxWidth: 960, alignment: .leading)
             .padding(20)
             .frame(maxWidth: .infinity)
+        }
+        .id(group.driver)
+        .onChange(of: selectedAccount?.id, initial: true) {
+            if selectedAccount?.state == .notLoggedIn { activeTab = .config }
         }
         .background(VeilTheme.background)
         .sheet(isPresented: $showDiagnostics) {

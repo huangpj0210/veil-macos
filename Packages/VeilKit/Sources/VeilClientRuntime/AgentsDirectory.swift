@@ -2,6 +2,22 @@ import Foundation
 import VeilProtocol
 
 extension VPProviderInstance {
+    /// A discovery probe can see a binary before its installer has exited.
+    /// Keep the catalog intact and mask early readiness only in the setup UI.
+    public func presentingInstallation(_ pending: Bool) -> Self {
+        guard pending else { return self }
+        var copy = self
+        copy.state = .installing
+        copy.executablePath = ""
+        copy.version = ""
+        copy.installedAppVersion = ""
+        copy.availableVersion = ""
+        copy.availableVersionChecked = false
+        return copy
+    }
+
+    /// Policy hints can offer an update without predicting what will be installed.
+    public var checkedUpdateVersion: String { availableVersionChecked ? availableVersion : "" }
     public var updateFromVersion: String { installedAppVersion.isEmpty ? version : installedAppVersion }
 }
 

@@ -162,6 +162,22 @@ public enum ProviderManifest {
                       configureArguments: ["--process-model", "in-process"]),
     ]
 
+    /// Only built-in, exact commands can opt into menu-specific responses.
+    public enum PromptPolicy: Sendable {
+        case standard
+        case singleKeyInstall
+        case nativeUpgrade(installCommand: String)
+    }
+
+    public static func promptPolicy(driver: String, command: String) -> PromptPolicy {
+        guard let entry = entry(for: driver) else { return .standard }
+        switch driver {
+        case "pi" where command == entry.installCommand: return .singleKeyInstall
+        case "kimi" where command == entry.updateCommand: return .nativeUpgrade(installCommand: entry.installCommand)
+        default: return .standard
+        }
+    }
+
     public static func entry(for driver: String) -> ManifestEntry? { builtIn.first { $0.driver == driver } }
 }
 

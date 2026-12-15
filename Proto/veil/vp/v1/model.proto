@@ -734,7 +734,7 @@ message ProviderInstance {
   InstallSource install_source = 12;
   // Set when the agent reports its account in a passive probe.
   AccountInfo account = 13;
-  // Newer release (ONB-05), independent of account login.
+  // Newer checked release or manifest recommendation (ONB-05), independent of login.
   string available_version = 14;
   bool is_default = 15;
   int64 created_at_ms = 16;
@@ -744,6 +744,8 @@ message ProviderInstance {
   string cloud_provider = 19;
   // Installed app version when the update targets a bundle instead of its CLI.
   string installed_app_version = 20;
+  // True only when available_version came from the installation channel's release check.
+  bool available_version_checked = 21;
 }
 
 // Key-value sub-detail within a usage window (e.g. MCP tool breakdown).

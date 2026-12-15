@@ -809,6 +809,8 @@ public struct InstanceRecord: Codable, Sendable, Equatable {
     /// Bundle update baseline, kept separate from the CLI version (ONB-05).
     public var installedAppVersion: String?
     public var availableVersion: String?
+    /// Missing in older records, whose version provenance is unknown.
+    public var availableVersionChecked: Bool?
     public var environmentRevision: UInt64?
     public var isDefault: Bool
     public var createdAt: Date?

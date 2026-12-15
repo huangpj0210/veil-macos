@@ -660,6 +660,7 @@ enum VPMap {
             }
             $0.installedAppVersion = record.installedAppVersion ?? ""
             $0.availableVersion = record.availableVersion ?? ""
+            $0.availableVersionChecked = record.availableVersionChecked == true
             if let account = record.account { $0.account = self.account(account) }
             $0.authMode = switch record.authMode {
             case .vendorCLI: .vendorCli

@@ -252,6 +252,7 @@ final class HostContext: Sendable {
         next.error = result.error
         next.checkedAt = Date()
         next.availableVersion = nil
+        next.availableVersionChecked = nil
         let updatesBundle = ReleaseSource.sources[record.driver]?.format == .appBundleJSON
         next.installedAppVersion = updatesBundle ? AgentReleases.appVersion(result.executablePath)?.description : nil
         if let entry, result.state.isRunnable || result.state == .notLoggedIn || result.state == .versionTooLow,
@@ -267,6 +268,7 @@ final class HostContext: Sendable {
                     next.availableVersion = target.description
                 }
             }
+            if next.availableVersion != nil { next.availableVersionChecked = latest != nil }
             guard result.state.isRunnable else { return next }
             if verdict.belowMinimum {
                 next.state = .versionTooLow

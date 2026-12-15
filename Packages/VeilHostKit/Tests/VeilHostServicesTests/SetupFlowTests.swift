@@ -34,14 +34,16 @@ private struct SetupFixture {
 
     /// The "installer" announces itself and drops the installed marker; the
     /// "login" prints a link, waits for Enter, then drops the logged-in marker.
-    func start(login: String, recommendedVersion: String? = nil) async throws -> VeilHost {
+    func start(login: String?, recommendedVersion: String? = nil, installer: String? = nil) async throws -> VeilHost {
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         let script = "\(directory)/login.sh"
-        try "#!/bin/sh\n\(login)\n".write(toFile: script, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        if let login {
+            try "#!/bin/sh\n\(login)\n".write(toFile: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        }
         let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: recommendedVersion,
-                                  knownBadVersions: [], installCommand: "echo Installing fake; touch \(directory)/installed",
-                                  installDomains: ["example.com"], updateCommand: "fake update", loginCommand: script, documentID: "agents.fake")
+                                  knownBadVersions: [], installCommand: installer ?? "echo Installing fake; touch \(directory)/installed",
+                                  installDomains: ["example.com"], updateCommand: "fake update", loginCommand: login == nil ? nil : script, documentID: "agents.fake")
         var configuration = VeilHost.Configuration(dataDirectory: "\(directory)/data", socketPath: socket, worktreesRoot: "\(directory)/w",
                                                    scratchRoot: "\(directory)/s", drivers: [MarkerDriver(directory: directory)],
                                                    resolveLoginShell: false, appVersion: "test", probeOnStart: false)
@@ -209,6 +211,66 @@ private func follow(_ client: VPClient, _ instance: String, timeout: Duration = 
         #expect(update.plan.commands == ["fake update"])
     }
 
+    @Test func installOnlyCanRetryAfterNonzeroExitAndRemainSignedOut() async throws {
+        let fixture = SetupFixture()
+        let command = """
+        if [ ! -f \(fixture.directory)/retry ]; then
+          touch \(fixture.directory)/retry
+          echo "success banner before exit"
+          exit 23
+        fi
+        echo "Warning: fixture warning"
+        touch \(fixture.directory)/installed
+        """
+        let host = try await fixture.start(login: nil, installer: command)
+        defer { Task { await host.shutdown() } }
+        let client = try await fixture.client()
+        defer { client.close() }
+        let list: VPProviderListResponse = try await client.call(.providerList)
+        let id = try #require(list.providers.first { $0.driver == "fake" }?.id)
+        for attempt in 1...2 {
+            let plan: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, .with { $0.instanceID = id })
+            #expect(plan.plan.commands == [command])
+            #expect(!plan.plan.includesLogin)
+            let _: VPEmpty = try await client.call(.providerSetupStart, .with { $0.instanceID = id; $0.action = .install })
+            let (flow, log) = try await follow(client, id, until: { [.failed, .succeeded].contains($0.phase) })
+            let after: VPProviderListResponse = try await client.call(.providerList)
+            let provider = try #require(after.providers.first { $0.id == id })
+            if attempt == 1 {
+                #expect(flow.phase == .failed)
+                #expect(flow.error.args["code"] == "23")
+                #expect(log.contains("success banner"))
+                #expect(provider.state == .notInstalled)
+            } else {
+                #expect(flow.phase == .succeeded)
+                #expect(log.contains("Warning"))
+                #expect(provider.state == .notLoggedIn)
+                #expect(provider.version == "1.0.0")
+                #expect(!provider.isReady)
+            }
+        }
+    }
+
+    @Test func loginFailureAfterInstallationDoesNotReinstall() async throws {
+        let fixture = SetupFixture()
+        let host = try await fixture.start(login: "exit 0")
+        defer { Task { await host.shutdown() } }
+        let client = try await fixture.client()
+        defer { client.close() }
+        let list: VPProviderListResponse = try await client.call(.providerList)
+        let id = try #require(list.providers.first { $0.driver == "fake" }?.id)
+        let _: VPEmpty = try await client.call(.providerSetupStart, .with { $0.instanceID = id; $0.action = .install })
+        let (flow, _) = try await follow(client, id, until: { [.failed, .succeeded].contains($0.phase) })
+        #expect(flow.phase == .failed)
+        #expect(flow.error.code == VPErrorCode.setupNotReady)
+        #expect(flow.stepAction == .login)
+        let next: VPProviderSetupPlanResponse = try await client.call(.providerSetupPlan, .with { $0.instanceID = id })
+        #expect(next.plan.action == .login)
+        #expect(next.plan.commands.count == 1)
+        #expect(next.plan.canRetry(after: .install))
+        #expect(!next.plan.canRetry(after: .update))
+    }
+
     @Test func installThenLoginAsOneFlow() async throws {
         let fixture = SetupFixture()
         let host = try await fixture.start(login: "echo 'Open https://example.com/device then press Enter'\nread line\ntouch \(fixture.directory)/logged-in")
@@ -324,7 +386,7 @@ private struct VersionedDriver: ProviderDriver {
         try "1.0.0".write(toFile: versionFile, atomically: true, encoding: .utf8)
         // The "updater" bumps the version file like a real one swaps the binary.
         let updater = "\(directory)/update.sh"
-        try "#!/bin/sh\necho Updating fake\nprintf '\\033[32mProceed with up'\nprintf 'date? [Y/n]\\033[0m '\nread -t 5 reply || exit 2\n[ \"$reply\" = y ] || exit 3\necho 2.0.0 > \(versionFile)\n".write(toFile: updater, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho Updating fake\nprintf '\\033[?25l'\nsleep 0.5\nprintf '\\033[?25h\\n'\nprintf '\\033[32mProceed with up'\nprintf 'date? [Y/n]\\033[0m '\nread -t 5 reply || exit 2\n[ \"$reply\" = y ] || exit 3\necho 2.0.0 > \(versionFile)\n".write(toFile: updater, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: updater)
 
         let entry = ManifestEntry(driver: "fake", executable: "fake", defaultDirectories: [], minimumVersion: "1.0.0", recommendedVersion: "2.0.0",
@@ -360,6 +422,7 @@ private struct VersionedDriver: ProviderDriver {
         var output = ""
         for try await item in stream.items {
             let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
+            #expect(update.flow.interaction == .none && update.flow.promptID.isEmpty)
             output += String(decoding: update.output, as: UTF8.self)
             if [.succeeded, .failed, .cancelled].contains(update.flow.phase) { terminal = update.flow; break }
         }

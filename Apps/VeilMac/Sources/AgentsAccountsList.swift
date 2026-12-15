@@ -12,7 +12,6 @@ struct AgentAccountsSection: View {
     let selectedAccountID: String?
     let onSelect: (VPProviderInstance) -> Void
     let onAddAccount: () -> Void
-    let onPrimarySetup: (VPProviderInstance) -> Void
 
     var body: some View {
         if group.primary.state == .notInstalled || group.primary.state == .unsupported {
@@ -58,7 +57,6 @@ struct AgentAccountsSection: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            AgentTile(group.driver, size: 42)
             Text(verbatim: group.primary.state == .unsupported
                  ? String(localized: "agents.unsupported.note \(VeilLabels.driver(group.driver))")
                  : String(localized: "agents.accounts.install_first \(VeilLabels.driver(group.driver))"))
@@ -71,17 +69,60 @@ struct AgentAccountsSection: View {
                     .foregroundStyle(VeilTheme.secondaryText)
                     .multilineTextAlignment(.center)
             }
-            if group.primary.state == .notInstalled {
-                Button("setup.action.set_up") { onPrimarySetup(group.primary) }
-                    .buttonStyle(PrimaryCapsuleStyle())
-                    .disabled(host.connection != .connected)
-                    .padding(.top, 4)
-            }
         }
         .frame(maxWidth: .infinity)
         .padding(24)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+    }
+}
+
+struct AgentAccountMenu: View {
+    @Environment(HostStore.self) private var host
+    let provider: VPProviderInstance
+    let setup: SetupStore
+    let siblingCount: Int
+    @State private var showRename = false
+    @State private var confirmDelete = false
+
+    var body: some View {
+        Menu {
+            Button("agents.account.rename") { showRename = true }
+            if siblingCount > 1 && !provider.isDefault {
+                Button("agents.account.set_default") {
+                    Task { await host.setDefaultProvider(instance: provider.id) }
+                }
+            }
+            Divider()
+            Button("agents.account.delete", role: .destructive) { confirmDelete = true }
+                .disabled(setup.isRunning)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 15))
+                .foregroundStyle(VeilTheme.secondaryText)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(Text("agents.account.actions"))
+        .disabled(host.connection != .connected)
+        .sheet(isPresented: $showRename) {
+            RenameAccountSheet(provider: provider).environment(host)
+        }
+        .alert("agents.account.delete.title", isPresented: $confirmDelete) {
+            Button("agents.account.delete", role: .destructive) {
+                Task { await host.deleteProvider(instance: provider.id) }
+            }
+            Button("setup.confirm.cancel", role: .cancel) {}
+        } message: {
+            if siblingCount == 1 {
+                Text("agents.account.delete.last \(VeilLabels.instance(provider))")
+            } else {
+                Text("agents.account.delete.message \(VeilLabels.instance(provider))")
+            }
+        }
     }
 }
 
@@ -92,9 +133,6 @@ private struct AgentAccountCard: View {
     let siblingCount: Int
     let isSelected: Bool
     let onSelect: () -> Void
-
-    @State private var showRename = false
-    @State private var confirmDelete = false
 
     private var supportsAccounts: Bool { !provider.isSynthetic && provider.state != .unsupported }
     private var visibleModelsCount: Int { provider.models.filter { !$0.hidden }.count }
@@ -116,43 +154,30 @@ private struct AgentAccountCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            topRow
-            middleInfo
-            Divider()
-            footerRow
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(isSelected ? VeilTheme.surfaceRaised : VeilTheme.surface,
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isSelected ? VeilTheme.accent : VeilTheme.border, lineWidth: isSelected ? 1.5 : 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture(perform: onSelect)
-        .focusable()
-        .onKeyPress(.return) { onSelect(); return .handled }
-        .onKeyPress(.space) { onSelect(); return .handled }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(verbatim: VeilLabels.instance(provider)))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityAction { onSelect() }
-        .sheet(isPresented: $showRename) {
-            RenameAccountSheet(provider: provider).environment(host)
-        }
-        .alert("agents.account.delete.title", isPresented: $confirmDelete) {
-            Button("agents.account.delete", role: .destructive) {
-                Task { await host.deleteProvider(instance: provider.id) }
+        Button(action: onSelect) {
+            VStack(alignment: .leading, spacing: 10) {
+                topRow.padding(.trailing, supportsAccounts ? 30 : 0)
+                middleInfo
+                Divider()
+                footerRow
             }
-            Button("setup.confirm.cancel", role: .cancel) {}
-        } message: {
-            if siblingCount == 1 {
-                Text("agents.account.delete.last \(VeilLabels.instance(provider))")
-            } else {
-                Text("agents.account.delete.message \(VeilLabels.instance(provider))")
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(isSelected ? VeilTheme.accent.opacity(0.07) : VeilTheme.surface,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isSelected ? VeilTheme.link.opacity(0.65) : VeilTheme.border)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onKeyPress(.return) { onSelect(); return .handled }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .overlay(alignment: .topTrailing) {
+            if supportsAccounts {
+                AgentAccountMenu(provider: provider, setup: setup, siblingCount: siblingCount)
+                    .padding(10)
             }
         }
     }
@@ -181,29 +206,6 @@ private struct AgentAccountCard: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
-            if supportsAccounts {
-                Menu {
-                    Button("agents.account.rename") { showRename = true }
-                    if siblingCount > 1 && !provider.isDefault {
-                        Button("agents.account.set_default") {
-                            Task { await host.setDefaultProvider(instance: provider.id) }
-                        }
-                    }
-                    Divider()
-                    Button("agents.account.delete", role: .destructive) { confirmDelete = true }
-                        .disabled(setup.isRunning)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 15))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel(Text("agents.account.actions"))
-            }
         }
     }
 
@@ -243,7 +245,9 @@ private struct AgentAccountCard: View {
     }
 
     @ViewBuilder private var middleInfo: some View {
-        if setup.isRunning, let flow = setup.flow {
+        if setup.isRunning, let stage = setup.setupStage {
+            SetupStatusLabel(setup: setup, stage: stage)
+        } else if setup.isRunning, let flow = setup.flow {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 if let text = flow.phaseText {
@@ -300,7 +304,8 @@ private struct AgentAccountCard: View {
             }
             Spacer(minLength: 0)
             if isSelected {
-                Text("agents.account.configuring")
+                Image(systemName: "checkmark.circle.fill")
+                    .accessibilityLabel(Text("agents.account.configuring"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(VeilTheme.accent)
             }

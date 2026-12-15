@@ -510,16 +510,33 @@ final class HostStore {
     }
 
     func startSetup(instance: String, action: VPSetupAction, loginTarget: String = "") async {
-        _ = setupStore(for: instance)
-        let _: VPEmpty? = await call(.providerSetupStart, VPProviderSetupStartRequest.with {
-            $0.loginTarget = loginTarget
-            $0.instanceID = instance
-            $0.action = action
-        })
+        await requestSetup(instance: instance, action: action, loginTarget: loginTarget)?.value
+    }
+
+    /// Publish the pending state before replacing the confirmation sheet.
+    @discardableResult
+    func requestSetup(instance: String, action: VPSetupAction, loginTarget: String) -> Task<Void, Never>? {
+        let store = setupStore(for: instance)
+        let tracked = action == .update || action == .install
+        if tracked {
+            guard !store.isRunning else { return nil }
+            store.beginSetup(shell.providers[instance], action: action, target: loginTarget)
+        }
+        return Task {
+            let response: VPEmpty? = await call(.providerSetupStart, VPProviderSetupStartRequest.with {
+                $0.loginTarget = loginTarget
+                $0.instanceID = instance
+                $0.action = action
+            })
+            if tracked && response == nil { store.setupStartFailed() }
+        }
     }
 
     func cancelSetup(instance: String) async {
-        let _: VPEmpty? = await call(.providerSetupCancel, VPProviderSetupCancelRequest.with { $0.instanceID = instance })
+        let store = setupStore(for: instance)
+        if store.setupStage != nil { store.cancelling = true }
+        let response: VPEmpty? = await call(.providerSetupCancel, VPProviderSetupCancelRequest.with { $0.instanceID = instance })
+        if response == nil { store.cancelling = false }
     }
 
     func sendSetupInput(instance: String, text: String, promptID: String = "") async {

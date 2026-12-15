@@ -155,6 +155,46 @@ extension InstallOwnership {
         }
     }
 
+    @Test(arguments: ProviderManifest.builtIn)
+    func packageRoutes(_ entry: ManifestEntry) throws {
+        let install = try #require(SetupPlanner.plan(entry: entry, need: .notInstalled, executablePath: nil))
+        #expect(install.commands == [entry.installCommand] + [entry.loginCommand].compactMap { $0 })
+        #expect(install.domains == entry.installDomains)
+        #expect((install.steps.count == 1) == ["pi", "opencode"].contains(entry.driver))
+        for (target, command) in entry.loginVariants ?? [:] {
+            let selected = try #require(SetupPlanner.login(entry, target: target, installFirst: true))
+            #expect(selected.commands == [entry.installCommand, command])
+            #expect(selected.steps.last?.acceptsTerminalInput == entry.loginAcceptsTerminalInput)
+        }
+        let manual = try #require(SetupPlanner.plan(entry: entry, need: .outdated,
+                                                   executablePath: "/test/.asdf/installs/agent/bin/\(entry.executable)"))
+        #expect(manual.manual && manual.commands == [entry.updateCommand])
+        let path = entry.driver == "zcode" ? "/Applications/ZCode.app" : "/opt/homebrew/Cellar/fixture/bin/\(entry.executable)"
+        let brew = try #require(SetupPlanner.plan(entry: entry, need: .outdated, executablePath: path))
+        #expect(brew.manual == (entry.driver == "zcode"))
+        #expect(brew.commands.first == entry.homebrewUpdateCommand)
+        if !brew.manual { #expect(brew.domains.contains("ghcr.io")) }
+
+        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".veil-fixture-\(UUID())")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        if entry.driver != "zcode" {
+            let native = try #require(SetupPlanner.plan(entry: entry, need: .outdated, executablePath: home.appendingPathComponent(entry.executable).path))
+            #expect(!native.manual && native.commands == [entry.updateCommand])
+            #expect(native.domains == entry.updateDomains)
+        }
+        let prefix = home.appendingPathComponent("lib/node_modules/fixture")
+        try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+        let npm = prefix.appendingPathComponent("npm").path
+        FileManager.default.createFile(atPath: npm, contents: Data(), attributes: [.posixPermissions: 0o700])
+        let managed = try #require(SetupPlanner.plan(entry: entry, need: .outdated, executablePath: prefix.appendingPathComponent(entry.executable).path))
+        if let package = entry.npmPackage {
+            #expect(!managed.manual)
+            #expect(managed.commands == ["\(npm) install -g \(package)@latest"])
+            #expect(managed.domains.contains("registry.npmjs.org"))
+        } else { #expect(managed.manual) }
+    }
+
     @Test func installIsFollowedByTheOfficialLogin() throws {
         let plan = try #require(SetupPlanner.plan(entry: codex, need: .notInstalled, executablePath: nil))
         #expect(plan.action == .install)

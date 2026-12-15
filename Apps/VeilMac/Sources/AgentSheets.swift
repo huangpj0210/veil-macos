@@ -41,14 +41,18 @@ struct SetupOutputSheet: View {
             SetupProgress(provider: provider, setup: setup)
             HStack {
                 Spacer()
-                let closeKey: LocalizedStringKey = setup.isRunning ? "agents.close" : "agents.done"
-                Button(closeKey) { dismiss() }.closeableByEscape { dismiss() }
+                let closeKey: LocalizedStringKey = setup.isRunning ? (setup.setupStage == nil ? "agents.close" : "update.background") : "agents.done"
+                if setup.isRunning {
+                    Button(closeKey) { dismiss() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button(closeKey) { dismiss() }.keyboardShortcut(.defaultAction)
+                }
             }
         }
         .padding(22)
         .frame(width: 640)
         .onChange(of: setup.flow?.phase) { old, phase in
-            if phase == .succeeded && (old == .verifying || old == .running) { dismiss() }
+            if setup.setupStage == nil && phase == .succeeded && (old == .verifying || old == .running) { dismiss() }
         }
         .onExitCommand { dismiss() }
     }
@@ -69,7 +73,11 @@ struct SetupBatchProgress: View {
                     }
                 }.padding(4)
             }
-            Button("agents.close") { dismiss() }.keyboardShortcut(.cancelAction)
+            let updating = providers.contains { provider in
+                let store = host.setupStore(for: provider.id)
+                return store.isRunning && store.setupStage != nil
+            }
+            Button(updating ? "update.background" : "agents.close") { dismiss() }.keyboardShortcut(.cancelAction)
         }.padding(20).frame(width: 660, height: 500)
     }
 }
@@ -84,18 +92,23 @@ private struct SetupProgress: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                AgentSheetHeader(provider: provider, subtitle: setup.flow?.phaseText)
-                Spacer()
-                if setup.isRunning {
-                    ProgressView().controlSize(.small)
-                    Button("setup.action.cancel", role: .destructive) { Task { await host.cancelSetup(instance: provider.id) } }
+            if let stage = setup.setupStage {
+                AgentSheetHeader(provider: provider, subtitle: setup.startingSetup || setup.startFailed ? nil : setup.flow?.command)
+                SetupTaskDetails(provider: host.shell.providers[provider.id] ?? provider, setup: setup, stage: stage)
+            } else {
+                HStack {
+                    AgentSheetHeader(provider: provider, subtitle: setup.flow?.phaseText)
+                    Spacer()
+                    if setup.isRunning {
+                        ProgressView().controlSize(.small)
+                        Button("setup.action.cancel", role: .destructive) { Task { await host.cancelSetup(instance: provider.id) } }
+                    }
                 }
             }
             if setup.isRunning, setup.link != nil {
                 Button("agents.continue_in_browser") { setup.openLogin() }
             }
-            if let flow = setup.flow, flow.showsTerminalInput, !expanded,
+            if let flow = setup.activePrompt, (!expanded || setup.setupStage == .input),
                flow.interaction == .confirm || flow.interaction == .line {
                 Text(verbatim: setup.lastLine ?? "").textSelection(.enabled)
                 HStack {
@@ -104,25 +117,32 @@ private struct SetupProgress: View {
                         Button("setup.answer.yes") { answer("y", flow) }
                     } else {
                         TextField(String(localized: "setup.terminal.input"), text: $input)
+                            .accessibilityLabel(Text(verbatim: setup.lastLine ?? String(localized: "setup.terminal.input")))
                             .focused($editing).onSubmit { answer(input, flow) }
                         Button("setup.terminal.send") { answer(input, flow) }
                     }
                 }
             }
-            DisclosureGroup("setup.output.show", isExpanded: $expanded) {
-                if expanded { SetupTerminal(store: setup, height: 260).padding(.top, 6) }
+            if !setup.startingSetup && !setup.startFailed {
+                let label: LocalizedStringKey = setup.setupStage == nil ? "setup.output.show" : "update.diagnostics"
+                DisclosureGroup(label, isExpanded: $expanded) {
+                    if expanded {
+                        SetupTerminal(store: setup, height: setup.setupStage == nil ? 260 : 170).padding(.top, 6)
+                    }
+                }
+                .accessibilityIdentifier("setup.diagnostics")
             }
         }
-        .onChange(of: setup.flow?.promptID, initial: true) {
+        .onChange(of: setup.activePrompt?.promptID, initial: true) {
             input = ""
-            if setup.flow?.interaction == .terminal { expanded = true }
-            editing = setup.flow?.interaction == .line
+            if setup.activePrompt?.interaction == .terminal { expanded = true }
+            editing = setup.activePrompt?.interaction == .line
         }
         .onChange(of: setup.flow?.step, initial: true) {
             if setup.flow?.action == .configure { expanded = true }
         }
         .onChange(of: setup.flow?.phase, initial: true) {
-            if setup.flow?.phase == .failed { expanded = true }
+            if setup.setupStage == nil && setup.flow?.phase == .failed { expanded = true }
         }
     }
 
@@ -171,13 +191,11 @@ struct UpdateAllSheet: View {
                                     HStack(spacing: 9) {
                                         AgentTile(row.provider.driver, size: 26)
                                         Text(verbatim: VeilLabels.driver(row.provider.driver)).font(.system(size: 13, weight: .medium))
-                                        if !row.provider.availableVersion.isEmpty {
-                                            Text(verbatim: String(localized: "agents.version_arrow \(row.provider.updateFromVersion) \(row.provider.availableVersion)"))
-                                                .font(.system(size: 12)).foregroundStyle(.secondary)
-                                        } else {
-                                            Text(verbatim: row.provider.version).font(.system(size: 12)).foregroundStyle(.secondary)
+                                        if let source = VeilLabels.installSource(row.provider.installSource) {
+                                            Text(verbatim: source).font(.callout).foregroundStyle(.secondary)
                                         }
                                     }
+                                    UpdateVersions(current: row.provider.updateFromVersion, checked: row.provider.checkedUpdateVersion)
                                     ForEach(Array(row.plan.commands.enumerated()), id: \.offset) { _, command in
                                         Text(verbatim: command)
                                             .font(.system(size: 11.5, design: .monospaced))
@@ -292,8 +310,8 @@ struct AgentDetailSheet: View {
                 }
                 Section {
                     LabeledContent("agents.detail.version") { Text(verbatim: live.updateFromVersion) }
-                    if !live.availableVersion.isEmpty {
-                        LabeledContent("agents.detail.available") { Text(verbatim: live.availableVersion) }
+                    if !live.checkedUpdateVersion.isEmpty {
+                        LabeledContent("update.checked") { Text(verbatim: live.checkedUpdateVersion) }
                     }
                     if !live.executablePath.isEmpty {
                         LabeledContent("agents.detail.path") {

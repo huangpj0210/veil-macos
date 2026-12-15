@@ -10,6 +10,7 @@ struct AgentAccountInspector: View {
     @Environment(HostStore.self) var host
     @Environment(WindowModel.self) var window
     let provider: VPProviderInstance
+    let singleAccount: Bool
     @Binding var activeTab: AgentInspectorTab
     var onAddAccount: (() -> Void)? = nil
     let onRefresh: () -> Void
@@ -40,75 +41,98 @@ struct AgentAccountInspector: View {
     }
     private var setup: SetupStore { host.setupStore(for: provider.id) }
     private var setupOutcome: VPSetupFlow? {
-        setup.flow.flatMap { [.failed, .cancelled].contains($0.phase) ? $0 : nil }
+        setup.flow.flatMap { ![.install, .update].contains($0.action) && [.failed, .cancelled].contains($0.phase) ? $0 : nil }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            inspectorHeader
-            Divider()
+            if !isSynthetic {
+                inspectorHeader
+                    .padding(.bottom, 12)
+            }
             tabBar
             Divider()
             tabBody
-                .padding(18)
+                .padding(.top, 16)
         }
-        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+        .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(isPresented: $showAPIKeySheet) {
             APIKeySheet(provider: provider).environment(host)
         }
         .sheet(isPresented: $showCloudAuthSheet) {
             CloudAuthSheet(provider: provider).environment(host)
         }
-        .task(id: provider.id) {
-            modelQuery = ""
-            modelProviderFilter = ""
-        }
+    }
+
+    private var singleWindowQuota: Double? {
+        let windows = provider.canQueryUsage ? liveUsage?.account.usage ?? [] : provider.account.usage
+        guard usageError == nil, windows.count == 1, let window = windows.first else { return nil }
+        return UsageMetrics.remainingPercent(window)
     }
 
     private var inspectorHeader: some View {
-        HStack(spacing: 12) {
-            AgentTile(provider.driver, size: 32)
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: String(localized: "agents.inspector.title \(VeilLabels.instance(provider))"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(VeilTheme.primaryText)
-                Text("agents.inspector.subtitle")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(VeilTheme.secondaryText)
-            }
-            Spacer(minLength: 10)
-            if !isSynthetic {
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(VeilLabels.instance(provider))
                 HStack(spacing: 8) {
+                    if provider.state == .ready {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(VeilTheme.added)
+                    }
+                    if provider.state == .notLoggedIn && activeTab == .config && !provider.usesModelProviders {
+                        Text("agents.log_in_hint")
+                    } else {
+                        Text(verbatim: VeilLabels.providerState(provider))
+                    }
+                    if singleAccount && provider.isReady, let remaining = singleWindowQuota {
+                        Label(String(localized: "usage.remaining \(remaining.formatted(.percent.scale(1).precision(.fractionLength(0...1))))"),
+                              systemImage: "gauge.with.dots.needle.50percent")
+                            .foregroundStyle(remaining <= 10 ? VeilTheme.warning : VeilTheme.secondaryText)
+                    }
                     if environment?.isolated == true {
-                        Button("library.configure") {
-                            let setup = host.setupStore(for: provider.id)
-                            Task {
-                                if !setup.isRunning { await host.startSetup(instance: provider.id, action: .configure) }
-                                onShowOutput()
-                            }
-                        }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                        .disabled(host.connection != .connected)
+                        Label("agents.engine.isolated_badge", systemImage: "lock.shield")
                     }
-                    Button(action: {
-                        onRefresh()
-                        if provider.isReady && provider.capabilities.accountUsage {
-                            host.usage.refresh(provider: provider)
-                        }
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                            Text("agents.account.refresh")
-                        }
-                    }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(host.connection != .connected)
                 }
+                .font(.callout)
+                .foregroundStyle(VeilTheme.secondaryText)
+            }
+            Spacer(minLength: 0)
+            if environment?.isolated == true {
+                Button {
+                    Task {
+                        if !setup.isRunning { await host.startSetup(instance: provider.id, action: .configure) }
+                        onShowOutput()
+                    }
+                } label: {
+                    Label("library.configure", systemImage: "terminal")
+                }
+                .labelStyle(.iconOnly)
+                .help(Text("library.configure"))
+            }
+            Button {
+                onRefresh()
+                if provider.isReady && provider.capabilities.accountUsage {
+                    host.usage.refresh(provider: provider)
+                }
+            } label: {
+                Label("agents.account.refresh", systemImage: "arrow.clockwise")
+            }
+            .labelStyle(.iconOnly)
+            .help(Text("agents.account.refresh"))
+            if singleAccount {
+                if let onAddAccount {
+                    Button(action: onAddAccount) {
+                        Label("agents.accounts.add", systemImage: "plus")
+                    }
+                }
+                AgentAccountMenu(provider: provider, setup: setup, siblingCount: 1)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
+        .buttonStyle(.borderless)
+        .disabled(host.connection != .connected)
     }
 
     private var tabBar: some View {
@@ -139,10 +163,10 @@ struct AgentAccountInspector: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
     }
 
     @ViewBuilder private var tabBody: some View {
@@ -175,52 +199,32 @@ struct AgentAccountInspector: View {
             Text("agents.config.replay_note")
                 .font(.system(size: 12.5))
                 .foregroundStyle(VeilTheme.secondaryText)
-        } else if provider.usesModelProviders {
+        } else {
             VStack(alignment: .leading, spacing: 14) {
-                if setup.isRunning, let flow = setup.flow {
+                if setup.isRunning, setup.setupStage == nil, let flow = setup.flow {
                     setupProgressCard(flow)
                 } else if let outcome = setupOutcome {
                     setupOutcomeCard(outcome)
                 }
-                ModelProvidersPanel(provider: provider, onAddAccount: onAddAccount, onShowOutput: onShowOutput) { targetProvider, target, plan in
-                    window.providerSetup = .login(targetProvider, target, plan)
+
+                if provider.usesModelProviders {
+                    ModelProvidersPanel(provider: provider, onAddAccount: onAddAccount, onShowOutput: onShowOutput) { targetProvider, target, plan in
+                        window.providerSetup = .login(targetProvider, target, plan)
+                    }
+                } else if provider.state == .notLoggedIn && !setup.isRunning {
+                    notLoggedInBanner
                 }
+
                 if provider.state != .notLoggedIn && provider.state != .loggingIn {
                     defaultModelAndOptionsSection
                     defaultRuntimeModeCard
                     if provider.capabilities.accountUsage || provider.hasAccount || liveUsage != nil {
                         usageCard
                     }
-                    AgentsSwitchPolicyCard(provider: provider)
-                }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 14) {
-                if setup.isRunning, let flow = setup.flow {
-                    setupProgressCard(flow)
-                } else {
-                    if let outcome = setupOutcome {
-                        setupOutcomeCard(outcome)
-                    }
-                    if provider.state == .notLoggedIn {
-                        notLoggedInBanner
-                    } else {
-                        if !provider.capabilities.accountLoginTargets.isEmpty {
-                            loginTargetsCard
-                        }
-                        if !provider.capabilities.apiKeyEnvVar.isEmpty {
-                            apiKeyAuthCard
-                        }
-                        if !provider.capabilities.cloudProviders.isEmpty {
-                            cloudAuthCard
-                        }
-                    }
-                }
-                if provider.state != .notLoggedIn && provider.state != .loggingIn {
-                    defaultModelAndOptionsSection
-                    defaultRuntimeModeCard
-                    if provider.capabilities.accountUsage || provider.hasAccount || liveUsage != nil {
-                        usageCard
+                    if !provider.usesModelProviders && !setup.isRunning {
+                        if !provider.capabilities.accountLoginTargets.isEmpty { loginTargetsCard }
+                        if !provider.capabilities.apiKeyEnvVar.isEmpty { apiKeyAuthCard }
+                        if !provider.capabilities.cloudProviders.isEmpty { cloudAuthCard }
                     }
                     AgentsSwitchPolicyCard(provider: provider)
                 }
@@ -288,7 +292,7 @@ struct AgentAccountInspector: View {
     }
 
     private var notLoggedInBanner: some View {
-        HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("agents.config.login_required.title")
                     .font(.system(size: 13.5, weight: .semibold))
@@ -297,16 +301,7 @@ struct AgentAccountInspector: View {
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
             }
-            Spacer(minLength: 12)
-            HStack(spacing: 8) {
-                if !provider.capabilities.apiKeyEnvVar.isEmpty {
-                    Button("agents.apikey.use") { showAPIKeySheet = true }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                }
-                if !provider.capabilities.cloudProviders.isEmpty {
-                    Button("agents.cloud.use") { showCloudAuthSheet = true }
-                        .buttonStyle(SecondaryCapsuleStyle())
-                }
+            FlowWrap(spacing: 8) {
                 if !provider.capabilities.accountLoginTargets.isEmpty {
                     Menu("setup.action.log_in") {
                         AccountLoginButtons(provider: provider)
@@ -316,12 +311,20 @@ struct AgentAccountInspector: View {
                     Button("setup.action.log_in", action: onOpenSetupPlan)
                         .buttonStyle(PrimaryCapsuleStyle())
                 }
+                if !provider.capabilities.apiKeyEnvVar.isEmpty {
+                    Button("agents.apikey.use") { showAPIKeySheet = true }
+                        .buttonStyle(SecondaryCapsuleStyle())
+                }
+                if !provider.capabilities.cloudProviders.isEmpty {
+                    Button("agents.cloud.use") { showCloudAuthSheet = true }
+                        .buttonStyle(SecondaryCapsuleStyle())
+                }
             }
             .disabled(host.connection != .connected)
         }
-        .padding(14)
-        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var apiKeyAuthCard: some View {
@@ -429,7 +432,10 @@ struct AgentAccountInspector: View {
         let tiers = activeModel?.serviceTiers ?? []
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
+            let hasOptions = !efforts.isEmpty || !tiers.isEmpty
+            let columns = hasOptions ? [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)]
+                                     : [GridItem(.flexible())]
+            LazyVGrid(columns: columns, spacing: 12) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("agents.config.default_model")
@@ -457,7 +463,7 @@ struct AgentAccountInspector: View {
                                 Text(verbatim: item.name).tag(item.id)
                             }
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
                         .controlSize(.small)
                     }
 
@@ -489,10 +495,7 @@ struct AgentAccountInspector: View {
                 .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
 
-                if provider.capabilities.nativeCompactWindow {
-                    NativeCompactionSetting(provider: provider).id(provider.id)
-                }
-                if !efforts.isEmpty || !tiers.isEmpty {
+                if hasOptions {
                     VStack(alignment: .leading, spacing: 12) {
                         if !efforts.isEmpty {
                             effortControl(efforts: efforts, model: activeModel)
@@ -506,6 +509,10 @@ struct AgentAccountInspector: View {
                     .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border))
                 }
+            }
+            if provider.capabilities.nativeCompactWindow {
+                NativeCompactionSetting(provider: provider)
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(VeilTheme.border))
             }
         }
     }

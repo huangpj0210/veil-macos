@@ -15,7 +15,41 @@ final class SetupStore {
 
     init(instanceID: String) { self.instanceID = instanceID }
 
-    var isRunning: Bool { flow.map { $0.phase == .running || $0.phase == .verifying } ?? false }
+    private(set) var progress = AgentSetupProgress()
+    private var requestedAction: VPSetupAction?
+    private(set) var loginTarget = ""
+    private(set) var startFailed = false
+    var startingSetup: Bool { requestedAction != nil && !startFailed }
+    var isInstall: Bool { (requestedAction ?? flow?.action) == .install }
+    var detailsTitle: LocalizedStringKey { isInstall ? "install.details" : "update.details" }
+    var cancelling = false
+
+    func beginSetup(_ provider: VPProviderInstance?, action: VPSetupAction, target: String) {
+        progress = AgentSetupProgress(provider: action == .update ? provider : nil)
+        requestedAction = action
+        loginTarget = target
+        startFailed = false
+    }
+
+    func setupStartFailed() {
+        guard startingSetup else { return }
+        startFailed = true
+    }
+
+    var setupStage: AgentSetupProgress.Stage? {
+        if startingSetup { return .starting }
+        if startFailed { return .failed }
+        return flow.flatMap { progress.stage(for: $0) }
+    }
+
+    var activePrompt: VPSetupFlow? {
+        guard !startingSetup, !startFailed, let flow, flow.showsTerminalInput,
+              !flow.promptID.isEmpty, flow.interaction != .none,
+              setupStage == nil || setupStage == .input else { return nil }
+        return flow
+    }
+
+    var isRunning: Bool { startingSetup || flow?.phase == .running || flow?.phase == .verifying }
     var hasOutput: Bool { !screen.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     /// The newest line the step printed, for a one-line preview on the card.
     var lastLine: String? {
@@ -67,13 +101,34 @@ final class SetupStore {
                 for try await item in stream.items {
                     let update = try VPProviderSetupUpdate(serializedBytes: item.payload)
                     guard !Task.isCancelled else { return }
-                    authorization(update)
-                    if update.reset { screen.reset() }
-                    screen.feed(update.output)
-                    flow = update.flow
+                    receive(update)
                 }
             } catch {}
         }
+    }
+
+    func receive(_ update: VPProviderSetupUpdate) {
+        authorization(update)
+        let next = update.flow
+        if next.startedAtMs != flow?.startedAtMs || next.action != flow?.action {
+            if requestedAction == nil {
+                progress = AgentSetupProgress()
+                loginTarget = ""
+            }
+            if next.phase != .idle {
+                requestedAction = nil
+                startFailed = false
+            }
+            cancelling = false
+        }
+        if next.action == .update || next.action == .install {
+            progress.receive(update, screen: &screen)
+        } else {
+            if update.reset { screen.reset() }
+            screen.feed(update.output)
+        }
+        flow = next
+        if !isRunning { cancelling = false }
     }
 
     func detach() {
@@ -104,7 +159,7 @@ enum SetupNextStep: Equatable {
 
     var title: LocalizedStringKey {
         switch self {
-        case .setUp: "setup.action.set_up"
+        case .setUp: "setup.confirm.run.install"
         case .logIn: "setup.action.log_in"
         case .configureProviders: "setup.action.configure_providers"
         case .update: "setup.action.update"
@@ -147,8 +202,8 @@ struct AccountLoginSheet: View {
             SetupOutputSheet(provider: host.shell.providers[provider.id] ?? provider, setup: host.setupStore(for: provider.id))
         } else {
             SetupConfirmSheet(provider: provider, plan: plan, loginTarget: target, dismissOnRun: false) {
+                host.requestSetup(instance: provider.id, action: plan.action, loginTarget: target)
                 started = true
-                Task { await host.startSetup(instance: provider.id, action: plan.action, loginTarget: target) }
             }
         }
     }
@@ -232,6 +287,18 @@ struct SetupConfirmSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(title).font(.title3.weight(.semibold))
+            if plan.action == .update {
+                UpdateVersions(current: provider.updateFromVersion, checked: provider.checkedUpdateVersion, manual: plan.manual)
+                if let source = VeilLabels.installSource(provider.installSource) {
+                    LabeledContent("agents.detail.source") { Text(verbatim: source) }
+                }
+                if provider.state == .versionTooLow {
+                    Text(verbatim: provider.updateRequirement).foregroundStyle(VeilTheme.warning)
+                }
+            }
+            if plan.action == .install {
+                Label("install.versionHint", systemImage: "shippingbox").font(.callout)
+            }
             Text(explanation).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let loginTarget, let region = provider.loginRegions.first(where: { $0.id == loginTarget }) {
                 LabeledContent("picker.account.region") { Text(verbatim: region.name) }
@@ -252,7 +319,11 @@ struct SetupConfirmSheet: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            if plan.action == .install || plan.action == .login {
+            if plan.manual && plan.action == .update {
+                Text(provider.installSource == .versionManager ? "update.pinned" : "update.manualHelp")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            if plan.includesLogin {
                 Label("setup.confirm.no_credentials", systemImage: "lock.shield").font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -286,16 +357,19 @@ struct SetupConfirmSheet: View {
         switch plan.action {
         case .login: String(localized: "setup.confirm.title.login \(name)")
         case .update: String(localized: "setup.confirm.title.update \(name)")
-        default: String(localized: "setup.confirm.title.install \(name)")
+        default: String(localized: "install.title \(name)")
         }
     }
 
     private var explanation: String {
-        if plan.manual { return String(localized: "setup.confirm.explain.manual \(name)") }
+        if plan.manual { return String(localized: "update.manual") }
         switch plan.action {
         case .login: return String(localized: "setup.confirm.explain.login \(name)")
         case .update: return String(localized: "setup.confirm.explain.update \(name)")
-        default: return String(localized: "setup.confirm.explain.install \(name)")
+        default:
+            if plan.includesLogin { return String(localized: "install.withLogin") }
+            if plan.skipsLaunchAfterInstall { return String(localized: "install.piOnly") }
+            return String(localized: "install.only")
         }
     }
 
@@ -320,6 +394,8 @@ struct SetupTerminal: View {
     let store: SetupStore
     var height: CGFloat = 180
     @State private var input = ""
+    @State private var manualInput = false
+    @FocusState private var terminalFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -339,16 +415,27 @@ struct SetupTerminal: View {
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             if let flow = store.flow, flow.showsTerminalInput {
-                HStack(spacing: 8) {
-                    TextField(String(localized: "setup.terminal.input"), text: $input)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit(send)
-                    Button("setup.terminal.send", action: send).buttonStyle(SecondaryCapsuleStyle())
-                    control("arrow.up", "\u{1B}[A", "library.up")
-                    control("arrow.down", "\u{1B}[B", "library.down")
-                    control("return", "\r", "library.enter")
-                    control("escape", "\u{1B}", "library.escape")
+                let guided = store.setupStage != nil
+                if guided && store.activePrompt == nil {
+                    Toggle("update.manualInput", isOn: $manualInput).toggleStyle(.checkbox)
+                }
+                if !guided || store.activePrompt?.interaction == .terminal || (manualInput && store.activePrompt == nil) {
+                    if guided {
+                        Text("setup.inputHelp").font(.callout).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        TextField(String(localized: "setup.terminal.input"), text: $input)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .focused($terminalFocused)
+                            .onAppear { if guided && manualInput { terminalFocused = true } }
+                            .onSubmit(send)
+                        Button("setup.terminal.send", action: send).buttonStyle(SecondaryCapsuleStyle())
+                        control("arrow.up", "\u{1B}[A", "library.up")
+                        control("arrow.down", "\u{1B}[B", "library.down")
+                        control("return", "\r", "library.enter")
+                        control("escape", "\u{1B}", "library.escape")
+                    }
                 }
             }
         }
@@ -454,7 +541,7 @@ struct SetupAllSheet: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
-                    if !automaticRows.isEmpty {
+                    if automaticRows.contains(where: { $0.plan.includesLogin }) {
                         Label("setup.confirm.no_credentials", systemImage: "lock.shield")
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -492,6 +579,11 @@ struct SetupAllSheet: View {
                     }
                     .buttonStyle(SecondaryCapsuleStyle())
                 }
+            }
+            if plan.action == .install {
+                Text(plan.includesLogin ? "install.withLogin" : "install.only").font(.callout).foregroundStyle(.secondary)
+            } else if plan.action == .update {
+                UpdateVersions(current: provider.updateFromVersion, checked: provider.checkedUpdateVersion, manual: manual)
             }
             ForEach(Array(plan.commands.enumerated()), id: \.offset) { _, command in
                 Text(verbatim: command)
