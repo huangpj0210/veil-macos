@@ -232,7 +232,7 @@ final class HostStore {
 
     private func connect() async throws -> (VPClient, VPHostInfo) {
         if connection != .connected { connection = .connecting }
-        let client = VPClient(transport: try UnixSocketConnector.connect(path: socketPath))
+        let client = VPClient(transport: try await HostLauncher.connectForSession(at: socketPath))
         do {
             _ = try await client.handshake(kind: .macApp, appVersion: appVersion)
             let info: VPHostInfo = try await client.call(.hostInfo)

@@ -88,6 +88,9 @@ jobs:
           version=$(awk -F'"' '/MARKETING_VERSION:/ {print $2}' project.yml)
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="${GITHUB_REF_NAME#v}"; fi
           Scripts/package-dmg.sh "$ARCH" "$version"
+      - name: Check first launch without a login item
+        if: matrix.arch == 'arm64'
+        run: Scripts/HostLaunchCheck/run.sh
       - uses: actions/upload-artifact@v6
         with:
           name: dmg-${{ matrix.arch }}

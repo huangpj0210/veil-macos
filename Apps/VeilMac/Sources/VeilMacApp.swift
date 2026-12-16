@@ -28,9 +28,7 @@ final class VeilAppDelegate: NSObject, NSApplicationDelegate {
             await host?.flushDrafts()
             deadline.cancel()
             host?.stop()
-            #if DEBUG
-            if ownsHost { await HostLauncher.stopDevelopmentHost(forQuit: true) }
-            #endif
+            if ownsHost { await HostLauncher.stopSessionHost(forQuit: true) }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

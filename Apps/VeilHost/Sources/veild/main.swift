@@ -46,6 +46,7 @@ var dataDirectory: String?
 var socketOverride: String?
 var resolveLoginShell = true
 var trace = false
+var sessionParent: pid_t?
 #if DEBUG
 var development = false
 #endif
@@ -69,6 +70,7 @@ while let argument = arguments.popFirst() {
         socketOverride = value
     case "--no-login-shell": resolveLoginShell = false
     case "--trace": trace = true
+    case "--session": sessionParent = getppid()
     #if DEBUG
     case "--development": development = true
     #endif
@@ -185,6 +187,18 @@ for source in signals {
     // Install signal handlers before startup so an early SIGTERM/SIGINT shuts down cleanly.
     source.setEventHandler { @Sendable in triggerShutdown() }
     source.resume()
+}
+
+// The app normally sends SIGTERM on quit. Also retire an in-session host
+// if its owning GUI crashes, without affecting launchd or standalone hosts.
+var sessionWatcher: DispatchSourceProcess?
+if let parent = sessionParent {
+    guard parent > 1 else { exit(0) }
+    let watcher = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
+    watcher.setEventHandler { @Sendable in triggerShutdown() }
+    watcher.resume()
+    sessionWatcher = watcher
+    guard getppid() == parent else { exit(0) }
 }
 
 let startup = Task {

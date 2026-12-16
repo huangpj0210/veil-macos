@@ -29,7 +29,11 @@ for arch in arm64 x86_64; do
   old=""
   if [[ $previous =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $previous != "v$version" ]]; then
     name="Veil-${previous#v}-$arch.dmg"
-    if gh release download "$previous" -R "$repo" -D "$work" -p "$name"; then
+    # Reuse an exact copy of the prior public asset, never a local test build.
+    digest=$(gh release view "$previous" -R "$repo" --json assets --jq ".assets[] | select(.name == \"$name\") | .digest")
+    if [[ -f "dist/$name" && "$digest" == "sha256:$(shasum -a 256 "dist/$name" | cut -d' ' -f1)" ]]; then
+      old="dist/$name"
+    elif gh release download "$previous" -R "$repo" -D "$work" -p "$name"; then
       old="$work/$name"
     else
       echo "Previous DMG unavailable. Publishing the full update only." >&2
@@ -39,6 +43,15 @@ for arch in arm64 x86_64; do
   feed="appcast-$arch.xml"
   cp "dist/$image" "dist/$feed" "$out/"
   for delta in $(grep -Eo "[A-Za-z0-9._-]+-$arch\.delta" "dist/$feed" || true); do
+    # Verify the patch can actually reconstruct a signed, launchable app.
+    hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$old" >/dev/null
+    patched="$work/$arch/Veil.app"
+    mkdir -p "$work/$arch"
+    .build/update-tools/bin/BinaryDelta apply "$app" "$patched" "dist/$delta"
+    hdiutil detach "$mount"
+    codesign --verify --deep --strict "$patched"
+    [[ $(plutil -extract CFBundleVersion raw "$patched/Contents/Info.plist") == "$version" ]]
+    lipo "$patched/Contents/MacOS/Veil" -verify_arch "$arch"
     cp "dist/$delta" "$out/"
   done
 done
