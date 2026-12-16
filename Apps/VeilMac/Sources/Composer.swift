@@ -268,6 +268,7 @@ struct ComposerCard<Accessory: View>: View {
                     HStack(spacing: 8) {
                         inputOptions
                         Spacer(minLength: 8)
+                        quotaButton
                         accessory
                         modelButton
                         sendButton
@@ -280,6 +281,7 @@ struct ComposerCard<Accessory: View>: View {
                         HStack(spacing: 8) {
                             modelButton
                             Spacer(minLength: 0)
+                            quotaButton
                             accessory
                             sendButton
                         }
@@ -403,7 +405,14 @@ struct ComposerCard<Accessory: View>: View {
 
     private var multipleAccounts: Bool {
         guard let driver = provider?.driver else { return false }
-        return host.shell.providers.values.filter { $0.driver == driver && $0.isOffered }.count > 1
+        return host.shell.providers.values.filter { $0.driver == driver && $0.isReady }.count > 1
+    }
+
+    @ViewBuilder private var quotaButton: some View {
+        if inThread, let provider = effectiveProvider, provider.canQueryUsage {
+            ComposerQuotaButton(provider: provider)
+                .id(provider.id)
+        }
     }
 
     private var modelButton: some View {

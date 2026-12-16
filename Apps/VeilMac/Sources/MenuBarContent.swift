@@ -72,7 +72,7 @@ private struct MenuBarQuotaList: View {
             ScrollView(.vertical) {
                 LazyVStack(spacing: 8) {
                     ForEach(quotas) { quota in
-                        MenuBarUsageAccountCard(
+                        CompactUsageAccountCard(
                             provider: quota.provider,
                             account: quota.account,
                             showDefault: quota.provider.isDefault && (driverCounts[quota.provider.driver] ?? 0) > 1,
@@ -106,7 +106,7 @@ private struct MenuBarQuotaList: View {
     }
 }
 
-private struct MenuBarUsageAccountCard: View {
+struct CompactUsageAccountCard: View {
     let provider: VPProviderInstance
     let account: VPAccountInfo
     let showDefault: Bool

@@ -7,23 +7,16 @@ extension VPProviderInstance {
 
     /// Synthetic/example provider (e.g. replay) that is never user-configured.
     public var isSynthetic: Bool { capabilities.isSynthetic }
-
-    /// Offered by pickers: it runs now, or the Agents page can set it up.
-    /// Agents this host cannot drive, and states this client does not know, are left out.
-    public var isOffered: Bool {
-        isReady || [.checking, .notInstalled, .installing, .notLoggedIn, .loggingIn, .versionTooLow, .error].contains(state)
-    }
 }
 
 /// The model picker's rules (THR-01, MA-20): agent, then model, then the
 /// options that model publishes. Pure, so the Mac and iPhone pickers agree.
 public enum ModelCatalog {
-    /// Picker order: agents that can run first, the example agent last among
-    /// them. Agents this host has no adapter for are left out (PRV-07).
+    /// Only agents that can run a turn belong in the picker, with the example agent last.
     public static func ordered(_ providers: some Sequence<VPProviderInstance>) -> [VPProviderInstance] {
-        providers.filter { $0.state != .unsupported }.sorted {
-            ($0.isReady ? 0 : 1, $0.isSynthetic ? 1 : 0, $0.driver, $0.isDefault ? 0 : 1, $0.displayName.localizedLowercase, $0.id)
-                < ($1.isReady ? 0 : 1, $1.isSynthetic ? 1 : 0, $1.driver, $1.isDefault ? 0 : 1, $1.displayName.localizedLowercase, $1.id)
+        providers.filter(\.isReady).sorted {
+            ($0.isSynthetic ? 1 : 0, $0.driver, $0.isDefault ? 0 : 1, $0.displayName.localizedLowercase, $0.id)
+                < ($1.isSynthetic ? 1 : 0, $1.driver, $1.isDefault ? 0 : 1, $1.displayName.localizedLowercase, $1.id)
         }
     }
 

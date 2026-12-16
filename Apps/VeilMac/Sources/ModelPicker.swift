@@ -106,7 +106,7 @@ struct ModelPickerPanel: View {
 
     private static let shortcutCount = 9
 
-    private var providers: [VPProviderInstance] { ModelCatalog.ordered(host.shell.providers.values.filter(\.isOffered)) }
+    private var providers: [VPProviderInstance] { ModelCatalog.ordered(host.shell.providers.values) }
     private var driverCounts: [String: Int] { Dictionary(grouping: providers, by: \.driver).mapValues(\.count) }
     private var favorites: FavoriteModels { FavoriteModels(stored: favoritesStored) }
     private var selectedProvider: VPProviderInstance? { host.shell.providers[current.instanceID] }
@@ -117,7 +117,7 @@ struct ModelPickerPanel: View {
     }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
     private var modelProviders: [ModelPickerRows.ModelProvider] {
-        guard let provider = browsedProvider, provider.isReady else { return [] }
+        guard let provider = browsedProvider else { return [] }
         return ModelPickerRows.modelProviders(of: provider)
     }
     private var globalSearch: Bool { searching && modelProviderID.isEmpty }
@@ -134,7 +134,6 @@ struct ModelPickerPanel: View {
     private var rows: [ModelPickerRow] {
         if globalSearch { return ModelPickerRows.search(query, in: providers, agentName: VeilLabels.instance, driverName: VeilLabels.driver) }
         guard let provider = browsedProvider else { return browse == .favorites ? favorites.rows(in: providers) : [] }
-        guard provider.isReady else { return [] }
         if searching {
             return ModelPickerRows.search(query, in: [provider], modelProviderID: modelProviderID,
                                           agentName: VeilLabels.instance, driverName: VeilLabels.driver)
@@ -158,6 +157,12 @@ struct ModelPickerPanel: View {
             current = selection
         }
         .onChange(of: mode) { pendingSwitch = nil }
+        .onChange(of: providers.map(\.id)) { previous, _ in
+            guard previous.isEmpty || (browse != .favorites && browsedProvider == nil) else { return }
+            modelProviderID = ""
+            browse = defaultBrowse
+            reveal(rows.first { $0.isSelected(current) }?.id ?? rows.first?.id)
+        }
         .onChange(of: query) { reveal(rows.first?.id) }
         .onChange(of: modelProviderID) { reveal(rows.first { $0.isSelected(current) }?.id ?? rows.first?.id) }
         .onChange(of: modelProviders) {
@@ -234,10 +239,6 @@ struct ModelPickerPanel: View {
                             namespace: railSelection) {
                         AgentLogo(provider.driver, size: 16)
                             .foregroundStyle(.primary)
-                            .opacity(provider.isReady ? 1 : 0.45)
-                            .overlay(alignment: .bottomTrailing) {
-                                if !provider.isReady { Circle().fill(provider.statusTint).frame(width: 6, height: 6).offset(x: 2, y: 2) }
-                            }
                     } action: { show(.agent(provider.id)) }
                 }
             }
@@ -268,7 +269,7 @@ struct ModelPickerPanel: View {
                         .foregroundStyle(.tertiary)
                         .accessibilityLabel(Text("picker.search.clear"))
                 }
-                if !inThread, let provider = browsedProvider, provider.isReady, modelProviders.isEmpty, !globalSearch {
+                if !inThread, let provider = browsedProvider, modelProviders.isEmpty, !globalSearch {
                     refreshButton(provider)
                 }
             }
@@ -278,17 +279,24 @@ struct ModelPickerPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 10)
             .padding(.bottom, 8)
-            if let provider = browsedProvider, (inThread && provider.isReady) || !modelProviders.isEmpty {
+            if let provider = browsedProvider, inThread || !modelProviders.isEmpty {
                 providerFilter(provider)
             }
             Divider().padding(.horizontal, 10)
             if let note = switchNote { notice(note, icon: "arrow.left.arrow.right") }
-            if !searching, let provider = browsedProvider, provider.isReady, provider.models.isEmpty {
+            if !searching, let provider = browsedProvider, provider.models.isEmpty {
                 notice(String(localized: "picker.catalog.pending \(VeilLabels.instance(provider))"), icon: "clock")
             }
             Group {
-                if !searching, let provider = browsedProvider, !provider.isReady {
-                    unavailable(provider)
+                if providers.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("new.agent.none").foregroundStyle(.secondary)
+                        Button("banner.open_agents") {
+                            finish()
+                            window.go(.agents)
+                        }
+                        .controlSize(.small)
+                    }
                 } else if rows.isEmpty {
                     empty
                 } else {
@@ -298,7 +306,7 @@ struct ModelPickerPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .id(listKey)
             .transition(.opacity)
-            if let provider = browsedProvider, provider.isReady, !globalSearch, (provider.usesModelProviders || !provider.capabilities.accountLoginTargets.isEmpty) {
+            if let provider = browsedProvider, !globalSearch, (provider.usesModelProviders || !provider.capabilities.accountLoginTargets.isEmpty) {
                 Divider().padding(.horizontal, 10)
                 accountActions(provider)
             }
@@ -381,42 +389,25 @@ struct ModelPickerPanel: View {
         .accessibilityIdentifier("picker.providers")
     }
 
-    @ViewBuilder private func accountActions(_ provider: VPProviderInstance) -> some View {
-        if provider.usesModelProviders {
-            HStack(spacing: 12) {
+    private func accountActions(_ provider: VPProviderInstance) -> some View {
+        HStack(spacing: 12) {
+            if provider.usesModelProviders {
                 Button("setup.action.configure_providers") {
                     close(false)
                     window.providerSetup = .modelProviders(provider)
                 }
-                if provider.isReady {
-                    environmentButton(provider)
-                }
-            }
-            .font(.system(size: 12, weight: .medium))
-            .buttonStyle(.link)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-        } else {
-            HStack(spacing: 12) {
-                if provider.isReady {
-                    Menu(provider.accountLoginTitle) {
-                        AccountLoginButtons(provider: provider) { close(false) }
-                    }
-                    .menuStyle(.borderlessButton).fixedSize()
-                    environmentButton(provider)
-                } else if !provider.loginRegions.isEmpty {
-                    VStack(spacing: 10) {
-                        AccountLoginButtons(provider: provider) { close(false) }
-                    }
-                } else {
+            } else {
+                Menu(provider.accountLoginTitle) {
                     AccountLoginButtons(provider: provider) { close(false) }
                 }
+                .menuStyle(.borderlessButton).fixedSize()
             }
-            .font(.system(size: 12, weight: .medium))
-            .buttonStyle(.link)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
+            environmentButton(provider)
         }
+        .font(.system(size: 12, weight: .medium))
+        .buttonStyle(.link)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
     }
 
     private func environmentButton(_ provider: VPProviderInstance) -> some View {
@@ -521,56 +512,6 @@ struct ModelPickerPanel: View {
             }
         }
         .padding(24)
-    }
-
-    private func unavailable(_ provider: VPProviderInstance) -> some View {
-        VStack(spacing: 8) {
-            if provider.state == .notLoggedIn, provider.usesModelProviders {
-                Image(systemName: "person.2.badge.key").font(.system(size: 24)).foregroundStyle(VeilTheme.secondaryText)
-                Text("providers.panel.title").font(.headline)
-                Text("agents.providers.hint")
-                    .font(.callout).foregroundStyle(.secondary)
-                accountActions(provider)
-                environmentButton(provider)
-            } else if provider.state == .notLoggedIn, !provider.capabilities.accountLoginTargets.isEmpty {
-                Image(systemName: "person.crop.circle").font(.system(size: 24)).foregroundStyle(VeilTheme.secondaryText)
-                Text(provider.accountLoginTitle).font(.headline)
-                Text(provider.loginRegions.isEmpty ? "picker.account.isolated" : "picker.account.region.hint")
-                    .font(.callout).foregroundStyle(.secondary)
-                let examples = provider.capabilities.appAccountModelExamples
-                if !examples.isEmpty {
-                    Text("picker.account_models.examples \(VeilLabels.list(examples))").font(.caption).foregroundStyle(.secondary)
-                }
-                accountActions(provider)
-                environmentButton(provider)
-            } else {
-                unavailableStatus(provider)
-            }
-        }
-        .multilineTextAlignment(.center)
-        .padding(20)
-    }
-
-    @ViewBuilder private func unavailableStatus(_ provider: VPProviderInstance) -> some View {
-        if [.checking, .installing, .loggingIn].contains(provider.state) {
-            ProgressView().controlSize(.small)
-        } else {
-            Image(systemName: "exclamationmark.circle").font(.system(size: 22, weight: .light)).foregroundStyle(.secondary)
-        }
-        Text(verbatim: VeilLabels.providerState(provider)).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
-        Group {
-            if provider.hasError { Text(verbatim: ErrorText.describe(provider.error)) } else { Text("picker.unavailable.hint") }
-        }
-        .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-        Button("banner.open_agents") {
-            finish()
-            window.go(.agents)
-        }
-        .controlSize(.small)
-        .padding(.top, 4)
     }
 
     // MARK: Options
@@ -765,14 +706,16 @@ struct ModelPickerPanel: View {
 
     private var highlightedRow: ModelPickerRow? { rows.first { $0.id == highlighted } ?? rows.first }
 
+    private var defaultBrowse: Browse {
+        let available = providers
+        let preferred = available.first { $0.id == current.instanceID } ?? available.first
+        return preferred.map { .agent($0.id) } ?? .favorites
+    }
+
     private func prepare() {
         current = selection
         membersExpanded = selectedMemberID != nil
-        if providers.contains(where: { $0.id == selection.instanceID }) {
-            browse = .agent(selection.instanceID)
-        } else if let first = providers.first {
-            browse = .agent(first.id)
-        }
+        browse = defaultBrowse
         #if DEBUG
         // Screenshots: `-VeilPickerBrowse favorites|<driver>`, `-VeilPickerQuery text`.
         let defaults = UserDefaults.standard
@@ -784,7 +727,7 @@ struct ModelPickerPanel: View {
         reveal(rows.first { $0.isSelected(selection) }?.id ?? rows.first?.id)
         // Model lists are the agents' own: read them again when they are old.
         let stale = Int64(Date().addingTimeInterval(-600).timeIntervalSince1970 * 1000)
-        for provider in providers where provider.isReady && provider.checkedAtMs < stale {
+        for provider in providers where provider.checkedAtMs < stale {
             Task { await host.refreshProviders(instance: provider.id) }
         }
     }
@@ -912,7 +855,6 @@ struct ModelPickerPanel: View {
     }
 
     private func railCaption(for provider: VPProviderInstance) -> String? {
-        guard provider.isReady else { return VeilLabels.providerState(provider) }
         guard (driverCounts[provider.driver] ?? 1) > 1 else { return nil }
         if provider.hasAccount { return VeilLabels.account(provider.account) }
         if provider.isDefault { return String(localized: "agents.detail.default") }

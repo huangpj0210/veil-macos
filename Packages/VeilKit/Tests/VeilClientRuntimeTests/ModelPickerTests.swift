@@ -98,13 +98,14 @@ private let tier = VPSelectionOption.serviceTier
         #expect(ModelPickerRow(provider: replay, model: nil).isSelected(next))
     }
 
-    @Test func readyAgentsComeFirstAndTheExampleAgentLast() {
-        let claude = provider("pin_claude", driver: "claude", state: .notInstalled, models: [])
+    @Test func pickerOnlyListsRunnableAgentsWithTheExampleLast() {
+        let states: [VPProviderSetupState] = [.unsupported, .versionTooLow, .notInstalled, .notLoggedIn,
+                                             .checking, .installing, .loggingIn, .error, .unspecified]
+        let unavailable = states.enumerated().map { provider("pin_\($0.offset)", state: $0.element, models: [luna]) }
         let kiro = provider("pin_kiro", driver: "kiro", state: .cannotAutoUpdate, models: [])
-        #expect(ModelCatalog.ordered([replay, claude, kiro, codex]).map(\.driver) == ["codex", "kiro", "replay", "claude"])
-        #expect(claude.isOffered && !claude.isReady)
-        #expect(kiro.isReady)
-        #expect(!provider("pin_new", state: .unspecified, models: []).isOffered)
+        let claude = provider("pin_claude", driver: "claude", state: .updateAvailable, models: [])
+        #expect(ModelCatalog.ordered(unavailable).isEmpty)
+        #expect(ModelCatalog.ordered(unavailable + [replay, kiro, codex, claude]) == [claude, codex, kiro, replay])
     }
 
     @Test func sameDriverAccountsGroupTogetherDefaultFirstThenByName() {
