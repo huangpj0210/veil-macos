@@ -41,8 +41,10 @@ struct SessionToolScope: Sendable, Equatable {
         switch tool.name {
         case "veil_delegate_task":
             guard canDelegate else { return nil }
-            if case .chat = context { return HostToolCatalog.chatDelegation }
-            return tool
+            switch context {
+            case .chat, .memberTask: return HostToolCatalog.chatDelegation
+            default: return tool
+            }
         case "veil_member_ask":
             guard canDelegate, case .chat = context else { return nil }
         case "veil_memory_write":

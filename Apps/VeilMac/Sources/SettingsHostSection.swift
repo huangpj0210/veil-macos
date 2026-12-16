@@ -36,8 +36,8 @@ struct SettingsHostSection: View {
                 HStack(spacing: 10) {
                     hostMetadataTile(title: "settings.host.status") {
                         HStack(spacing: 6) {
-                            Circle().fill(statusColor).frame(width: 7, height: 7)
-                            Text(statusKey)
+                            Circle().fill(host.connection.statusColor).frame(width: 7, height: 7)
+                            Text(host.connection.statusKey)
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(VeilTheme.primaryText)
                                 .lineLimit(1)
@@ -308,22 +308,6 @@ struct SettingsHostSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
-    }
-
-    private var statusColor: Color {
-        switch host.connection {
-        case .connected: VeilTheme.added
-        case .connecting: VeilTheme.warning
-        case .unreachable: VeilTheme.danger
-        }
-    }
-
-    private var statusKey: LocalizedStringKey {
-        switch host.connection {
-        case .connected: "settings.host.connected"
-        case .connecting: "settings.host.connecting"
-        case .unreachable: "settings.host.unreachable"
-        }
     }
 
     private var loginStatusKey: LocalizedStringKey {

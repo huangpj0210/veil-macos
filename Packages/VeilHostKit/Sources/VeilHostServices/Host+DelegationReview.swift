@@ -56,6 +56,11 @@ extension HostContext {
                 in: parentPath, base: base, reviewed: target,
                 recoveryRef: "refs/veil/checkpoints/\(parentID.rawValue)/before-apply-\(commandID)")
             try store.setSetting(Self.reviewKey(id), target)
+            if let taskID = current.taskID {
+                _ = try? await processor.submit(.task(.recordIntegration(
+                    taskID: taskID, integration: .applied, prURL: nil, prNumber: nil
+                )), origin: .system)
+            }
             return .with { $0.recoveryCheckpoint = backup }
         } catch let error as GitError {
             if ["apply", "conflict"].contains(error.step) { throw DomainError(VPErrorCode.workspaceFileConflict) }

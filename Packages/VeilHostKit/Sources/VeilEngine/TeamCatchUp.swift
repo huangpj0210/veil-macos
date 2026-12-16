@@ -27,16 +27,30 @@ public enum TeamCatchUp {
             let note = item.status == .interrupted ? " (interrupted)" : ""
             return "Agent (\(name ?? Handoff.neutralizeDelimiters(fallback)))\(note): " + body(entry.text)
         case .notice:
-            guard let notice = item.notice, let thread = notice.args["thread"].map(Handoff.neutralizeDelimiters) else { return nil }
+            guard let notice = item.notice else { return nil }
+            let thread = notice.args["thread"].map(Handoff.neutralizeDelimiters)
             let other = notice.args["member"].map(Handoff.neutralizeDelimiters) ?? "another member"
             switch notice.code {
             case "role.returned":
+                guard let thread else { return nil }
                 return "Team: a task handed out by \(name ?? other) came back to them (thread \(thread))."
             case "member.answered":
+                guard let thread else { return nil }
                 let from = notice.args["from"].map(Handoff.neutralizeDelimiters) ?? "Another member"
                 return "Team: \(from) answered a question \(name ?? other) had asked (thread \(thread))."
             case "member.exchange":
+                guard let thread else { return nil }
                 return "Team: \(name ?? "A member") asked \(other) a question (thread \(thread))."
+            case "task.created":
+                let taskID = notice.args["task"].map(Handoff.neutralizeDelimiters) ?? ""
+                let title = notice.args["title"].map(Handoff.neutralizeDelimiters) ?? ""
+                let owner = notice.args["member"].map(Handoff.neutralizeDelimiters)
+                let ownerSuffix = owner.map { " assigned to \($0)" } ?? ""
+                return "Team: task \"\(title)\" (\(taskID))\(ownerSuffix) was created from this chat."
+            case "task.delivered":
+                let taskID = notice.args["task"].map(Handoff.neutralizeDelimiters) ?? ""
+                let title = notice.args["title"].map(Handoff.neutralizeDelimiters) ?? ""
+                return "Team: task \"\(title)\" (\(taskID)) delivered a result awaiting human review."
             default:
                 return nil
             }

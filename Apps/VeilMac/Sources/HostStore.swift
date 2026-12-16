@@ -27,9 +27,12 @@ final class HostStore {
     private(set) var notificationStatus: UNAuthorizationStatus = .notDetermined
     var presentedError: VPVeilError?
     var pendingLifecycleUndo: UndoableLifecycleChange?
+    var pendingTaskAcceptUndo: UndoableTaskAccept?
     var lifecycleRevision = 0
+    var taskRevision = 0
     var droppedURLsByThread: [String: [URL]] = [:]
     @ObservationIgnored private var undoDismissTask: Task<Void, Never>?
+    @ObservationIgnored var taskAcceptUndoTask: Task<Void, Never>?
     /// Opens a main window when none is open; registered by an always-present view.
     @ObservationIgnored var openMainWindow: (() -> Void)?
     @ObservationIgnored let notifier = AttentionNotifier()
@@ -140,12 +143,24 @@ final class HostStore {
         let hasWindow = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
         if !hasWindow { openMainWindow?() }
         guard !thread.isEmpty else { return }
-            Task {
-                // A window opened just now needs a moment before it can navigate.
-                if !hasWindow { try? await Task.sleep(for: .milliseconds(400)) }
-                NotificationCenter.default.post(name: .veilOpenThread, object: thread)
-            }
+        Task {
+            // A window opened just now needs a moment before it can navigate.
+            if !hasWindow { try? await Task.sleep(for: .milliseconds(400)) }
+            NotificationCenter.default.post(name: .veilOpenThread, object: thread)
         }
+    }
+
+    /// Brings the app forward and opens TaskDetailView for a task (MAC-32 notification clicks).
+    func show(task taskID: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let hasWindow = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+        if !hasWindow { openMainWindow?() }
+        guard !taskID.isEmpty else { return }
+        Task {
+            if !hasWindow { try? await Task.sleep(for: .milliseconds(400)) }
+            NotificationCenter.default.post(name: .veilOpenTask, object: taskID)
+        }
+    }
 
         /// Brings the app forward on the Scheduled Tasks page (e.g. from Settings > Notifications).
         func showScheduledTasks() {
@@ -164,6 +179,19 @@ final class HostStore {
         backoffTask = nil
         wakeUp?.resume()
         wakeUp = nil
+    }
+
+    /// Confirms archiving an incompatible host database so `veild` can start fresh (HOST-08).
+    func archiveIncompatibleDatabase() async throws -> String {
+        let transport = try UnixSocketConnector.connect(path: socketPath)
+        let maintenance = VPClient(transport: transport)
+        defer { maintenance.close() }
+        _ = try await maintenance.handshake(kind: .macApp, appVersion: appVersion)
+        let response: VPHostDatabaseArchiveResponse = try await maintenance.call(.hostDatabaseArchive)
+        connectionError = nil
+        connection = .connecting
+        retryNow()
+        return response.archivedPath
     }
 
     private func run() async {

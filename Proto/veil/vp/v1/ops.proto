@@ -10,10 +10,16 @@ package veil.vp.v1;
 import "veil/vp/v1/frame.proto";
 import "veil/vp/v1/model.proto";
 import "veil/vp/v1/surface.proto";
+import "veil/vp/v1/task.proto";
 
 option swift_prefix = "VP";
 
 message Empty {}
+
+// host.database.archive: archives an incompatible database on user confirmation (HOST-08).
+message HostDatabaseArchiveResponse {
+  string archived_path = 1;
+}
 
 // host.info
 message HostInfo {
@@ -95,6 +101,7 @@ message ShellSnapshot {
   repeated ProviderInstance providers = 3;
   Counts counts = 4;
   SetupState setup = 5;
+  repeated TaskSummary tasks = 6;
 }
 
 message ShellDelta {
@@ -108,6 +115,10 @@ message ShellDelta {
   SetupState setup = 6;
   repeated string removed_provider_ids = 7;
   repeated string removed_project_ids = 8;
+  // Active tasks to insert or replace, emitted in the same frame as thread updates.
+  repeated TaskSummary tasks = 9;
+  // Tasks that left the active set (done, cancelled, archived).
+  repeated string inactive_task_ids = 10;
 }
 
 message ShellUpdate {
@@ -265,6 +276,12 @@ message ThreadDraftResponse {
   uint64 revision = 1;
   ThreadDraft draft = 2;
   bool conflict = 3;
+}
+
+// thread.rename (VP-04, THR-18)
+message ThreadRenameRequest {
+  string thread_id = 1;
+  string title = 2;
 }
 
 // thread.setLifecycle
@@ -1090,15 +1107,15 @@ message ShareAnswerResponse {
   ShareCard share = 1;
 }
 
-// task.list / task.create / task.update / task.slots: Task DAG with claims & slots.
-message TaskListRequest {
+// work.list / work.create / work.update / work.slots: Agent collaboration workboard (DAG with claims & slots).
+message WorkListRequest {
   string parent_id = 1;
   string project_id = 2;
   bool ready_only = 3;
   bool include_finished = 4;
 }
 
-message TaskItem {
+message WorkItem {
   string id = 1;
   string project_id = 2;
   string parent_id = 3;
@@ -1117,11 +1134,11 @@ message TaskItem {
   int64 updated_at_ms = 16;
 }
 
-message TaskListResponse {
-  repeated TaskItem tasks = 1;
+message WorkListResponse {
+  repeated WorkItem items = 1;
 }
 
-message TaskCreateRequest {
+message WorkCreateRequest {
   string title = 1;
   string body = 2;
   string parent_id = 3;
@@ -1131,8 +1148,8 @@ message TaskCreateRequest {
   repeated string labels = 7;
 }
 
-message TaskUpdateRequest {
-  string task_id = 1;
+message WorkUpdateRequest {
+  string work_id = 1;
   string actor = 2;
   string status = 3;
   optional bool claim = 4;
@@ -1148,11 +1165,11 @@ message TaskUpdateRequest {
   string link_commit = 14;
 }
 
-message TaskItemResponse {
-  TaskItem task = 1;
+message WorkItemResponse {
+  WorkItem item = 1;
 }
 
-message TaskSlotsRequest {
+message WorkSlotsRequest {
   string lane_id = 1;
   uint32 limit = 2;
   string driver = 3;
@@ -1161,11 +1178,11 @@ message TaskSlotsRequest {
   bool preview = 6;
 }
 
-message TaskSlotsResponse {
+message WorkSlotsResponse {
   string lane_id = 1;
   uint32 limit = 2;
   uint32 active_count = 3;
-  repeated TaskItem ready_to_start = 4;
+  repeated WorkItem ready_to_start = 4;
 }
 
 // secret.list / secret.put / secret.delete: named secrets for one-shot approved execution.

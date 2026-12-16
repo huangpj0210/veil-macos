@@ -5,30 +5,6 @@ import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
-struct ThreadPage: View {
-    @Environment(HostStore.self) private var host
-    let store: ThreadStore
-    let columns: WorkspaceColumns
-    /// The team's record of this thread when it is a team chat (MA-50).
-    var chat: VPTeamChat? = nil
-    /// Opens a task's thread beside the chat (MA-53).
-    var openTask: ((String) -> Void)? = nil
-
-    var body: some View {
-        let thread = store.thread ?? host.shell.threads[store.threadID]
-        ThreadPageContent(
-            store: store,
-            columns: columns,
-            thread: thread,
-            provider: thread.flatMap { host.shell.providers[$0.selection.instanceID] },
-            project: thread.flatMap { host.shell.projects[$0.projectID] },
-            chat: chat.flatMap { ThreadChatConfig(chat: $0, team: host.team.model, turnMemberIDs: Array(Set(store.turns.values.compactMap(\.memberID)))) },
-            openTask: openTask
-        )
-        .equatable()
-    }
-}
-
 struct ThreadPageContent: View, Equatable {
     @Environment(HostStore.self) var host
     @Environment(WindowModel.self) var window
@@ -44,6 +20,7 @@ struct ThreadPageContent: View, Equatable {
     /// The chats page opens a task's thread beside the chat (MA-53).
     var openTask: ((String) -> Void)? = nil
     @State private var orchestration: VPOrchestratorState?
+    @State private var missingWorkspacePath: String?
     @State var viewport = ConversationViewport()
     @State var showsScrollToBottom = false
     @State var scrollToBottomToken = 0
@@ -63,6 +40,7 @@ struct ThreadPageContent: View, Equatable {
     @State var postRollbackAction: PostRollbackAction?
     @State private var focusDiffPath: String?
     @State private var focusDiffTurnID: String?
+    @State private var chatTerminalTasksByMessage: [String: [VPTaskSummary]] = [:]
     @AppStorage(TimelineToolDensity.storageKey) private var toolDensityRaw = TimelineToolDensity.standard.rawValue
 
     enum PostRollbackAction {
@@ -141,6 +119,11 @@ struct ThreadPageContent: View, Equatable {
     }
     /// Finished file edits, commands, and tool calls so far; the review refreshes when this changes.
     private var settledEdits: Int { store.timeline.settledWorkCount }
+    private var chatTerminalTasksLoadKey: String {
+        guard let chatID = chat?.chatID else { return "" }
+        let ids = host.shell.tasks(forChat: chatID).map(\.id).sorted().joined(separator: ",")
+        return "\(chatID)|\(host.taskRevision)|\(host.isConnected)|\(ids)"
+    }
 
     var body: some View {
         @Bindable var window = window
@@ -164,14 +147,17 @@ struct ThreadPageContent: View, Equatable {
                     if chat == nil {
                         TopBar {
                             HStack(spacing: 7) {
-                                Image(systemName: thread?.projectID.isEmpty == false ? "folder" : "bubble.left")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(VeilTheme.secondaryText)
+                                if let thread {
+                                    ThreadWorkspaceButton(thread: thread, project: project, missingPath: $missingWorkspacePath).id(thread.id)
+                                }
                                 Text(verbatim: thread.map(VeilLabels.title) ?? "")
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(VeilTheme.primaryText)
                                     .lineLimit(1)
                                     .help(Text(verbatim: thread.map(VeilLabels.title) ?? ""))
+                                    .onTapGesture(count: 2) {
+                                        if let thread { window.renamingThread = .init(thread: thread) }
+                                    }
                                 if let thread, thread.status.isActive || thread.status.needsAttention {
                                     Text(verbatim: VeilLabels.status(thread.status))
                                         .font(.system(size: 12))
@@ -211,6 +197,9 @@ struct ThreadPageContent: View, Equatable {
                                 }
                             }
                         }
+                        TaskThreadBar(thread: thread, onOpenChanges: {
+                            window.setRightPane(.tools, for: store.threadID)
+                        })
                         ScheduledTaskThreadBar(threadID: store.threadID)
                     }
 
@@ -257,7 +246,7 @@ struct ThreadPageContent: View, Equatable {
                     }
                     .overlay(alignment: .topTrailing) {
                         if threadRightPane == .overview, chat == nil, let thread {
-                            RightPanel(thread: thread, items: store.timeline.sources, project: project)
+                            RightPanel(thread: thread, items: store.timeline.sources, project: project, missingPath: missingWorkspacePath)
                                 .frame(width: VeilTheme.Metrics.panelWidth)
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
                         }
@@ -280,6 +269,8 @@ struct ThreadPageContent: View, Equatable {
                     focusFilePath: $focusDiffPath,
                     focusTurnID: $focusDiffTurnID
                 )
+                // Give each thread a fresh store before child viewers start watching.
+                .id(thread.id)
                 .frame(width: hidesConversation ? nil : columns.inspectorWidth)
                 .frame(maxWidth: hidesConversation ? .infinity : nil, maxHeight: .infinity)
                 .overlay(alignment: .leading) {
@@ -296,6 +287,7 @@ struct ThreadPageContent: View, Equatable {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+        .environment(\.chatTerminalTasksByMessage, chatTerminalTasksByMessage)
         .onAppear {
             window.focusComposer()
             host.threadAppeared(store.threadID)
@@ -322,9 +314,21 @@ struct ThreadPageContent: View, Equatable {
         .onChange(of: store.browserSpace) { _, space in
             applyBrowserPresentation(space)
         }
+        .onChange(of: chat?.chatID) { _, _ in chatTerminalTasksByMessage = [:] }
+        .task(id: chatTerminalTasksLoadKey) { await loadChatTerminalTasks() }
         .sheet(isPresented: Binding(get: { rollbackTargetTurnID != nil }, set: { if !$0 { rollbackTargetTurnID = nil; postRollbackAction = nil } })) {
             rollbackSheet
         }
+    }
+
+    private func loadChatTerminalTasks() async {
+        guard let chatID = chat?.chatID, host.isConnected else { return }
+        let resp = await host.listTasks(VPTaskListRequest.with { $0.onlyTerminal = true; $0.limit = 200 })
+        guard !Task.isCancelled, let resp else { return }
+        let grouped = Dictionary(grouping: resp.tasks.filter {
+            TeamPlan.matchesChat($0, chatID: chatID) && $0.hasSource && !$0.source.messageItemID.isEmpty
+        }) { $0.source.messageItemID }
+        if chatTerminalTasksByMessage != grouped { chatTerminalTasksByMessage = grouped }
     }
 
     private func applyBrowserPresentation(_ space: VPBrowserSpace?) {
@@ -547,6 +551,17 @@ struct ThreadPageContent: View, Equatable {
                             }
                             .equatable()
                             .id(fold.id)
+                            if !expandedTurns.contains(fold.turnID) {
+                                ForEach(store.timeline.foldedActivityRows[fold.anchorRowID] ?? [], id: \.id) { row in
+                                    if case let .activity(group) = row.unobservedValue {
+                                        OperationCards(items: group.items)
+                                        WorkResultCards(items: group.items, openFileDiff: isGit ? { openFileDiff($0) } : nil, openLog: {
+                                            expandedTurns.insert(fold.turnID)
+                                            if !isActivityExpanded(row.id) { toggleActivityExpanded(row.id) }
+                                        })
+                                    }
+                                }
+                            }
                         }
                         if let task = chat == nil ? nil : returnedTask(row) {
                             // A task came back, a member was asked, a note was written (MA-53 … MA-55).
@@ -744,6 +759,7 @@ struct ThreadPageContent: View, Equatable {
                         onClose: {
                             detachFindObserver()
                             find.close()
+                            window.focusComposer()
                         }
                     )
                     .padding(.top, 10)
@@ -762,6 +778,7 @@ struct ThreadPageContent: View, Equatable {
                 }
             }
             .overlay(alignment: .bottom) { bottomOverlays(proxy: proxy, reduceMotion: reduceMotion) }
+            .modifier(PendingItemScrollModifier(store: store, viewport: viewport, proxy: proxy, reduceMotion: reduceMotion))
         }
     }
 
@@ -860,6 +877,14 @@ struct ThreadPageContent: View, Equatable {
                             .padding(.bottom, 10)
                             .onGeometryChange(for: CGFloat.self) { ($0.size.height * 2).rounded() / 2 } action: { dockedPlanHeight = $0 }
                     }
+                    TaskComposerBanner(thread: thread) {
+                        guard !thread.taskID.isEmpty else { return }
+                        Task {
+                            if await host.reopenTask(id: thread.taskID) != nil {
+                                send()
+                            }
+                        }
+                    }
                     ComposerCard(draft: $draft.text, attachments: $draft.attachments, threadRefs: $draft.threadRefs, roleID: $draft.roleID, roles: chat == nil ? OrchestrationRecommendations.selectable(orchestration) : [], route: $draft.route, reviewComments: $draft.reviewComments,
                                  browserPageRefs: $draft.browserPageRefs, browserAnnotations: $draft.browserAnnotations,
                                  workspace: thread.workspacePath.isEmpty ? nil : thread.workspacePath, fileThreadID: thread.id, projectID: thread.projectID.isEmpty ? nil : thread.projectID,
@@ -885,6 +910,9 @@ struct ThreadPageContent: View, Equatable {
                         }
                         if thread.hasContextUsage {
                             ContextUsageButton(usage: thread.contextUsage, showsTitle: chat != nil && !showsScrollToBottom)
+                        }
+                        if let chat {
+                            ChatDispatchTaskButton(chat: chat, draft: draft, enabled: canStartMessage)
                         }
                     }
                         .opacity(activeQuestionOpen ? 0.65 : 1)
@@ -970,29 +998,5 @@ struct ThreadPageContent: View, Equatable {
             ModelPickerSwitchDiff.modeChange(from: thread.selection.instanceID, to: $0, mode: thread.runtimeMode, inThread: true)
         }
         Task { await host.setSelection(thread: thread.id, selection: selection, runtimeMode: runtimeMode) }
-    }
-}
-
-private struct ChatReadMarker: ViewModifier {
-    let chatID: String?
-    let store: ThreadStore
-    @Environment(HostStore.self) private var host
-    @Environment(\.controlActiveState) private var focus
-    @State private var atBottom = false
-
-    private var completion: Int64? {
-        guard let chatID, let thread = store.thread, thread.id == chatID else { return nil }
-        return TeamPlan.seenCompletion(thread, atBottom: atBottom, focused: focus == .key,
-                                       live: host.isConnected && store.snapshotGeneration > 0)
-    }
-
-    func body(content: Content) -> some View {
-        content.onGeometryChange(for: Bool.self) { geo in
-            guard chatID != nil, let visible = geo.bounds(of: .scrollView) else { return false }
-            return visible.height > 0 && visible.maxY >= geo.size.height - 2
-        } action: { atBottom = $0 }
-        .onChange(of: completion, initial: true) { _, value in
-            if let chatID, let value { TeamSeen.shared.markSeen(chatID, through: value) }
-        }
     }
 }

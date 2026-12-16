@@ -31,19 +31,6 @@ final class ThreadBrowserStore {
         openingCount = max(0, openingCount - 1)
     }
 
-    func reset() {
-        if space != VPBrowserSpace() { space = VPBrowserSpace() }
-        if !available { available = true }
-        if !pendingOpenSurfaces.isEmpty { pendingOpenSurfaces.removeAll() }
-        if !pendingOpenURLs.isEmpty { pendingOpenURLs.removeAll() }
-        if !pendingOpenIncognito.isEmpty { pendingOpenIncognito.removeAll() }
-        if !closingSurfaces.isEmpty { closingSurfaces.removeAll() }
-        if focusAddressSurfaceID != nil { focusAddressSurfaceID = nil }
-        openingCount = 0
-        prewarmRequested = false
-        sessions.stopAll()
-    }
-
     func page(for surfaceID: String) -> VPBrowserPage? {
         space.pages.first { $0.surfaceID == surfaceID }
     }
@@ -717,7 +704,7 @@ struct BrowserPanel: View {
                 showEdgeGlow: showEdgeGlow,
                 showAgentCursor: showAgentCursor
             )
-                .id(surfaceID)
+                .id(ObjectIdentifier(session))
                 .overlay {
                     if current == nil && browser.pendingOpenSurfaces.contains(surfaceID) && session.displayRect == .zero {
                         ProgressView()

@@ -327,7 +327,7 @@ struct BuiltinMCPTests {
         #expect(responses[0]["result"]?["capabilities"]?["resources"] == nil)
         let listedNames = (responses[1]["result"]?["tools"]?.array ?? []).compactMap { $0["name"]?.string }
         #expect(!listedNames.contains(where: { $0.hasPrefix("veil_browser_") || $0.hasPrefix("veil_schedule_") }))
-        #expect(listedNames.contains("veil_task_list"))
+        #expect(listedNames.contains("veil_work_list"))
         #expect(responses[2]["error"]?["code"]?.int == -32602)
 
         // Removing instance and project cleans up policy references and prunes default-equivalent rows.

@@ -20,7 +20,7 @@ struct SubagentsPanel: View {
 
     var body: some View {
         if children.isEmpty && nativeChildren.isEmpty {
-            InspectorMessage(icon: "person.2", title: "inspector.subagents.empty.title", message: "inspector.subagents.empty.message")
+            InspectorMessage(icon: Inspector.subagents.icon, title: "inspector.subagents.empty.title", message: "inspector.subagents.empty.message")
         } else {
             VStack(spacing: 0) {
                 Picker("subagents.timeline.layout", selection: $showTimeline) {

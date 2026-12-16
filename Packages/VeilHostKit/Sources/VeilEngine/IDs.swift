@@ -41,6 +41,10 @@ public enum CommandIDKind: IDKind { public static let prefix = "cmd" }
 public enum EffectIDKind: IDKind { public static let prefix = "eff" }
 public enum InstanceIDKind: IDKind { public static let prefix = "pin" }
 public enum SessionIDKind: IDKind { public static let prefix = "ses" }
+public enum TaskIDKind: IDKind { public static let prefix = "tsk" }
+public enum TaskRoundIDKind: IDKind { public static let prefix = "trd" }
+public enum TaskDeliveryIDKind: IDKind { public static let prefix = "tdl" }
+public enum TaskReviewIDKind: IDKind { public static let prefix = "trv" }
 
 public typealias ProjectID = EntityID<ProjectIDKind>
 public typealias ThreadID = EntityID<ThreadIDKind>
@@ -51,6 +55,10 @@ public typealias CommandID = EntityID<CommandIDKind>
 public typealias EffectID = EntityID<EffectIDKind>
 public typealias InstanceID = EntityID<InstanceIDKind>
 public typealias SessionID = EntityID<SessionIDKind>
+public typealias TaskID = EntityID<TaskIDKind>
+public typealias TaskRoundID = EntityID<TaskRoundIDKind>
+public typealias TaskDeliveryID = EntityID<TaskDeliveryIDKind>
+public typealias TaskReviewID = EntityID<TaskReviewIDKind>
 
 /// Mints ids deterministically from a command, so `decide` stays a pure
 /// function: the same envelope always yields the same ids.

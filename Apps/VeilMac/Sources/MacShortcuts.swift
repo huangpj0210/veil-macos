@@ -4,6 +4,7 @@ import VeilUI
 enum MacShortcut {
     static let key = "veil.menu.shortcuts"
     static let defaults = [
+        "home": "⇧⌘H",
         "new_thread": "⌘N", "new_window": "⇧⌘N", "title": "⌘K", "find": "⌘F",
         "toggle_sidebar": "⌃⌘S", "toggle_panel": "⌥⌘I", "toggle_terminal": "⌃\u{60}",
         "board": "⇧⌘B", "scheduled": "⇧⌘T", "toggle_split": "⌘\\"
@@ -13,8 +14,13 @@ enum MacShortcut {
         (try? JSONDecoder().decode([String: String].self, from: Data(encoded.utf8))) ?? [:]
     }
 
+    static func label(_ id: String, encoded: String) -> String {
+        settings(encoded)[id] ?? defaults[id] ?? ""
+    }
+
     static func value(_ id: String, encoded: String) -> KeyboardShortcut? {
-        guard let choice = settings(encoded)[id] ?? defaults[id], let key = choice.lowercased().last else { return nil }
+        let choice = label(id, encoded: encoded)
+        guard let key = choice.lowercased().last else { return nil }
         var flags = EventModifiers()
         if choice.contains("⌃") { flags.insert(.control) }
         if choice.contains("⌥") { flags.insert(.option) }

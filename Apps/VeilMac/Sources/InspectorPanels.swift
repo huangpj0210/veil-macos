@@ -22,7 +22,7 @@ extension Inspector {
         case .changes: "plus.forwardslash.minus"
         case .files: "folder"
         case .browser: "globe"
-        case .subagents: "person.2"
+        case .subagents: "person.badge.gearshape"
         case .terminal: "terminal"
         case .devices: "iphone"
         case .pipelines: "arrow.triangle.branch"
@@ -110,7 +110,6 @@ struct InspectorPanel: View {
         }
         .background(VeilTheme.background)
         .task(id: thread.id) {
-            browser.reset()
             terminal.reset()
             if let browserSpace {
                 browser.applySpace(browserSpace, client: host.surfaceClient)

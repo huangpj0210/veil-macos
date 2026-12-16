@@ -5,6 +5,31 @@ import VeilProtocol
 /// (requirements §5.1, §5.2): what a notification may offer and which
 /// sidebar changes are news. Pure functions; presentation lives in the apps.
 public enum AttentionRules {
+    /// The presenter owns an actionable request. A delegated child can show the
+    /// same waiting status while its parent (sometimes a chat) owns the decision.
+    public static func needsYou(_ thread: VPThreadSummary) -> Bool {
+        guard thread.lifecycle == .active else { return false }
+        if thread.pendingRequests > 0 { return true }
+        guard !thread.weakAttention else { return false }
+        switch thread.status {
+        case .waitingApproval, .waitingAnswer, .waitingGate, .waitingHandback,
+             .failed, .limited, .cannotRun, .interrupted: return true
+        default: return false
+        }
+    }
+
+    static func waitingSince(_ thread: VPThreadSummary, task: VPTaskSummary?) -> Int64 {
+        if let task, task.blockedSinceMs > 0 { return task.blockedSinceMs }
+        return thread.updatedAtMs > 0 ? thread.updatedAtMs : thread.createdAtMs
+    }
+
+    /// A presenter can also have requests forwarded from other tasks. Only
+    /// the blocker named by this task can be shown or answered from its card.
+    public static func blocker(for task: VPTaskSummary, among openRequests: [VPRuntimeRequest]) -> VPRuntimeRequest? {
+        guard task.stage == .needsYou, !task.blockingRequestID.isEmpty else { return nil }
+        return openRequests.first { $0.id == task.blockingRequestID }
+    }
+
     public enum QuickAction: Equatable, Sendable {
         /// Approve, decline, or decline with a note.
         case approve
@@ -68,11 +93,64 @@ public enum AttentionRules {
     }
 
     /// Threads whose turn finished between two sidebar states.
+    /// RT-10: Task-bound threads are excluded here because tasks emit dedicated
+    /// delivery/failure notifications instead of duplicate turn-finished alerts.
     public static func finishedTurns(from old: ShellModel, to new: ShellModel) -> [VPThreadSummary] {
         new.threads.values.filter { thread in
-            guard let before = old.threads[thread.id], !waitingOnParent(thread) else { return false }
+            guard thread.taskID.isEmpty, let before = old.threads[thread.id], !waitingOnParent(thread) else { return false }
             return thread.turnCompletedAtMs > 0 && thread.turnCompletedAtMs != before.turnCompletedAtMs
         }
         .sorted { $0.id < $1.id }
+    }
+
+    /// RT-10 / MAC-32: Result-class notifications emitted for task deliveries and failures.
+    public struct TaskAlert: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable {
+            case delivered(deliveryID: String)
+            case failed
+        }
+
+        public var kind: Kind
+        public var task: VPTaskSummary
+
+        public init(kind: Kind, task: VPTaskSummary) {
+            self.kind = kind
+            self.task = task
+        }
+    }
+
+    private static let failureSubstates: Set<VPTaskSubstate> = [.failed, .cannotRun, .limited, .interrupted]
+
+    /// Computes newly delivered or newly failed tasks between two shell states.
+    /// Deduplicates deliveries strictly by `deliveryID` so each delivery triggers at most one notification.
+    /// On the first snapshot (`!old.hasSnapshot`), existing deliveries are recorded without alerting.
+    public static func taskAlerts(
+        from old: ShellModel,
+        to new: ShellModel,
+        notifiedDeliveryIDs: inout Set<String>
+    ) -> [TaskAlert] {
+        if !old.hasSnapshot {
+            for task in new.tasks.values where task.hasCurrentDelivery && !task.currentDelivery.id.isEmpty {
+                notifiedDeliveryIDs.insert(task.currentDelivery.id)
+            }
+            return []
+        }
+
+        var alerts: [TaskAlert] = []
+        for task in new.tasks.values.sorted(by: { $0.id < $1.id }) where !task.archived {
+            let previous = old.tasks[task.id]
+            if task.stage == .awaitingReview, task.hasCurrentDelivery {
+                let deliveryID = task.currentDelivery.id
+                if !deliveryID.isEmpty && notifiedDeliveryIDs.insert(deliveryID).inserted {
+                    alerts.append(TaskAlert(kind: .delivered(deliveryID: deliveryID), task: task))
+                }
+            } else if task.stage == .needsYou, failureSubstates.contains(task.substate) {
+                let alreadyAlerted = previous?.stage == .needsYou && previous?.substate == task.substate
+                if !alreadyAlerted {
+                    alerts.append(TaskAlert(kind: .failed, task: task))
+                }
+            }
+        }
+        return alerts
     }
 }

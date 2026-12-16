@@ -48,7 +48,7 @@ public enum WaitStartResult: Sendable, Equatable {
 }
 
 /// Zero-token async wait manager (`veil_wait_*`): runs slow shell commands,
-/// reply watchers, or TaskBoard watchers detached while the agent sleeps,
+/// reply watchers, or WorkBoard watchers detached while the agent sleeps,
 /// waking the owning thread once the condition settles.
 actor WaitManager {
     private struct ActiveJob {
@@ -61,7 +61,7 @@ actor WaitManager {
     }
 
     private let processor: CommandProcessor
-    private let taskBoard: TaskBoard
+    private let workBoard: WorkBoard
     private let observer: any ProcessObserver
     private let armingWindow: Duration
     private let wakeThread: @Sendable (ThreadID, String, CommandID) async throws -> Void
@@ -73,11 +73,11 @@ actor WaitManager {
     private var recovered = false
     private var stopped = false
 
-    init(processor: CommandProcessor, taskBoard: TaskBoard, observer: any ProcessObserver,
+    init(processor: CommandProcessor, workBoard: WorkBoard, observer: any ProcessObserver,
          armingWindow: Duration = .seconds(8), persistencePath: String? = nil,
          wakeThread: @escaping @Sendable (ThreadID, String, CommandID) async throws -> Void) {
         self.processor = processor
-        self.taskBoard = taskBoard
+        self.workBoard = workBoard
         self.observer = observer
         self.armingWindow = armingWindow
         self.persistencePath = persistencePath
@@ -454,8 +454,8 @@ actor WaitManager {
 
     func startTask(threadID: ThreadID, taskID: String, timeout: Duration = .seconds(1800), label: String = "") async throws -> WaitJobRecord {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
-        guard let initial = try await taskBoard.get(id: taskID) else {
-            throw DomainError("task.not_found", ["task": taskID])
+        guard let initial = try await workBoard.get(id: taskID) else {
+            throw DomainError(VPErrorCode.workNotFound, ["work": taskID])
         }
         let jobID = "wtj_\(UUID().uuidString.prefix(12))"
         let now = Date()
@@ -477,28 +477,28 @@ actor WaitManager {
             return record
         }
 
-        let listenerID = await taskBoard.addListener { [weak self] event in
-            guard event.task.id == taskID else { return }
-            let claimReleased = event.previousClaimHolder != nil && event.task.claimHolder == nil && !event.task.status.isTerminal
-            if event.task.status == .done || event.task.status == .blocked || event.task.status == .canceled || claimReleased {
-                let summary = "task=\(taskID) status=\(event.task.status.rawValue) claim=\(event.task.claimHolder ?? "none")"
+        let listenerID = await workBoard.addListener { [weak self] event in
+            guard event.item.id == taskID else { return }
+            let claimReleased = event.previousClaimHolder != nil && event.item.claimHolder == nil && !event.item.status.isTerminal
+            if event.item.status == .done || event.item.status == .blocked || event.item.status == .canceled || claimReleased {
+                let summary = "task=\(taskID) status=\(event.item.status.rawValue) claim=\(event.item.claimHolder ?? "none")"
                 await self?.completeWatcher(jobID: jobID, state: .completed, summary: summary)
             }
         }
         guard !stopped, !Task.isCancelled else {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             throw DomainError(stopped ? VPErrorCode.hostShuttingDown : VPErrorCode.turnInterruptedByUser)
         }
         if jobs[jobID]?.record.state == .completed {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             return jobs[jobID]?.record ?? record
         }
         guard jobs[jobID]?.record.state == .running else {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             throw DomainError(VPErrorCode.turnInterruptedByUser)
         }
         jobs[jobID]?.listenerID = listenerID
-        if let latest = try? await taskBoard.get(id: taskID) {
+        if let latest = try? await workBoard.get(id: taskID) {
             let claimReleased = initial.claimHolder != nil && latest.claimHolder == nil && !latest.status.isTerminal
             if latest.status == .done || latest.status == .blocked || latest.status == .canceled || claimReleased {
                 let summary = "task=\(taskID) status=\(latest.status.rawValue) claim=\(latest.claimHolder ?? "none")"
@@ -518,8 +518,8 @@ actor WaitManager {
     func startBoard(threadID: ThreadID, laneID: String, doneCount: Int = 1, timeout: Duration = .seconds(1800),
                     label: String = "") async throws -> WaitJobRecord {
         guard !stopped else { throw DomainError(VPErrorCode.hostShuttingDown) }
-        guard try await taskBoard.get(id: laneID) != nil else {
-            throw DomainError("task.not_found", ["task": laneID])
+        guard try await workBoard.get(id: laneID) != nil else {
+            throw DomainError(VPErrorCode.workNotFound, ["work": laneID])
         }
         let targetDone = max(1, doneCount)
         let jobID = "wtj_\(UUID().uuidString.prefix(12))"
@@ -536,34 +536,34 @@ actor WaitManager {
         jobs[jobID] = ActiveJob(record: record)
         persistJobs()
 
-        let baselineDone = (try? await taskBoard.list(parentID: laneID, includeFinished: true).filter { $0.status == .done }.count) ?? 0
-        let listenerID = await taskBoard.addListener { [weak self] event in
-            guard event.task.parentID == laneID else { return }
-            if event.task.status == .blocked {
-                await self?.completeWatcher(jobID: jobID, state: .completed, summary: "lane=\(laneID) blocked=\(event.task.id)")
+        let baselineDone = (try? await workBoard.list(parentID: laneID, includeFinished: true).filter { $0.status == .done }.count) ?? 0
+        let listenerID = await workBoard.addListener { [weak self] event in
+            guard event.item.parentID == laneID else { return }
+            if event.item.status == .blocked {
+                await self?.completeWatcher(jobID: jobID, state: .completed, summary: "lane=\(laneID) blocked=\(event.item.id)")
                 return
             }
-            if event.task.status == .done {
-                let currentDone = (try? await self?.taskBoard.list(parentID: laneID, includeFinished: true).filter { $0.status == .done }.count) ?? 0
+            if event.item.status == .done {
+                let currentDone = (try? await self?.workBoard.list(parentID: laneID, includeFinished: true).filter { $0.status == .done }.count) ?? 0
                 if currentDone - baselineDone >= targetDone {
                     await self?.completeWatcher(jobID: jobID, state: .completed, summary: "lane=\(laneID) newly_done=\(currentDone - baselineDone)")
                 }
             }
         }
         guard !stopped, !Task.isCancelled else {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             throw DomainError(stopped ? VPErrorCode.hostShuttingDown : VPErrorCode.turnInterruptedByUser)
         }
         if jobs[jobID]?.record.state == .completed {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             return jobs[jobID]?.record ?? record
         }
         guard jobs[jobID]?.record.state == .running else {
-            await taskBoard.removeListener(listenerID)
+            await workBoard.removeListener(listenerID)
             throw DomainError(VPErrorCode.turnInterruptedByUser)
         }
         jobs[jobID]?.listenerID = listenerID
-        if let children = try? await taskBoard.list(parentID: laneID, includeFinished: true) {
+        if let children = try? await workBoard.list(parentID: laneID, includeFinished: true) {
             if let blockedChild = children.first(where: { $0.status == .blocked }) {
                 await completeWatcher(jobID: jobID, state: .completed, summary: "lane=\(laneID) blocked=\(blockedChild.id)")
                 return jobs[jobID]?.record ?? record
@@ -598,7 +598,7 @@ actor WaitManager {
         let persisted = persistJobs()
 
         task?.cancel()
-        if let listenerID { await taskBoard.removeListener(listenerID) }
+        if let listenerID { await workBoard.removeListener(listenerID) }
         if let subID { processor.bus.unsubscribe(subID) }
         if persisted { await deliverPending(jobID) }
     }
@@ -618,7 +618,7 @@ actor WaitManager {
         jobs[jobID] = job
         persistJobs()
 
-        if let listenerID { await taskBoard.removeListener(listenerID) }
+        if let listenerID { await workBoard.removeListener(listenerID) }
         if let subID { processor.bus.unsubscribe(subID) }
         if let process { await process.terminate() }
         task?.cancel()

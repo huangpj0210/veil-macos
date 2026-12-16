@@ -14,6 +14,7 @@ struct SettingsWorkflowSection: View {
 
     @AppStorage("new.last.mode") private var defaultModeRaw = VPRuntimeMode.autoAcceptEdits.rawValue
     @AppStorage("new.last.worktree") private var defaultWorktree = false
+    @AppStorage("startup.route") private var startupRoute = "home"
 
     private static let selectableModes: [VPRuntimeMode] = [
         .supervised,
@@ -98,6 +99,22 @@ struct SettingsWorkflowSection: View {
                         .pickerStyle(.segmented)
                         .fixedSize()
                     }
+                }
+            }
+
+            SettingsCard(
+                title: "settings.startup",
+                subtitle: "settings.startup.explain",
+                scope: .device
+            ) {
+                SettingsRow("settings.startup.route") {
+                    Picker("settings.startup.route", selection: $startupRoute) {
+                        Text("settings.startup.home").tag("home")
+                        Text("settings.startup.last").tag("last")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
                 }
             }
 

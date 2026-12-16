@@ -242,6 +242,9 @@ enum VPMap {
             // The member who spoke last: in a chat, and in a task or answer a member runs (MA-52).
             $0.memberID = record.lastMemberID ?? ""
             $0.isQuestion = record.delegation?.question == true
+            $0.taskID = record.taskID?.rawValue ?? ""
+            $0.userRenamed = record.userRenamed
+            $0.initialPrompt = record.initialPrompt ?? ""
             if let context = record.context {
                 $0.contextUsage = .with {
                     $0.usedTokens = context.usage.usedTokens

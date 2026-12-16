@@ -173,7 +173,7 @@ private struct AppearanceOptionTile: View {
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 9) {
-                appearanceThumbnail(option)
+                AppearanceThumbnail(option: option)
 
                 HStack(spacing: 6) {
                     Text(option.title)
@@ -224,9 +224,14 @@ private struct AppearanceOptionTile: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
     }
+}
 
-    @ViewBuilder
-    private func appearanceThumbnail(_ option: AppAppearance) -> some View {
+/// The same miniature workspace appears in Settings and the personal menu.
+struct AppearanceThumbnail: View {
+    let option: AppAppearance
+    var compact = false
+
+    var body: some View {
         Group {
             switch option {
             case .system:
@@ -249,7 +254,7 @@ private struct AppearanceOptionTile: View {
                 appearancePreviewWindow(dark: true)
             }
         }
-        .frame(height: 58)
+        .frame(height: compact ? 46 : 58)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border.opacity(0.85)))
     }
@@ -261,39 +266,39 @@ private struct AppearanceOptionTile: View {
         let accentBar = dark ? VeilTheme.link.opacity(0.85) : VeilTheme.accent.opacity(0.75)
 
         return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4.5) {
+            VStack(alignment: .leading, spacing: compact ? 3.5 : 4.5) {
                 HStack(spacing: 2.5) {
                     Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34)).frame(width: 4.5, height: 4.5)
                     Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 4.5, height: 4.5)
                     Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25)).frame(width: 4.5, height: 4.5)
                 }
-                RoundedRectangle(cornerRadius: 1.5).fill(bar).frame(width: 26, height: 3)
-                RoundedRectangle(cornerRadius: 1.5).fill(accentBar).frame(width: 30, height: 3)
-                RoundedRectangle(cornerRadius: 1.5).fill(bar).frame(width: 22, height: 3)
+                RoundedRectangle(cornerRadius: 1.5).fill(bar).frame(width: compact ? 16 : 26, height: 3)
+                RoundedRectangle(cornerRadius: 1.5).fill(accentBar).frame(width: compact ? 20 : 30, height: 3)
+                RoundedRectangle(cornerRadius: 1.5).fill(bar).frame(width: compact ? 14 : 22, height: 3)
                 Spacer(minLength: 0)
             }
-            .padding(7)
-            .frame(width: 46, alignment: .leading)
-            .background(sidebar)
+            .padding(compact ? 5 : 7)
+            .frame(width: compact ? 30 : 46, alignment: .leading)
+            .background(sidebar, in: Rectangle())
 
             Rectangle()
                 .fill(dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
                 .frame(width: 1)
 
-            VStack(alignment: .leading, spacing: 5.5) {
-                RoundedRectangle(cornerRadius: 2).fill(bar).frame(width: 60, height: 4)
-                RoundedRectangle(cornerRadius: 2).fill(bar.opacity(0.72)).frame(width: 82, height: 3.5)
-                RoundedRectangle(cornerRadius: 2).fill(bar.opacity(0.55)).frame(width: 50, height: 3.5)
+            VStack(alignment: .leading, spacing: compact ? 4 : 5.5) {
+                RoundedRectangle(cornerRadius: 2).fill(bar).frame(width: compact ? 30 : 60, height: 4)
+                RoundedRectangle(cornerRadius: 2).fill(bar.opacity(0.72)).frame(width: compact ? 38 : 82, height: 3.5)
+                RoundedRectangle(cornerRadius: 2).fill(bar.opacity(0.55)).frame(width: compact ? 22 : 50, height: 3.5)
                 Spacer(minLength: 0)
             }
-            .padding(8)
+            .padding(compact ? 6 : 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(bg)
+            .background(bg, in: Rectangle())
         }
     }
 }
 
-private extension TimelineToolDensity {
+extension TimelineToolDensity {
     var title: LocalizedStringKey {
         switch self {
         case .minimal: "settings.timeline.density.minimal"

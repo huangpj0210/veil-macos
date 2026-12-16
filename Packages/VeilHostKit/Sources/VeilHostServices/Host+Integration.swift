@@ -90,6 +90,13 @@ extension HostContext {
             }
             response.results.append(result)
             _ = try? await processor.submit(.integrationResult(row.id, step: result.step, conflicts: result.conflicts))
+            if result.step == "done", let taskID = row.taskID {
+                let state: TaskIntegrationState = input.draftPullRequests ? .prOpened : .merged
+                _ = try? await processor.submit(.task(.recordIntegration(
+                    taskID: taskID, integration: state,
+                    prURL: result.pullRequestURL.isEmpty ? nil : result.pullRequestURL, prNumber: nil
+                )), origin: .system)
+            }
             if result.step != "done" { break }
         }
         return response

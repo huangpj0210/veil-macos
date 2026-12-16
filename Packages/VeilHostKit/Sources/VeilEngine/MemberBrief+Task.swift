@@ -51,4 +51,59 @@ extension MemberBrief {
             .compactMap { $0 }.joined(separator: "\n\n")
         return MemberBrief(instructions: instructions, update: nil, digest: digest(instructions))
     }
+
+    /// What a member doing a user-assigned engineering task is told (HS-02, doc 06 §6.3).
+    public struct UserTask: Sendable, Equatable {
+        public var member: MemberRef
+        public var duty: String
+        public var handbook: String
+        public var taskTitle: String
+        public var acceptanceCriteria: String
+        public var workspaceMode: WorkspaceMode
+        public var branch: String?
+        public var notes: [Note] = []
+
+        public init(member: MemberRef, duty: String, handbook: String, taskTitle: String,
+                    acceptanceCriteria: String = "", workspaceMode: WorkspaceMode, branch: String? = nil,
+                    notes: [Note] = []) {
+            self.member = member
+            self.duty = duty
+            self.handbook = handbook
+            self.taskTitle = taskTitle
+            self.acceptanceCriteria = acceptanceCriteria
+            self.workspaceMode = workspaceMode
+            self.branch = branch
+            self.notes = notes
+        }
+    }
+
+    public static func make(userTask input: UserTask) -> MemberBrief {
+        let place: String = switch input.workspaceMode {
+        case .worktree:
+            "You are in a dedicated git worktree" + (input.branch.map { " (\($0))" } ?? "")
+                + " created for this task: make changes here, run relevant checks, and stop when ready for human review."
+        case .main:
+            "You are working in the project directory: keep changes focused on this task and do not switch branches while running."
+        case .scratch:
+            "You are in a dedicated scratch directory for this task."
+        }
+        var rules = [
+            "The user assigned you the task \"\(Handoff.neutralizeDelimiters(input.taskTitle))\".",
+            place,
+            "When you finish, summarize what you changed, what checks you ran, and any remaining caveats. The user will review your delivery before merging.",
+            "If you encounter an ambiguity or decision only the user can make, use the question request tool instead of guessing or ending silently.",
+        ]
+        if !input.acceptanceCriteria.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rules.append("Acceptance criteria:\n\(Handoff.neutralizeDelimiters(input.acceptanceCriteria))")
+        }
+        let notes = noteLines(input.notes, budget: noteLimit)
+        if !notes.isEmpty {
+            rules.append("Notes you keep for this project:\n" + notes.map { "- " + $0 }.joined(separator: "\n"))
+        }
+        let who = "You are \"\(Handoff.neutralizeDelimiters(input.member.name))\""
+            + (input.duty.isEmpty ? "" : ", the team's \(Handoff.neutralizeDelimiters(input.duty))") + ", executing an assigned task."
+        let instructions = ([who, input.handbook.isEmpty ? nil : input.handbook, "How this task works:"] + rules.map { "- " + $0 })
+            .compactMap { $0 }.joined(separator: "\n\n")
+        return MemberBrief(instructions: instructions, update: nil, digest: digest(instructions))
+    }
 }

@@ -49,6 +49,7 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// Requests already seen open, and the ones with a delivered notification, per thread.
     private var seen: Set<String> = []
     private var delivered: [String: Set<String>] = [:]
+    private var notifiedDeliveryIDs: Set<String> = []
     private var pending: [(action: String, info: [String: String], text: String)] = []
 
     private var center: UNUserNotificationCenter { UNUserNotificationCenter.current() }
@@ -85,9 +86,22 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         refreshDockBadge(needsYou: new.counts.needsYou)
         guard let host else { return }
         for thread in new.threads.values where thread.pendingRequests > 0 { _ = host.threadStore(for: thread.id) }
-        guard live, UserDefaults.standard.object(forKey: Self.resultsKey) as? Bool ?? true else { return }
+        if !live {
+            // Seed existing deliveries on cold-boot/reconnect snapshot so we never replay old alerts.
+            for task in new.tasks.values where task.hasCurrentDelivery && !task.currentDelivery.id.isEmpty {
+                notifiedDeliveryIDs.insert(task.currentDelivery.id)
+            }
+            return
+        }
+        guard UserDefaults.standard.object(forKey: Self.resultsKey) as? Bool ?? true else { return }
         for thread in AttentionRules.finishedTurns(from: old, to: new) where !host.isShowing(thread.id) && !host.wasStoppedRecently(thread.id) {
             postResult(thread)
+        }
+        // RT-10 / MAC-32: Task delivery and task failure result notifications.
+        for alert in AttentionRules.taskAlerts(from: old, to: new, notifiedDeliveryIDs: &notifiedDeliveryIDs) {
+            let tid = alert.task.threadID
+            if !tid.isEmpty && (host.isShowing(tid) || host.wasStoppedRecently(tid)) { continue }
+            postTaskAlert(alert)
         }
     }
 
@@ -193,6 +207,40 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         content.userInfo = ["thread": thread.id]
         // One result per thread: a newer one replaces the last.
         center.add(UNNotificationRequest(identifier: "result.\(thread.id)", content: content, trigger: nil))
+    }
+
+    /// MAC-32: Task delivery and failure notifications titled "<Assignee> · <Task Title>".
+    /// Clicking opens TaskDetailView directly.
+    private func postTaskAlert(_ alert: AttentionRules.TaskAlert) {
+        guard canPost, let host else { return }
+        let task = alert.task
+        let assignee = TaskStageStyle.assigneeName(for: task, host: host)
+        let content = UNMutableNotificationContent()
+        content.title = String(localized: "notify.task.title \(assignee) \(task.title)")
+        let identifier: String
+        switch alert.kind {
+        case let .delivered(deliveryID):
+            if task.currentDelivery.changeStats.files > 0 {
+                content.body = String(localized: "notify.task.delivered_changes \(Int(task.currentDelivery.changeStats.files))")
+            } else {
+                content.body = String(localized: "notify.task.delivered")
+            }
+            identifier = "taskDelivery.\(deliveryID)"
+        case .failed:
+            if task.hasStatusError {
+                content.body = ErrorText.describe(task.statusError)
+            } else if task.substate == .limited {
+                content.body = String(localized: "notify.limited")
+            } else {
+                content.body = String(localized: "notify.failed")
+            }
+            identifier = "taskFailed.\(task.id)"
+        }
+        content.sound = Self.soundEnabled ? .default : nil
+        content.threadIdentifier = task.threadID.isEmpty ? task.id : task.threadID
+        content.categoryIdentifier = Category.result
+        content.userInfo = ["task": task.id, "thread": task.threadID]
+        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
 
     /// Posts a notification when a scheduled task finishes running in the background.
@@ -324,7 +372,11 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         case UNNotificationDismissActionIdentifier:
             break
         default:
-            host.show(thread: thread)
+            if let taskID = info["task"], !taskID.isEmpty {
+                host.show(task: taskID)
+            } else {
+                host.show(thread: thread)
+            }
         }
     }
 }

@@ -60,10 +60,15 @@ import Testing
         let long = frames(String(repeating: "中文长文本换行", count: 24))
         #expect(short.0.width > 0 && short.0.width < 100)
         #expect(long.0.height > short.0.height)
-        #expect(short.1.width == 160 && long.1.width == 28)
+        #expect(short.1.width == 160 && long.1.width == (sent ? 160 : 28))
         for (body, menu) in [short, long] {
             #expect(menu.minX >= 0 && menu.maxX <= 325)
-            #expect(sent ? menu.maxX < body.minX : body.maxX < menu.minX)
+            if sent {
+                #expect(menu.maxX == body.maxX)
+                #expect(menu.minY > body.maxY)
+            } else {
+                #expect(body.maxX < menu.minX)
+            }
             #expect(sent ? body.maxX == 325 : body.minX == ChatLayout.gutter)
         }
     }

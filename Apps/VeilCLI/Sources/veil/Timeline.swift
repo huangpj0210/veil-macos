@@ -26,7 +26,12 @@ final class TimelinePrinter {
         }
         render(model)
         finishLine()
-        if let summary = model.thread { print(L("cli.thread.state \(Labels.title(summary)) \(Labels.status(summary.status))")) }
+        if let summary = model.thread { printState(summary) }
+    }
+
+    private func printState(_ summary: VPThreadSummary) {
+        print(L("cli.thread.state \(Labels.title(summary)) \(Labels.status(summary.status))"))
+        if summary.hasStatusError { print("  " + VPRemoteError(summary.statusError).localized) }
     }
 
     func follow(_ client: VPClient, thread: String, expectTurn: Bool = false, targetTurnID: String? = nil) async throws {
@@ -57,8 +62,7 @@ final class TimelinePrinter {
         if json {
             Swift.print(try summary.jsonString())
         } else {
-            print(L("cli.thread.state \(Labels.title(summary)) \(Labels.status(summary.status))"))
-            if summary.hasStatusError { print("  " + VPRemoteError(summary.statusError).localized) }
+            printState(summary)
         }
     }
 
@@ -218,6 +222,14 @@ final class TimelinePrinter {
             return L("notice.surface.returned")
         case "surface.turn_stopped":
             return L("notice.surface.turn_stopped")
+        case "task.created":
+            let title = notice.args["title"] ?? ""
+            let task = notice.args["task"] ?? ""
+            return L("notice.task.created \(title) \(task)")
+        case "task.delivered":
+            let title = notice.args["title"] ?? ""
+            let task = notice.args["task"] ?? ""
+            return L("notice.task.delivered \(title) \(task)")
         default:
             return L(dynamic: "notice.\(notice.code)", fallback: L("notice.unknown"))
         }

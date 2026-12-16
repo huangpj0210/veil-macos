@@ -123,6 +123,10 @@ public enum Command: Sendable {
     case updateProject(id: ProjectID, name: String?)
     case deleteProject(id: ProjectID)
     case createThread(NewThread)
+    case renameThread(threadID: ThreadID, title: String)
+    /// Engineering tasks (doc 06 §6.1).
+    case task(TaskCommand)
+    case titleReady(threadID: ThreadID, taskID: TaskID?, title: String)
     case resumeAfterRestart(ThreadID, TurnID, String)
     case summaryReady(ThreadID, TurnID, title: String?, summary: String?)
     case integrationResult(ThreadID, step: String, conflicts: [String])
@@ -211,6 +215,8 @@ public enum Command: Sendable {
         var turns: [TurnID] = []
         var requests: [RequestID] = []
         var items: [ItemID] = []
+        var tasks: [TaskID] = []
+        var tasksByThread: [ThreadID] = []
         var threadTurnsFrom: [(threadID: ThreadID, fromTurnID: TurnID)] = []
     }
 
@@ -219,18 +225,39 @@ public enum Command: Sendable {
     var references: References {
         switch self {
         case let .respondToRequest(requestID, _), let .decisionDelivered(requestID, _): References(requests: [requestID])
-        case let .cancelQueuedTurn(_, turnID, _): References(turns: [turnID])
+        case let .cancelQueuedTurn(threadID, turnID, _): References(turns: [turnID], tasksByThread: [threadID])
         case let .chat(.proposalAnswer(_, itemID, _, _)), let .handoffDelivered(itemID, _, _): References(items: [itemID])
-        case let .checkpointCaptured(_, turnID, _, _, _, _, _, _, _), let .turnStartFailed(turnID, _, _, _),
-             let .workspaceAccessFailed(_, turnID, _), let .workspaceCheckpointFailed(_, turnID, _),
-             let .updateLiveChangeStats(_, turnID, _), let .attributeChangedPaths(_, turnID, _): References(turns: [turnID])
+        case let .checkpointCaptured(threadID, turnID, _, _, _, _, _, _, _), let .workspaceAccessFailed(threadID, turnID, _),
+             let .workspaceCheckpointFailed(threadID, turnID, _), let .updateLiveChangeStats(threadID, turnID, _),
+             let .attributeChangedPaths(threadID, turnID, _):
+            References(turns: [turnID], tasksByThread: [threadID])
+        case let .turnStartFailed(turnID, _, _, _): References(turns: [turnID])
         case let .agentEvents(batch):
             References(turns: batch.compactMap(\.turnID), requests: batch.compactMap {
                 if case let .decisionConfirmed(id) = $0.event { return id }
                 return nil
             })
         case let .recordRollback(threadID, targetTurnID, _, _, _):
-            References(turns: [targetTurnID], threadTurnsFrom: [(threadID, targetTurnID)])
+            References(turns: [targetTurnID], tasksByThread: [threadID], threadTurnsFrom: [(threadID, targetTurnID)])
+        case let .sendMessage(threadID, _, _, _), let .interruptTurn(threadID),
+             let .setLifecycle(threadID, _, _), let .setSelection(threadID, _, _, _),
+             let .renameThread(threadID, _), let .promoteScratch(threadID, _, _, _):
+            References(tasksByThread: [threadID])
+        case let .titleReady(threadID, taskID, _):
+            References(tasks: taskID.map { [$0] } ?? [], tasksByThread: [threadID])
+        case let .task(cmd):
+            switch cmd {
+            case let .create(spec, _):
+                References(tasks: spec.parentTaskID.map { [$0] } ?? [], tasksByThread: spec.trackThreadID.map { [$0] } ?? [])
+            case let .start(taskID, _, _), let .update(taskID, _, _, _, _, _, _, _, _),
+                 let .deliver(taskID, _, _, _, _, _, _, _), let .enrichDelivery(taskID, _, _, _, _, _),
+                 let .review(taskID, _, _, _, _), let .cancel(taskID), let .reopen(taskID),
+                 let .untrack(taskID), let .archive(taskID), let .recordVerification(taskID, _, _),
+                 let .recordIntegration(taskID, _, _, _):
+                References(tasks: [taskID])
+            case .clearDeletedMember:
+                References()
+            }
         default: References()
         }
     }
@@ -266,6 +293,7 @@ public enum CommandResult: Codable, Sendable, Equatable {
     case request(RequestID)
     case instance(InstanceID)
     case rolledBack(restoredCheckpoint: String?, safetyCheckpoint: String?, rolledBackTurns: Int)
+    case task(TaskID, thread: ThreadID?, alreadyApplied: Bool)
 }
 
 /// "The intent is committed" — not "the agent finished" (§6.2).

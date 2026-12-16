@@ -8,8 +8,11 @@ import VeilUI
 /// list on the left, the conversation in the middle, cards on the right. The
 /// title bar is hidden; each column draws its own bar beside the traffic lights.
 struct MainView: View {
+    private static let launchDraftStorageSceneKey = "launch.draft.storage_key"
+
     @Environment(HostStore.self) private var host
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SceneStorage(MainView.launchDraftStorageSceneKey) private var launchDraftStorageKey = ""
     @State private var window = WindowModel()
     @State private var chrome = WindowChrome()
     @State private var showOnboarding = false
@@ -21,9 +24,13 @@ struct MainView: View {
             .environment(window)
             // Menu commands act on the key window; a notification click on the
             // frontmost one. Other windows stay where they are (MAC-01).
+            .onReceive(NotificationCenter.default.publisher(for: .veilShowHome)) { _ in
+                guard WindowRegistry.key === window else { return }
+                window.go(.home)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .veilNewThread)) { _ in
                 guard WindowRegistry.key === window else { return }
-                window.go(.newThread(projectID: nil))
+                window.beginNewThread(projectID: nil)
             }
             .onReceive(NotificationCenter.default.publisher(for: .veilShowBoard)) { _ in
                 guard WindowRegistry.key === window else { return }
@@ -48,6 +55,10 @@ struct MainView: View {
                 guard let id = note.object as? String, WindowRegistry.frontmost === window else { return }
                 window.go(host.team.chat(id: id) == nil ? .thread(id) : .chats(chatID: id))
             }
+            .onReceive(NotificationCenter.default.publisher(for: .veilOpenTask)) { note in
+                guard let taskID = note.object as? String, WindowRegistry.frontmost === window else { return }
+                window.presentedTaskID = taskID
+            }
             .onReceive(NotificationCenter.default.publisher(for: .veilOpenPromptLink)) { note in
                 guard let link = note.object as? PromptLink, WindowRegistry.frontmost === window else { return }
                 handlePromptLink(link)
@@ -57,6 +68,10 @@ struct MainView: View {
             }
             .background(WindowAccessor(model: window))
             .onAppear {
+                let resolvedKey = window.bindLaunchDraftStorage(preferredKey: launchDraftStorageKey)
+                if launchDraftStorageKey != resolvedKey {
+                    launchDraftStorageKey = resolvedKey
+                }
                 if UserDefaults.standard.double(forKey: "VeilResizeBenchmark") > 0,
                    let id = UserDefaults.standard.string(forKey: "VeilOpenThread") {
                     window.go(.thread(id))
@@ -68,6 +83,9 @@ struct MainView: View {
                 // `-VeilSnapshot prefix` saves PNGs.
                 applyDebugLaunchDefaults()
                 #endif
+            }
+            .onDisappear {
+                window.releaseLaunchDraftStorage()
             }
     }
 
@@ -97,6 +115,8 @@ struct MainView: View {
     @ViewBuilder
     private func routedPage(columns: WorkspaceColumns, totalWidth: CGFloat) -> some View {
         switch window.route {
+        case .home:
+            HomePage()
         case let .thread(id):
             if let splitID = window.splitThreadID, splitID != id {
                 let leftWidth = VeilTheme.Metrics.railWidth + (window.showsSidebarList ? columns.sidebarWidth : 0)
@@ -135,8 +155,8 @@ struct MainView: View {
             } else {
                 ThreadPage(store: host.threadStore(for: id), columns: columns).id(id)
             }
-        case let .newThread(projectID):
-            NewThreadPage(initialProject: projectID).id(projectID ?? "")
+        case let .compose(projectID, fromHome):
+            LaunchPage(initialProject: projectID, fromHome: fromHome).id(projectID ?? "")
         case .board:
             BoardPage()
         case .scheduled:
@@ -155,21 +175,32 @@ struct MainView: View {
     }
 
     private var presentedContent: some View {
-        workspaceLayout
+        let showingGuide = showOnboarding && host.connection == .connected
+        // A cached thread stays interactive while the host reconnects.
+        let showingUnavailable = !host.isConnected && (!host.shell.hasSnapshot || window.selectedThread == nil)
+        return workspaceLayout
             .overlay(alignment: .bottom) {
                 UndoToastBar()
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: host.pendingLifecycleUndo?.id)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: host.pendingTaskAcceptUndo?.id)
             }
+            .disabled(showingGuide || showingUnavailable)
+            .accessibilityHidden(showingGuide || showingUnavailable)
             .overlay {
-                if host.connection != .connected {
-                    // Keep cached conversations interactive while the host reconnects.
-                    if !host.shell.hasSnapshot || window.selectedThread == nil {
-                        HostUnavailableView().environment(host)
-                    }
-                } else if showOnboarding {
+                if showingUnavailable {
+                    HostUnavailableView()
+                        .overlay(alignment: .bottomLeading) {
+                            PersonalMenuButton()
+                                .frame(width: VeilTheme.Metrics.railWidth)
+                                .padding(.bottom, 12)
+                        }
+                } else if showingGuide {
                     ZStack {
-                        Rectangle().fill(.black.opacity(0.4)).ignoresSafeArea().onTapGesture {}
-                        OnboardingView { withAnimation(.easeOut(duration: 0.15)) { showOnboarding = false } }
+                        Rectangle().fill(.black.opacity(0.26)).ignoresSafeArea().onTapGesture {}
+                        OnboardingView {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { showOnboarding = false }
+                            if window.route.hasComposer { window.focusComposer() }
+                        }
                             .environment(host)
                             .environment(window)
                     }
@@ -177,7 +208,9 @@ struct MainView: View {
                 }
             }
             .sheet(isPresented: $window.showingWhatsNew) { WhatsNewSheet().environment(window) }
-            .sheet(isPresented: $window.showingCommands) {
+            .sheet(isPresented: $window.showingCommands, onDismiss: {
+                window.handleCommandsDismissed()
+            }) {
                 CommandPalette().environment(window).environment(host)
             }
             .sheet(item: $window.providerSetup) { sheet in
@@ -197,6 +230,31 @@ struct MainView: View {
                 ScheduledTaskSheet(target: target)
                     .environment(host)
                     .environment(window)
+            }
+            .sheet(item: $window.renamingThread) { target in
+                RenameThreadSheet(thread: target.thread)
+                    .environment(host)
+            }
+            .sheet(item: $window.convertingThreadToTask) { target in
+                ConvertThreadToTaskSheet(thread: target.thread)
+                    .environment(host)
+                    .environment(window)
+            }
+            .sheet(isPresented: Binding(
+                get: { window.presentedTaskID != nil },
+                set: { if !$0 { window.presentedTaskID = nil } }
+            )) {
+                if let taskID = window.presentedTaskID {
+                    TaskDetailView(
+                        taskID: taskID,
+                        presentation: .sheet,
+                        onClose: { window.presentedTaskID = nil },
+                        onOpenTask: { window.presentedTaskID = $0 }
+                    )
+                    .frame(minWidth: 560, minHeight: 520)
+                    .environment(host)
+                    .environment(window)
+                }
             }
             // The guide opens once, in the first window, the first time the host answers.
             .onChange(of: host.shell.hasSnapshot) {
@@ -221,7 +279,7 @@ struct MainView: View {
                 case let .thread(threadID):
                     window.go(.thread(threadID))
                 case let .project(projectID):
-                    window.go(.newThread(projectID: projectID))
+                    window.beginNewThread(projectID: projectID)
                 case nil:
                     break
                 }
@@ -294,6 +352,9 @@ struct MainView: View {
             }
         }
         switch UserDefaults.standard.string(forKey: "VeilRoute") {
+        case "home": window.go(.home)
+        case "newThread": window.openLaunchDraft(.thread)
+        case "newTask": window.openLaunchDraft(.task)
         case "board": window.go(.board)
         case "scheduled", "tasks": window.go(.scheduled)
         case "usage": window.go(.usage)
@@ -322,16 +383,11 @@ struct MainView: View {
         case let .openThread(id):
             window.go(.thread(id))
         case let .newThread(projectQuery, _, _, _, _, _):
-            let matchedProject = projectQuery.flatMap { query in
-                host.shell.projects.values.first {
-                    $0.id == query
-                        || $0.name.localizedCaseInsensitiveCompare(query) == .orderedSame
-                        || $0.rootPath == query
-                        || ($0.rootPath as NSString).lastPathComponent.localizedCaseInsensitiveCompare(query) == .orderedSame
-                }?.id
+            let matchedProject = projectQuery.flatMap {
+                VPProject.resolvePromptProject($0, in: host.shell.projects)?.id
             }
             window.pendingPromptLink = link
-            window.go(.newThread(projectID: matchedProject))
+            window.go(.compose(projectID: matchedProject))
         }
     }
 }
@@ -361,12 +417,49 @@ struct HostUnavailableView: View {
     @Environment(HostStore.self) private var host
     @State private var registrationError: String?
     @State private var registeringLoginItem = false
+    @State private var archivingDatabase = false
+    @State private var archiveError: String?
+
+    private var isIncompatibleDatabase: Bool {
+        host.connectionError?.code == VPErrorCode.hostDatabaseIncompatible
+    }
 
     var body: some View {
         ZStack {
             Rectangle().fill(VeilTheme.background)
             if host.connection == .connecting && host.connectionError == nil {
                 ProgressView("host.connecting")
+            } else if isIncompatibleDatabase {
+                ContentUnavailableView {
+                    Label("host.database_incompatible.title", systemImage: "externaldrive.badge.exclamationmark")
+                } description: {
+                    if let failure = host.connectionError {
+                        Text(verbatim: ErrorText.describe(failure))
+                    }
+                    Text("host.database_incompatible.detail")
+                    if let archiveError { Text(verbatim: archiveError).foregroundStyle(VeilTheme.danger) }
+                } actions: {
+                    Button("host.database_incompatible.archive") {
+                        guard !archivingDatabase else { return }
+                        archivingDatabase = true
+                        archiveError = nil
+                        Task { @MainActor in
+                            defer { archivingDatabase = false }
+                            do {
+                                _ = try await host.archiveIncompatibleDatabase()
+                            } catch let error as VPRemoteError {
+                                archiveError = ErrorText.describe(error.error)
+                            } catch {
+                                archiveError = String(localized: "host.database_incompatible.archive_failed")
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(archivingDatabase)
+                    Button("host.database_incompatible.quit") {
+                        NSApp.terminate(nil)
+                    }
+                }
             } else {
                 ContentUnavailableView {
                     Label("host.unreachable.title", systemImage: "bolt.horizontal.circle")

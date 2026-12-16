@@ -16,6 +16,7 @@ extension HostContext {
         routes.on(.traceReport) { host, request, call in try await host.handleTraceReport(request, call) }
         routes.on(.auditList) { host, request, call in try await host.handleAuditList(request, call) }
         routes.on(.hostInfo) { host, request, call in try await host.handleHostInfo(request, call) }
+        routes.on(.hostDatabaseArchive) { host, request, call in try await host.handleHostDatabaseArchive(request, call) }
         routes.on(.settingsGet) { host, request, call in try await host.handleSettingsGet(request, call) }
         routes.on(.settingsPut) { host, request, call in try await host.handleSettingsPut(request, call) }
         routes.on(.doctorRun) { host, request, call in try await host.handleDoctorRun(request, call) }
@@ -44,6 +45,11 @@ extension HostContext {
             $0.protocolVersion = VPProtocol.current
             $0.startedAtMs = VPMap.millis(startedAt)
         }
+    }
+
+    func handleHostDatabaseArchive(_ _: VPEmpty, _ call: CallContext) async throws -> VPHostDatabaseArchiveResponse {
+        // Only applicable while serving `IncompatibleDatabaseGate`; a running host's DB is already compatible.
+        throw DomainError(VPErrorCode.invalidArgument, ["field": "database"])
     }
 
     func handleSettingsGet(_ _: VPEmpty, _ call: CallContext) async throws -> VPHostSettings {

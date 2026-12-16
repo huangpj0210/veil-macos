@@ -28,7 +28,7 @@ extension TeamEndToEndTests {
     private func dispatcher(_ rig: (host: VeilHost, client: VPClient, instances: [String])) -> HostToolDispatcher {
         let context = rig.host.context
         return HostToolDispatcher(
-            processor: context.processor, store: context.store, taskBoard: context.taskBoard, shareInbox: context.shareInbox,
+            processor: context.processor, store: context.store, workBoard: context.workBoard, shareInbox: context.shareInbox,
             waitManager: context.waitManager, executionWindows: context.executionWindows, secretService: context.secretService,
             scheduledTasks: context.scheduledTasks, environment: { _ in [:] }, mcpPort: { 0 }, observer: TeamNoopObserver())
     }

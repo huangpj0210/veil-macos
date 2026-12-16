@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import VeilEngine
 import VeilHostServices
 import VeilProviders
 
@@ -188,19 +189,33 @@ for source in signals {
 
 let startup = Task {
     do {
-        let host: VeilHost
-        #if DEBUG
-        if development {
-            let build = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-                .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/veil-host-build")
-            guard let elected = try await DevelopmentHost.start(configuration, buildFile: build, onRetired: { exit(0) }) else { exit(0) }
-            host = elected
-        } else {
-            host = try await VeilHost.start(configuration)
+        var startedHost: VeilHost?
+        while startedHost == nil {
+            do {
+                #if DEBUG
+                if development {
+                    let build = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+                        .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/veil-host-build")
+                    guard let elected = try await DevelopmentHost.start(configuration, buildFile: build, onRetired: { exit(0) }) else { exit(0) }
+                    startedHost = elected
+                } else {
+                    startedHost = try await VeilHost.start(configuration)
+                }
+                #else
+                startedHost = try await VeilHost.start(configuration)
+                #endif
+            } catch let formatError as DatabaseFormatError {
+                guard let socketPath = configuration.socketPath else { throw formatError }
+                log.warning("incompatible database format (found \(formatError.found), expected \(formatError.expected)); awaiting user confirmation")
+                _ = try await IncompatibleDatabaseGate.serveUntilArchived(
+                    error: formatError,
+                    dataDirectory: configuration.dataDirectory,
+                    socketPath: socketPath,
+                    appVersion: configuration.appVersion
+                )
+            }
         }
-        #else
-        host = try await VeilHost.start(configuration)
-        #endif
+        guard let host = startedHost else { exit(0) }
         let (stopNow, timerToCancel) = shutdownBox.withLock { state -> (Bool, Task<Void, Never>?) in
             state.host = host
             let timer = state.earlyExitTimer

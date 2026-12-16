@@ -84,11 +84,19 @@ extension TeamEndToEndTests {
         #expect(response["automatic_return"] == true)
         #expect(try await waitFor(parent.rawValue)["error"]?.string == VPErrorCode.taskNotFound)
         #expect(await context.waitManager.list(threadID: chat.threadID, all: true).isEmpty)
-        let boardItem = try await context.taskBoard.create(title: "Check", projectID: project.projectID)
+        let boardItem = try await context.workBoard.create(title: "Check", projectID: project.projectID)
         let boardWait = try await waitFor(boardItem.id)
         #expect(boardWait["armed"] == true)
         let waitID = try #require(boardWait["job"]?["id"]?.string)
-        #expect(await context.waitManager.cancel(jobID: waitID))
+        let active: VPWaitListResponse = try await client.call(.waitList, VPWaitListRequest())
+        #expect(active.jobs.contains { $0.id == waitID })
+        let cancelRequest = VPWaitCancelRequest.with { $0.jobID = waitID }
+        let cancelled: VPWaitCancelResponse = try await client.call(.waitCancel, cancelRequest)
+        #expect(cancelled.cancelled)
+        let remaining: VPWaitListResponse = try await client.call(.waitList, VPWaitListRequest())
+        #expect(!remaining.jobs.contains { $0.id == waitID })
+        let repeated: VPWaitCancelResponse = try await client.call(.waitCancel, cancelRequest)
+        #expect(!repeated.cancelled)
 
         let _: VPEmpty = try await client.call(.requestRespond, VPRequestRespondRequest.with {
             $0.requestID = question.id

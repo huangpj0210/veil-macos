@@ -81,7 +81,7 @@ let package = Package(
         ),
 
         // MARK: Executables
-        .executableTarget(name: "veild", dependencies: ["VeilHostServices", "VeilProviders"], path: "Apps/VeilHost/Sources/veild",
+        .executableTarget(name: "veild", dependencies: ["VeilEngine", "VeilHostServices", "VeilProviders"], path: "Apps/VeilHost/Sources/veild",
                           linkerSettings: embeddedInfoPlist("Apps/VeilHost/Info.plist")),
         .executableTarget(
             name: "veil",

@@ -526,12 +526,12 @@ extension ScheduledTaskSheet {
             Picker(selection: $projectID) {
                 Text("new.project.scratch").tag("")
                 ForEach(projects, id: \.id) { p in
-                    Text(verbatim: p.name).tag(p.id)
+                    Text(verbatim: p.displayName(in: host.shell.projects)).tag(p.id)
                 }
             } label: { EmptyView() }
             .pickerStyle(.inline)
         } label: {
-            let label = project?.name ?? String(localized: "new.project.scratch")
+            let label = project?.displayName(in: host.shell.projects) ?? String(localized: "new.project.scratch")
             fieldMenuLabel(text: label) {
                 Image(systemName: projectID.isEmpty ? "tray" : "folder")
                     .font(.system(size: 11.5))
@@ -541,6 +541,7 @@ extension ScheduledTaskSheet {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .help(project.map { Text(verbatim: $0.rootPath) } ?? Text("new.project.scratch"))
     }
 
     private var workspacePickerMenu: some View {

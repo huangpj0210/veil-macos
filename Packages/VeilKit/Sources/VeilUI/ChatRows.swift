@@ -100,7 +100,7 @@ public struct ChatGrouping: Equatable, Sendable {
 }
 
 /// Measure short text at its natural width. Scrollable Markdown needs a finite
-/// viewport instead. Actions only receive the space *outside* the bubble.
+/// viewport instead. Incoming actions use the space beside the bubble.
 private struct ChatLane: Layout {
     let sent: Bool
     let wide: Bool
@@ -110,6 +110,7 @@ private struct ChatLane: Layout {
         let natural = ceil(views[0].sizeThatFits(.unspecified).width)
         let measure = min(cap, max(wide ? 320 : 0, natural))
         let body = views[0].sizeThatFits(.init(width: measure, height: nil))
+        guard !sent else { return (body, .zero) }
         let actions = views[1].sizeThatFits(.init(width: max(0, width - body.width - 6), height: nil))
         return (body, actions)
     }
@@ -124,7 +125,8 @@ private struct ChatLane: Layout {
         let (body, actions) = measure(bounds.width, subviews)
         let x = sent ? bounds.maxX - body.width : bounds.minX
         subviews[0].place(at: CGPoint(x: x, y: bounds.minY), proposal: .init(body))
-        let toolsX = sent ? x - 6 - actions.width : x + body.width + 6
+        guard !sent else { return }
+        let toolsX = x + body.width + 6
         subviews[1].place(at: CGPoint(x: toolsX, y: bounds.minY + min(3, max(0, body.height - actions.height) / 2)),
                           proposal: .init(actions))
     }
@@ -138,9 +140,11 @@ public struct ChatMessageFrame<Content: View, Actions: View>: View {
     let wide: Bool
     let content: Content
     let actions: Actions
+    let actionsVisible: Bool
 
     public init(author: MessageAuthor?, ms: Int64, grouping: ChatGrouping, active: Bool = false,
-                wide: Bool = false, @ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+                wide: Bool = false, actionsVisible: Bool = true,
+                @ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
         self.author = author
         self.ms = ms
         self.grouping = grouping
@@ -148,6 +152,7 @@ public struct ChatMessageFrame<Content: View, Actions: View>: View {
         self.wide = wide
         self.content = content()
         self.actions = actions()
+        self.actionsVisible = actionsVisible
     }
 
     private var date: Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
@@ -190,9 +195,17 @@ public struct ChatMessageFrame<Content: View, Actions: View>: View {
                 }
                 ChatLane(sent: author == nil, wide: wide) {
                     VStack(spacing: 0) { content }
-                    ZStack { actions }
+                    if author != nil { ZStack { actions.opacity(actionsVisible ? 1 : 0) } }
                 }
-                if author == nil && !grouping.hasNext { stamp.padding(.trailing, 4) }
+                if author == nil {
+                    // Keep the row height stable as the pointer moves onto the toolbar.
+                    ZStack(alignment: .trailing) {
+                        if !grouping.hasNext {
+                            stamp.padding(.trailing, 4).opacity(actionsVisible ? 0 : 1)
+                        }
+                        actions.opacity(actionsVisible ? 1 : 0)
+                    }
+                }
             }
         }
         .padding(.top, grouping.continues ? 0 : ChatLayout.groupGap - ChatLayout.rowGap)

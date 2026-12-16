@@ -27,12 +27,12 @@ private struct NoopPowerBackend: PowerAssertionBackend {
 }
 
 @Suite(.serialized) struct AdvancedFeaturesTests {
-    @Test func taskBoardDAGClaimsStaleGuardAndSlots() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("veil-tasks-\(UUID().uuidString.prefix(8))")
+    @Test func workBoardDAGClaimsStaleGuardAndSlots() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("veil-works-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let board = try TaskBoard(database: EngineStore(path: dir.appendingPathComponent("host.sqlite").path).database)
+        let board = try WorkBoard(database: EngineStore(path: dir.appendingPathComponent("host.sqlite").path).database)
         let taskA = try await board.create(title: "Schema migration", projectID: "prj_1", priority: .high)
         let taskB = try await board.create(title: "API wiring", projectID: "prj_1", priority: .normal, blockedBy: [taskA.id])
 
@@ -40,12 +40,12 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         let initialReady = try await board.list(projectID: "prj_1", readyOnly: true)
         #expect(initialReady.map(\.id) == [taskA.id])
 
-        // Adding A blockedBy B creates a cycle and must throw task.cycle.
+        // Adding A blockedBy B creates a cycle and must throw work.cycle.
         do {
             _ = try await board.update(id: taskA.id, actor: "lead", blockedBy: [taskB.id])
-            Issue.record("expected task.cycle")
+            Issue.record("expected work.cycle")
         } catch let error as DomainError {
-            #expect(error.code == VPErrorCode.taskCycle)
+            #expect(error.code == VPErrorCode.workCycle)
         }
 
         // Exclusive claim & collision.
@@ -54,9 +54,9 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         #expect(claimed.claimEpoch == 1)
         do {
             _ = try await board.update(id: taskA.id, actor: "agent-2", claim: true)
-            Issue.record("expected task.already_claimed")
+            Issue.record("expected work.already_claimed")
         } catch let error as DomainError {
-            #expect(error.code == VPErrorCode.taskAlreadyClaimed)
+            #expect(error.code == VPErrorCode.workAlreadyClaimed)
         }
 
         // Force takeover invalidates agent-1's mutation privilege while preserving append-only notes.
@@ -65,9 +65,9 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         #expect(taken.claimEpoch == 2)
         do {
             _ = try await board.update(id: taskA.id, actor: "agent-1", status: .done)
-            Issue.record("expected task.claim_lost")
+            Issue.record("expected work.claim_lost")
         } catch let error as DomainError {
-            #expect(error.code == VPErrorCode.taskClaimLost)
+            #expect(error.code == VPErrorCode.workClaimLost)
         }
         let noted = try await board.update(id: taskA.id, actor: "agent-1", note: "handing off partial logs")
         #expect(noted.notes.count == 1 && noted.notes.first?.author == "agent-1")
@@ -144,7 +144,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         let wakes = RecordingWakeBox()
         let manager = WaitManager(
             processor: host.context.processor,
-            taskBoard: host.context.taskBoard,
+            workBoard: host.context.workBoard,
             observer: host.context.observer,
             armingWindow: .milliseconds(150),
             wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
@@ -153,7 +153,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         // Fast-path inline return.
         let fastManager = WaitManager(
             processor: host.context.processor,
-            taskBoard: host.context.taskBoard,
+            workBoard: host.context.workBoard,
             observer: host.context.observer,
             armingWindow: .seconds(5),
             wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
@@ -212,9 +212,9 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         }
 
         // Task waiter wakes on task completion.
-        let task = try await host.context.taskBoard.create(title: "Waitable task")
+        let task = try await host.context.workBoard.create(title: "Waitable task")
         _ = try await manager.startTask(threadID: ownerID, taskID: task.id, timeout: .seconds(5))
-        _ = try await host.context.taskBoard.update(id: task.id, actor: "worker", status: .done)
+        _ = try await host.context.workBoard.update(id: task.id, actor: "worker", status: .done)
         for _ in 0..<30 where !wakes.entries.contains(where: { $0.message.contains("task=\(task.id)") }) {
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -253,7 +253,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         let deliveries = OSAllocatedUnfairLock(initialState: [CommandReceipt]())
         let processor = host.context.processor
         func restore(lostAcknowledgement: Bool) async -> WaitManager {
-            let manager = WaitManager(processor: processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            let manager = WaitManager(processor: processor, workBoard: host.context.workBoard, observer: host.context.observer,
                                       persistencePath: path) { thread, text, id in
                 let receipt = try await processor.submit(.sendMessage(threadID: thread, message: MessageInput(text: text),
                                                                       delivery: .queue, route: nil), origin: .system, id: id)
@@ -304,7 +304,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
 
         let wakes = RecordingWakeBox()
         let first = WaitManager(
-            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            processor: host.context.processor, workBoard: host.context.workBoard, observer: host.context.observer,
             armingWindow: .milliseconds(150), persistencePath: persistPath,
             wakeThread: { id, msg, _ in wakes.append(thread: id, message: msg) }
         )
@@ -327,7 +327,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         // The next host generation wakes the owner once with a failed receipt.
         let wakes2 = RecordingWakeBox()
         let second = WaitManager(
-            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            processor: host.context.processor, workBoard: host.context.workBoard, observer: host.context.observer,
             armingWindow: .milliseconds(150), persistencePath: persistPath,
             wakeThread: { id, msg, _ in wakes2.append(thread: id, message: msg) }
         )
@@ -343,7 +343,7 @@ private struct NoopPowerBackend: PowerAssertionBackend {
 
         await second.stop()
         let third = WaitManager(
-            processor: host.context.processor, taskBoard: host.context.taskBoard, observer: host.context.observer,
+            processor: host.context.processor, workBoard: host.context.workBoard, observer: host.context.observer,
             persistencePath: persistPath, wakeThread: { _, _, _ in Issue.record("a delivered wake must not replay") }
         )
         await third.recoverInterruptedJobs()
@@ -472,14 +472,14 @@ private struct NoopPowerBackend: PowerAssertionBackend {
         let toolNames = (listed.json?["result"]?["tools"]?.array ?? []).compactMap { $0["name"]?.string }
         #expect(toolNames.contains("veil_wait_start"))
         #expect(toolNames.contains("veil_window_run"))
-        #expect(toolNames.contains("veil_task_create"))
+        #expect(toolNames.contains("veil_work_create"))
         #expect(toolNames.contains("veil_share"))
         #expect(toolNames.contains("veil_secret_exec"))
 
-        // Invoke veil_task_create and veil_window_run over HTTP MCP.
-        let taskCall = try await rpc(body: #"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"veil_task_create","arguments":{"title":"MCP task"}}}"#)
+        // Invoke veil_work_create and veil_window_run over HTTP MCP.
+        let taskCall = try await rpc(body: #"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"veil_work_create","arguments":{"title":"MCP task"}}}"#)
         #expect(taskCall.status == 200)
-        let createdTasks = try await host.context.taskBoard.list()
+        let createdTasks = try await host.context.workBoard.list()
         #expect(createdTasks.contains { $0.title == "MCP task" })
 
         let windowCall = try await rpc(body: #"{"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"veil_window_run","arguments":{"kind":"heavy","command":"echo mcp-ok"}}}"#)

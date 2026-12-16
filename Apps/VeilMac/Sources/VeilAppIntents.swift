@@ -67,7 +67,7 @@ struct VeilAppShortcuts: AppShortcutsProvider {
             intent: StartVeilThreadIntent(),
             phrases: ["Start a new thread in \(.applicationName)"],
             shortTitle: "intent.new_thread.short",
-            systemImageName: "plus.bubble"
+            systemImageName: "square.and.pencil"
         )
     }
 }

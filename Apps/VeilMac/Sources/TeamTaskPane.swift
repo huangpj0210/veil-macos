@@ -27,19 +27,43 @@ struct TeamTaskPane: View {
     private var thread: VPThreadSummary? { host.shell.threads[threadID] }
 
     private func taskPicker(_ current: VPThreadSummary) -> some View {
+        let chatID = !current.parentThreadID.isEmpty
+            ? current.parentThreadID
+            : (host.shell.task(forThread: current.id)?.source.chatID ?? "")
+        let chatTasks = chatID.isEmpty ? [:] : TeamPlan.chatTasks(for: chatID, shell: host.shell.model)
         let groups = TeamPlan.tasks(in: current.parentThreadID, threads: Array(host.shell.threads.values))
         return Menu {
-            ForEach(TeamPlan.TaskGroup.allCases, id: \.self) { group in
-                if let tasks = groups[group] {
-                    Section(group.title) {
-                        ForEach(tasks, id: \.id) { task in
-                            let name = TeamPlan.roleDisplay(for: task, in: host.team.model)?.text ?? ""
-                            let label = [name, VeilLabels.title(task)].filter { !$0.isEmpty }.joined(separator: " · ")
-                            Button { selectTask(task.id) } label: {
-                                if task.id == threadID {
-                                    Label { Text(verbatim: label) } icon: { Image(systemName: "checkmark") }
-                                } else {
-                                    Text(verbatim: label)
+            if !chatTasks.isEmpty {
+                ForEach(TeamPlan.ChatTaskGroup.allCases, id: \.self) { group in
+                    if let tasks = chatTasks[group], !tasks.isEmpty {
+                        Section(group.title) {
+                            ForEach(tasks.filter { !$0.threadID.isEmpty }, id: \.id) { task in
+                                let name = TaskStageStyle.assigneeName(for: task, host: host)
+                                let label = [name, task.title].filter { !$0.isEmpty }.joined(separator: " · ")
+                                Button { selectTask(task.threadID) } label: {
+                                    if task.threadID == threadID {
+                                        Label { Text(verbatim: label) } icon: { Image(systemName: "checkmark") }
+                                    } else {
+                                        Text(verbatim: label)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ForEach(TeamPlan.TaskGroup.allCases, id: \.self) { group in
+                    if let tasks = groups[group] {
+                        Section(group.title) {
+                            ForEach(tasks, id: \.id) { task in
+                                let name = TeamPlan.roleDisplay(for: task, in: host.team.model)?.text ?? ""
+                                let label = [name, VeilLabels.title(task)].filter { !$0.isEmpty }.joined(separator: " · ")
+                                Button { selectTask(task.id) } label: {
+                                    if task.id == threadID {
+                                        Label { Text(verbatim: label) } icon: { Image(systemName: "checkmark") }
+                                    } else {
+                                        Text(verbatim: label)
+                                    }
                                 }
                             }
                         }
@@ -67,6 +91,11 @@ struct TeamTaskPane: View {
                     taskPicker(thread)
                 }
                 Spacer(minLength: 8)
+                if let taskID = thread?.taskID, !taskID.isEmpty {
+                    Button("task.action.details") { window.presentedTaskID = taskID }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
                 Button("team.task.open_thread") { window.go(.thread(threadID)) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

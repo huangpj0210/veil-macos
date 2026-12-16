@@ -562,6 +562,19 @@ public nonisolated struct VPEmpty: Sendable {
   public init() {}
 }
 
+/// host.database.archive: archives an incompatible database on user confirmation (HOST-08).
+public nonisolated struct VPHostDatabaseArchiveResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var archivedPath: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// host.info
 public nonisolated struct VPHostInfo: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -811,6 +824,8 @@ public nonisolated struct VPShellSnapshot: Sendable {
   /// Clears the value of `setup`. Subsequent reads from it will return its default value.
   public mutating func clearSetup() {self._setup = nil}
 
+  public var tasks: [VPTaskSummary] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -855,6 +870,12 @@ public nonisolated struct VPShellDelta: Sendable {
   public var removedProviderIds: [String] = []
 
   public var removedProjectIds: [String] = []
+
+  /// Active tasks to insert or replace, emitted in the same frame as thread updates.
+  public var tasks: [VPTaskSummary] = []
+
+  /// Tasks that left the active set (done, cancelled, archived).
+  public var inactiveTaskIds: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1464,6 +1485,21 @@ public nonisolated struct VPThreadDraftResponse: Sendable {
   public init() {}
 
   fileprivate var _draft: VPThreadDraft? = nil
+}
+
+/// thread.rename (VP-04, THR-18)
+public nonisolated struct VPThreadRenameRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var threadID: String = String()
+
+  public var title: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// thread.setLifecycle
@@ -3483,8 +3519,8 @@ public nonisolated struct VPShareAnswerResponse: Sendable {
   fileprivate var _share: VPShareCard? = nil
 }
 
-/// task.list / task.create / task.update / task.slots: Task DAG with claims & slots.
-public nonisolated struct VPTaskListRequest: Sendable {
+/// work.list / work.create / work.update / work.slots: Agent collaboration workboard (DAG with claims & slots).
+public nonisolated struct VPWorkListRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3502,7 +3538,7 @@ public nonisolated struct VPTaskListRequest: Sendable {
   public init() {}
 }
 
-public nonisolated struct VPTaskItem: Sendable {
+public nonisolated struct VPWorkItem: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3544,19 +3580,19 @@ public nonisolated struct VPTaskItem: Sendable {
   public init() {}
 }
 
-public nonisolated struct VPTaskListResponse: Sendable {
+public nonisolated struct VPWorkListResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var tasks: [VPTaskItem] = []
+  public var items: [VPWorkItem] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 }
 
-public nonisolated struct VPTaskCreateRequest: Sendable {
+public nonisolated struct VPWorkCreateRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3580,12 +3616,12 @@ public nonisolated struct VPTaskCreateRequest: Sendable {
   public init() {}
 }
 
-public nonisolated struct VPTaskUpdateRequest: Sendable {
+public nonisolated struct VPWorkUpdateRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var taskID: String = String()
+  public var workID: String = String()
 
   public var actor: String = String()
 
@@ -3627,28 +3663,28 @@ public nonisolated struct VPTaskUpdateRequest: Sendable {
   fileprivate var _claim: Bool? = nil
 }
 
-public nonisolated struct VPTaskItemResponse: Sendable {
+public nonisolated struct VPWorkItemResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var task: VPTaskItem {
-    get {_task ?? VPTaskItem()}
-    set {_task = newValue}
+  public var item: VPWorkItem {
+    get {_item ?? VPWorkItem()}
+    set {_item = newValue}
   }
-  /// Returns true if `task` has been explicitly set.
-  public var hasTask: Bool {self._task != nil}
-  /// Clears the value of `task`. Subsequent reads from it will return its default value.
-  public mutating func clearTask() {self._task = nil}
+  /// Returns true if `item` has been explicitly set.
+  public var hasItem: Bool {self._item != nil}
+  /// Clears the value of `item`. Subsequent reads from it will return its default value.
+  public mutating func clearItem() {self._item = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _task: VPTaskItem? = nil
+  fileprivate var _item: VPWorkItem? = nil
 }
 
-public nonisolated struct VPTaskSlotsRequest: Sendable {
+public nonisolated struct VPWorkSlotsRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3670,7 +3706,7 @@ public nonisolated struct VPTaskSlotsRequest: Sendable {
   public init() {}
 }
 
-public nonisolated struct VPTaskSlotsResponse: Sendable {
+public nonisolated struct VPWorkSlotsResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
@@ -3681,7 +3717,7 @@ public nonisolated struct VPTaskSlotsResponse: Sendable {
 
   public var activeCount: UInt32 = 0
 
-  public var readyToStart: [VPTaskItem] = []
+  public var readyToStart: [VPWorkItem] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -4278,6 +4314,36 @@ nonisolated extension VPEmpty: SwiftProtobuf.Message, SwiftProtobuf._MessageImpl
   }
 }
 
+nonisolated extension VPHostDatabaseArchiveResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HostDatabaseArchiveResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}archived_path\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.archivedPath) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.archivedPath.isEmpty {
+      try visitor.visitSingularStringField(value: self.archivedPath, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPHostDatabaseArchiveResponse, rhs: VPHostDatabaseArchiveResponse) -> Bool {
+    if lhs.archivedPath != rhs.archivedPath {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension VPHostInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HostInfo"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}host_name\0\u{3}app_version\0\u{3}protocol_version\0\u{3}started_at_ms\0\u{1}power\0")
@@ -4680,7 +4746,7 @@ nonisolated extension VPShellSubscribeRequest: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension VPShellSnapshot: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ShellSnapshot"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}projects\0\u{1}threads\0\u{1}providers\0\u{1}counts\0\u{1}setup\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}projects\0\u{1}threads\0\u{1}providers\0\u{1}counts\0\u{1}setup\0\u{1}tasks\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4693,6 +4759,7 @@ nonisolated extension VPShellSnapshot: SwiftProtobuf.Message, SwiftProtobuf._Mes
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.providers) }()
       case 4: try { try decoder.decodeSingularMessageField(value: &self._counts) }()
       case 5: try { try decoder.decodeSingularMessageField(value: &self._setup) }()
+      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.tasks) }()
       default: break
       }
     }
@@ -4718,6 +4785,9 @@ nonisolated extension VPShellSnapshot: SwiftProtobuf.Message, SwiftProtobuf._Mes
     try { if let v = self._setup {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     } }()
+    if !self.tasks.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tasks, fieldNumber: 6)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4727,6 +4797,7 @@ nonisolated extension VPShellSnapshot: SwiftProtobuf.Message, SwiftProtobuf._Mes
     if lhs.providers != rhs.providers {return false}
     if lhs._counts != rhs._counts {return false}
     if lhs._setup != rhs._setup {return false}
+    if lhs.tasks != rhs.tasks {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4734,7 +4805,7 @@ nonisolated extension VPShellSnapshot: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension VPShellDelta: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ShellDelta"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}projects\0\u{1}threads\0\u{3}inactive_thread_ids\0\u{1}providers\0\u{1}counts\0\u{1}setup\0\u{3}removed_provider_ids\0\u{3}removed_project_ids\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}projects\0\u{1}threads\0\u{3}inactive_thread_ids\0\u{1}providers\0\u{1}counts\0\u{1}setup\0\u{3}removed_provider_ids\0\u{3}removed_project_ids\0\u{1}tasks\0\u{3}inactive_task_ids\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4750,6 +4821,8 @@ nonisolated extension VPShellDelta: SwiftProtobuf.Message, SwiftProtobuf._Messag
       case 6: try { try decoder.decodeSingularMessageField(value: &self._setup) }()
       case 7: try { try decoder.decodeRepeatedStringField(value: &self.removedProviderIds) }()
       case 8: try { try decoder.decodeRepeatedStringField(value: &self.removedProjectIds) }()
+      case 9: try { try decoder.decodeRepeatedMessageField(value: &self.tasks) }()
+      case 10: try { try decoder.decodeRepeatedStringField(value: &self.inactiveTaskIds) }()
       default: break
       }
     }
@@ -4784,6 +4857,12 @@ nonisolated extension VPShellDelta: SwiftProtobuf.Message, SwiftProtobuf._Messag
     if !self.removedProjectIds.isEmpty {
       try visitor.visitRepeatedStringField(value: self.removedProjectIds, fieldNumber: 8)
     }
+    if !self.tasks.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tasks, fieldNumber: 9)
+    }
+    if !self.inactiveTaskIds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.inactiveTaskIds, fieldNumber: 10)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4796,6 +4875,8 @@ nonisolated extension VPShellDelta: SwiftProtobuf.Message, SwiftProtobuf._Messag
     if lhs._setup != rhs._setup {return false}
     if lhs.removedProviderIds != rhs.removedProviderIds {return false}
     if lhs.removedProjectIds != rhs.removedProjectIds {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.inactiveTaskIds != rhs.inactiveTaskIds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -6043,6 +6124,41 @@ nonisolated extension VPThreadDraftResponse: SwiftProtobuf.Message, SwiftProtobu
     if lhs.revision != rhs.revision {return false}
     if lhs._draft != rhs._draft {return false}
     if lhs.conflict != rhs.conflict {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPThreadRenameRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ThreadRenameRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}thread_id\0\u{1}title\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.threadID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.title) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.threadID.isEmpty {
+      try visitor.visitSingularStringField(value: self.threadID, fieldNumber: 1)
+    }
+    if !self.title.isEmpty {
+      try visitor.visitSingularStringField(value: self.title, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPThreadRenameRequest, rhs: VPThreadRenameRequest) -> Bool {
+    if lhs.threadID != rhs.threadID {return false}
+    if lhs.title != rhs.title {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -10104,8 +10220,8 @@ nonisolated extension VPShareAnswerResponse: SwiftProtobuf.Message, SwiftProtobu
   }
 }
 
-nonisolated extension VPTaskListRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskListRequest"
+nonisolated extension VPWorkListRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkListRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}parent_id\0\u{3}project_id\0\u{3}ready_only\0\u{3}include_finished\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -10139,7 +10255,7 @@ nonisolated extension VPTaskListRequest: SwiftProtobuf.Message, SwiftProtobuf._M
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskListRequest, rhs: VPTaskListRequest) -> Bool {
+  public static func ==(lhs: VPWorkListRequest, rhs: VPWorkListRequest) -> Bool {
     if lhs.parentID != rhs.parentID {return false}
     if lhs.projectID != rhs.projectID {return false}
     if lhs.readyOnly != rhs.readyOnly {return false}
@@ -10149,8 +10265,8 @@ nonisolated extension VPTaskListRequest: SwiftProtobuf.Message, SwiftProtobuf._M
   }
 }
 
-nonisolated extension VPTaskItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskItem"
+nonisolated extension VPWorkItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkItem"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}project_id\0\u{3}parent_id\0\u{1}title\0\u{1}body\0\u{1}status\0\u{1}priority\0\u{3}blocked_by\0\u{1}labels\0\u{3}owner_status\0\u{3}claim_holder\0\u{3}claim_epoch\0\u{3}linked_threads\0\u{3}linked_commits\0\u{3}created_at_ms\0\u{3}updated_at_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -10232,7 +10348,7 @@ nonisolated extension VPTaskItem: SwiftProtobuf.Message, SwiftProtobuf._MessageI
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskItem, rhs: VPTaskItem) -> Bool {
+  public static func ==(lhs: VPWorkItem, rhs: VPWorkItem) -> Bool {
     if lhs.id != rhs.id {return false}
     if lhs.projectID != rhs.projectID {return false}
     if lhs.parentID != rhs.parentID {return false}
@@ -10254,9 +10370,9 @@ nonisolated extension VPTaskItem: SwiftProtobuf.Message, SwiftProtobuf._MessageI
   }
 }
 
-nonisolated extension VPTaskListResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskListResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tasks\0")
+nonisolated extension VPWorkListResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkListResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}items\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10264,28 +10380,28 @@ nonisolated extension VPTaskListResponse: SwiftProtobuf.Message, SwiftProtobuf._
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.tasks) }()
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.items) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.tasks.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.tasks, fieldNumber: 1)
+    if !self.items.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.items, fieldNumber: 1)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskListResponse, rhs: VPTaskListResponse) -> Bool {
-    if lhs.tasks != rhs.tasks {return false}
+  public static func ==(lhs: VPWorkListResponse, rhs: VPWorkListResponse) -> Bool {
+    if lhs.items != rhs.items {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
 }
 
-nonisolated extension VPTaskCreateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskCreateRequest"
+nonisolated extension VPWorkCreateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkCreateRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{1}body\0\u{3}parent_id\0\u{3}project_id\0\u{1}priority\0\u{3}blocked_by\0\u{1}labels\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -10331,7 +10447,7 @@ nonisolated extension VPTaskCreateRequest: SwiftProtobuf.Message, SwiftProtobuf.
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskCreateRequest, rhs: VPTaskCreateRequest) -> Bool {
+  public static func ==(lhs: VPWorkCreateRequest, rhs: VPWorkCreateRequest) -> Bool {
     if lhs.title != rhs.title {return false}
     if lhs.body != rhs.body {return false}
     if lhs.parentID != rhs.parentID {return false}
@@ -10344,9 +10460,9 @@ nonisolated extension VPTaskCreateRequest: SwiftProtobuf.Message, SwiftProtobuf.
   }
 }
 
-nonisolated extension VPTaskUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskUpdateRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}task_id\0\u{1}actor\0\u{1}status\0\u{1}claim\0\u{3}force_takeover\0\u{3}release_claim\0\u{1}note\0\u{3}owner_status\0\u{3}blocked_by\0\u{3}set_blocked_by\0\u{1}body\0\u{1}priority\0\u{3}link_thread\0\u{3}link_commit\0")
+nonisolated extension VPWorkUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkUpdateRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}work_id\0\u{1}actor\0\u{1}status\0\u{1}claim\0\u{3}force_takeover\0\u{3}release_claim\0\u{1}note\0\u{3}owner_status\0\u{3}blocked_by\0\u{3}set_blocked_by\0\u{1}body\0\u{1}priority\0\u{3}link_thread\0\u{3}link_commit\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10354,7 +10470,7 @@ nonisolated extension VPTaskUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf.
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.taskID) }()
+      case 1: try { try decoder.decodeSingularStringField(value: &self.workID) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.actor) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.status) }()
       case 4: try { try decoder.decodeSingularBoolField(value: &self._claim) }()
@@ -10378,8 +10494,8 @@ nonisolated extension VPTaskUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf.
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.taskID.isEmpty {
-      try visitor.visitSingularStringField(value: self.taskID, fieldNumber: 1)
+    if !self.workID.isEmpty {
+      try visitor.visitSingularStringField(value: self.workID, fieldNumber: 1)
     }
     if !self.actor.isEmpty {
       try visitor.visitSingularStringField(value: self.actor, fieldNumber: 2)
@@ -10423,8 +10539,8 @@ nonisolated extension VPTaskUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf.
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskUpdateRequest, rhs: VPTaskUpdateRequest) -> Bool {
-    if lhs.taskID != rhs.taskID {return false}
+  public static func ==(lhs: VPWorkUpdateRequest, rhs: VPWorkUpdateRequest) -> Bool {
+    if lhs.workID != rhs.workID {return false}
     if lhs.actor != rhs.actor {return false}
     if lhs.status != rhs.status {return false}
     if lhs._claim != rhs._claim {return false}
@@ -10443,9 +10559,9 @@ nonisolated extension VPTaskUpdateRequest: SwiftProtobuf.Message, SwiftProtobuf.
   }
 }
 
-nonisolated extension VPTaskItemResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskItemResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0")
+nonisolated extension VPWorkItemResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkItemResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}item\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10453,7 +10569,7 @@ nonisolated extension VPTaskItemResponse: SwiftProtobuf.Message, SwiftProtobuf._
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularMessageField(value: &self._task) }()
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._item) }()
       default: break
       }
     }
@@ -10464,21 +10580,21 @@ nonisolated extension VPTaskItemResponse: SwiftProtobuf.Message, SwiftProtobuf._
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
-    try { if let v = self._task {
+    try { if let v = self._item {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
     } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskItemResponse, rhs: VPTaskItemResponse) -> Bool {
-    if lhs._task != rhs._task {return false}
+  public static func ==(lhs: VPWorkItemResponse, rhs: VPWorkItemResponse) -> Bool {
+    if lhs._item != rhs._item {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
 }
 
-nonisolated extension VPTaskSlotsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskSlotsRequest"
+nonisolated extension VPWorkSlotsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkSlotsRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}lane_id\0\u{1}limit\0\u{1}driver\0\u{1}model\0\u{1}effort\0\u{1}preview\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -10520,7 +10636,7 @@ nonisolated extension VPTaskSlotsRequest: SwiftProtobuf.Message, SwiftProtobuf._
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskSlotsRequest, rhs: VPTaskSlotsRequest) -> Bool {
+  public static func ==(lhs: VPWorkSlotsRequest, rhs: VPWorkSlotsRequest) -> Bool {
     if lhs.laneID != rhs.laneID {return false}
     if lhs.limit != rhs.limit {return false}
     if lhs.driver != rhs.driver {return false}
@@ -10532,8 +10648,8 @@ nonisolated extension VPTaskSlotsRequest: SwiftProtobuf.Message, SwiftProtobuf._
   }
 }
 
-nonisolated extension VPTaskSlotsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".TaskSlotsResponse"
+nonisolated extension VPWorkSlotsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".WorkSlotsResponse"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}lane_id\0\u{1}limit\0\u{3}active_count\0\u{3}ready_to_start\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
@@ -10567,7 +10683,7 @@ nonisolated extension VPTaskSlotsResponse: SwiftProtobuf.Message, SwiftProtobuf.
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: VPTaskSlotsResponse, rhs: VPTaskSlotsResponse) -> Bool {
+  public static func ==(lhs: VPWorkSlotsResponse, rhs: VPWorkSlotsResponse) -> Bool {
     if lhs.laneID != rhs.laneID {return false}
     if lhs.limit != rhs.limit {return false}
     if lhs.activeCount != rhs.activeCount {return false}

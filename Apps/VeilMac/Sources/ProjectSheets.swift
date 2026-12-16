@@ -33,11 +33,14 @@ struct RenameProjectSheet: View {
                         .font(.headline)
                         .foregroundStyle(VeilTheme.primaryText)
                     if !project.rootPath.isEmpty {
-                        Text(verbatim: (project.rootPath as NSString).abbreviatingWithTildeInPath)
+                        let label = project.displayName(in: host.shell.projects)
+                        Text(verbatim: project.rootPath)
                             .font(.caption.monospaced())
                             .foregroundStyle(VeilTheme.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .help(Text(verbatim: project.rootPath))
+                            .accessibilityLabel(Text(verbatim: "\(label), \(project.rootPath)"))
                     }
                 }
             }

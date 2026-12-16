@@ -29,6 +29,7 @@ extension EngineStore {
         public var projects: [ProjectRecord]
         public var threads: [ThreadRecord]
         public var instances: [InstanceRecord]
+        public var tasks: [TaskRecord]
     }
 
     public static let activeGroups: [ThreadGroup] = [.pinned, .needsYou, .inProgress]
@@ -43,7 +44,9 @@ extension EngineStore {
                 projects: try Data.fetchAll(db, sql: "SELECT data FROM project ORDER BY id").map { try Self.decode(ProjectRecord.self, $0) },
                 threads: try Data.fetchAll(db, sql: "SELECT data FROM thread WHERE grp IN (?, ?, ?) ORDER BY updated_at DESC",
                                            arguments: StatementArguments(groups)).map { try Self.decode(ThreadRecord.self, $0) },
-                instances: try Data.fetchAll(db, sql: "SELECT data FROM instance ORDER BY id").map { try Self.decode(InstanceRecord.self, $0) })
+                instances: try Data.fetchAll(db, sql: "SELECT data FROM instance ORDER BY id").map { try Self.decode(InstanceRecord.self, $0) },
+                tasks: try Data.fetchAll(db, sql: "SELECT data FROM task WHERE archived = 0 AND stage NOT IN ('done', 'cancelled') ORDER BY updated_at DESC")
+                    .map { try Self.decode(TaskRecord.self, $0) })
         }
     }
 

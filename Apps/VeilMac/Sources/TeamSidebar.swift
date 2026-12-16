@@ -23,7 +23,8 @@ struct TeamSidebar: View {
         }
         let rows = TeamPlan.chatRows(chats, threads: host.shell.threads, lastSeenAtMs: TeamSeen.shared.lastSeen)
         VStack(alignment: .leading, spacing: 0) {
-            DirectoryHeader(title: "team.chats", search: "team.search.chats", add: "team.chats.start", query: $query) {
+            DirectoryHeader(title: "team.chats", search: "team.search.chats", add: "team.chats.start",
+                            addIcon: "plus.bubble", query: $query) {
                 if host.team.members.isEmpty { window.go(.members) } else { startChat() }
             }
             ScrollView {
@@ -225,6 +226,7 @@ struct DirectoryHeader: View {
     let title: LocalizedStringKey
     let search: LocalizedStringKey
     let add: LocalizedStringKey
+    let addIcon: String
     @Binding var query: String
     let action: () -> Void
     @State private var searching = false
@@ -238,7 +240,7 @@ struct DirectoryHeader: View {
                     searching.toggle()
                     if !searching { query = "" }
                 }
-                circleButton("plus", add, action: action)
+                circleButton(addIcon, add, action: action)
             }
             .frame(height: 56)
             if searching {

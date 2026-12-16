@@ -147,6 +147,8 @@ public enum Effect: Codable, Sendable, Equatable {
     case captureCheckpoint(CaptureCheckpointEffect)
     case verifyPipeline(ThreadID, ItemID)
     case summarize(ThreadID, TurnID)
+    case generateTitle(threadID: ThreadID, taskID: TaskID?, prompt: String)
+    case taskDelivered(taskID: TaskID, deliveryID: TaskDeliveryID)
     case preserveWorktreeRecovery(PreserveWorktreeRecoveryEffect)
     case startTurn(StartTurnEffect)
     case steerTurn(sessionID: SessionID, turnID: TurnID, input: TurnInput)
@@ -159,7 +161,7 @@ public enum Effect: Codable, Sendable, Equatable {
     /// not replayed, after a host restart (§6.2).
     public var isProcessBound: Bool {
         switch self {
-        case .summarize, .verifyPipeline, .startTurn, .steerTurn, .interruptTurn, .deliverDecision, .setRuntimeMode, .closeSession: true
+        case .summarize, .generateTitle, .taskDelivered, .verifyPipeline, .startTurn, .steerTurn, .interruptTurn, .deliverDecision, .setRuntimeMode, .closeSession: true
         case .prepareWorkspace, .captureCheckpoint, .preserveWorktreeRecovery: false
         }
     }

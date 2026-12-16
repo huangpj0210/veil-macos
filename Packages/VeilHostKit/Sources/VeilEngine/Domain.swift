@@ -483,6 +483,12 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var chat: ChatBinding? = nil
     /// The team member of the active or latest turn; nil outside chats.
     public var lastMemberID: String? = nil
+    /// Bound engineering task, if this thread is the main thread of a task (ENG-03).
+    public var taskID: TaskID? = nil
+    /// True once the user explicitly renamed the thread; blocks automatic titles (VP-04).
+    public var userRenamed: Bool = false
+    /// Bounded first user prompt text for hover tooltips (THR-17).
+    public var initialPrompt: String? = nil
 }
 
 /// Occupancy of a single native context, never accumulated across requests.

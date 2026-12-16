@@ -24,29 +24,45 @@ extension TeamService {
         return role
     }
 
-    /// What a member doing a task is told (MA-52): who it is, who handed the
-    /// task out and in which conversation, and where it works.
+    /// What a member doing a task is told (MA-52, HS-02): either a teammate-delegated
+    /// task/answer, or a user-assigned engineering task.
     func taskBrief(for effect: StartTurnEffect, member: VPTeamMember) async throws -> MemberBrief? {
         guard let ref = effect.member else { return nil }
         let threadID = effect.threadID
-        let handed = await processor.read { state -> (from: String?, chat: ThreadID?, worktree: Bool, question: Bool)? in
-            guard let thread = state.threads[threadID], let job = thread.delegation else { return nil }
-            return (job.returnTo?.member?.name ?? state.turns[job.source]?.role?.member?.name, job.parent,
-                    thread.projectID != nil, job.question == true)
-        }
-        guard let handed else { return nil }
-        let chat = try handed.chat.flatMap { try self.chat(threadID: $0) }
         let current = MemberRef(id: member.id, name: member.name, revision: Int(member.revision),
                                 canDelegate: ref.canDelegate && member.canDelegate, exchangeDepth: ref.exchangeDepth)
-        // An answer only answers (MA-53): it is told who asked and that it cannot act.
-        if handed.question {
-            return MemberBrief.make(answer: .init(member: current, duty: member.duty, handbook: member.handbook,
-                                                   from: handed.from ?? member.name, group: chat?.kind == .group ? chat?.title : nil))
-        }
-        // A task in a project works with the member's notes for that project.
         let notes = Self.notes(try memoryText(memberID: member.id, projectID: effect.projectID?.rawValue ?? ""))
-        return MemberBrief.make(task: .init(member: current, duty: member.duty, handbook: member.handbook,
-                                            from: handed.from ?? member.name, chatTitle: chat?.title ?? "", worktree: handed.worktree,
-                                            notes: notes))
+
+        let context = await processor.read { state -> (delegation: (from: String?, chat: ThreadID?, worktree: Bool, question: Bool)?,
+                                                       userTask: (title: String, criteria: String, workspaceMode: WorkspaceMode, branch: String?)?) in
+            guard let thread = state.threads[threadID] else { return (nil, nil) }
+            if let job = thread.delegation {
+                return ((job.returnTo?.member?.name ?? state.turns[job.source]?.role?.member?.name,
+                         job.parent, thread.projectID != nil, job.question == true), nil)
+            }
+            if let taskID = thread.taskID, let task = state.tasks[taskID] {
+                return (nil, (task.title, task.acceptanceCriteria, thread.workspaceMode, thread.workspace.branch))
+            }
+            return (nil, nil)
+        }
+
+        if let handed = context.delegation {
+            let chat = try handed.chat.flatMap { try self.chat(threadID: $0) }
+            if handed.question {
+                return MemberBrief.make(answer: .init(member: current, duty: member.duty, handbook: member.handbook,
+                                                       from: handed.from ?? member.name, group: chat?.kind == .group ? chat?.title : nil))
+            }
+            return MemberBrief.make(task: .init(member: current, duty: member.duty, handbook: member.handbook,
+                                                from: handed.from ?? member.name, chatTitle: chat?.title ?? "", worktree: handed.worktree,
+                                                notes: notes))
+        }
+        if let userTask = context.userTask {
+            return MemberBrief.make(userTask: .init(
+                member: current, duty: member.duty, handbook: member.handbook,
+                taskTitle: userTask.title, acceptanceCriteria: userTask.criteria,
+                workspaceMode: userTask.workspaceMode, branch: userTask.branch, notes: notes
+            ))
+        }
+        return nil
     }
 }

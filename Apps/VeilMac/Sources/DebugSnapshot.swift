@@ -5,7 +5,8 @@ import Darwin
 /// Development only: `-VeilSnapshot /path/prefix` makes the app write a PNG of
 /// its main window every two seconds (`prefix-latest.png`), so layouts can be
 /// checked without screen-recording access; `-VeilAppearance dark|light`
-/// forces an appearance for them. Release builds do not contain it.
+/// forces an appearance for them, and `-VeilSnapshotSize WxH` resizes restored
+/// main windows once before the first snapshot. Release builds do not contain it.
 @MainActor
 enum DebugSnapshot {
     private static var started = false
@@ -18,11 +19,25 @@ enum DebugSnapshot {
         }
         guard !started, let prefix = UserDefaults.standard.string(forKey: "VeilSnapshot") else { return }
         started = true
+        let initialSize = UserDefaults.standard.string(forKey: "VeilSnapshotSize").flatMap { parseSize($0) }
         Task { @MainActor in
+            var pendingSize = initialSize
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 // The largest window is `prefix-latest.png`; sheets and others follow as `-2`, `-3`…
-                let windows = NSApp.windows.filter { $0.isVisible && $0.contentView != nil }.sorted { $0.frame.width > $1.frame.width }
+                var windows = visibleWindows()
+                if let size = pendingSize {
+                    let mainWindows = windows.filter { isMainWindow($0) }
+                    if !mainWindows.isEmpty {
+                        for window in mainWindows {
+                            applySize(size, to: window)
+                        }
+                        pendingSize = nil
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { break }
+                        windows = visibleWindows()
+                    }
+                }
                 for (index, window) in windows.enumerated() {
                     guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
                     view.cacheDisplay(in: view.bounds, to: rep)
@@ -36,6 +51,51 @@ enum DebugSnapshot {
                 }
             }
         }
+    }
+
+    private static func visibleWindows() -> [NSWindow] {
+        NSApp.windows
+            .filter { $0.isVisible && $0.contentView != nil }
+            .sorted { $0.frame.width > $1.frame.width }
+    }
+
+    private static func parseSize(_ value: String) -> NSSize? {
+        let parts = value.lowercased().split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let width = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+              let height = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+              width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return nil
+        }
+        return NSSize(width: width, height: height)
+    }
+
+    private static func isMainWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel)
+            && window.level == .normal
+            && window.sheetParent == nil
+            && window.parent == nil
+            && window.canBecomeMain
+    }
+
+    private static func applySize(_ size: NSSize, to window: NSWindow) {
+        let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first
+        var targetSize = size
+        if let visible = screen?.visibleFrame {
+            targetSize.width = min(targetSize.width, visible.width)
+            targetSize.height = min(targetSize.height, visible.height)
+        }
+        var origin = NSPoint(
+            x: window.frame.minX,
+            y: window.frame.maxY - targetSize.height
+        )
+        if let visible = screen?.visibleFrame {
+            origin.x = max(visible.minX, min(origin.x, visible.maxX - targetSize.width))
+            origin.y = min(visible.maxY - targetSize.height, max(origin.y, visible.minY))
+        }
+        window.setFrame(NSRect(origin: origin, size: targetSize), display: true)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
     }
 
     private typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?

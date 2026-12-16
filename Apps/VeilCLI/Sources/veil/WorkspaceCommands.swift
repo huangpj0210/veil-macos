@@ -125,6 +125,7 @@ struct WaitCommand: AsyncParsableCommand {
                     $0.all = all
                 })
                 try emit(response, options) {
+                    if response.jobs.isEmpty { print(L("cli.wait.empty")) }
                     for job in response.jobs {
                         print("\(job.id)  \(job.kind)  \(job.state)  \(job.label)")
                     }
@@ -196,6 +197,7 @@ struct ShareCommand: AsyncParsableCommand {
                     $0.unreadOnly = unread
                 })
                 try emit(response, options) {
+                    if response.shares.isEmpty { print(L("cli.share.empty")) }
                     for share in response.shares {
                         print("\(share.id)  \(share.status)  \(share.title)")
                     }
@@ -229,9 +231,9 @@ struct ShareCommand: AsyncParsableCommand {
     }
 }
 
-struct TaskCommand: AsyncParsableCommand {
+struct WorkCommand: AsyncParsableCommand {
     static var configuration: CommandConfiguration {
-        CommandConfiguration(commandName: "task", abstract: L("cli.task.abstract"), subcommands: [List.self, Create.self, Update.self, Slots.self])
+        CommandConfiguration(commandName: "work", abstract: L("cli.task.abstract"), subcommands: [List.self, Create.self, Update.self, Slots.self])
     }
 
     struct List: AsyncParsableCommand {
@@ -246,16 +248,19 @@ struct TaskCommand: AsyncParsableCommand {
             try await VeilCLI.run {
                 let client = try await connect(options)
                 let projectID = try await resolveProjectTarget(client, project)
-                let response: VPTaskListResponse = try await client.call(.taskList, VPTaskListRequest.with {
+                let response: VPWorkListResponse = try await client.call(.workList, VPWorkListRequest.with {
                     $0.projectID = projectID
                     $0.parentID = parent ?? ""
                     $0.readyOnly = ready
                     $0.includeFinished = all
                 })
                 try emit(response, options) {
-                    for task in response.tasks {
-                        let holder = task.claimHolder.isEmpty ? "-" : task.claimHolder
-                        print("\(task.id)  \(task.status)  \(task.priority)  [\(holder)]  \(task.title)")
+                    if response.items.isEmpty { print(L("cli.work.empty")) }
+                    for item in response.items {
+                        let holder = item.claimHolder.isEmpty ? "-" : item.claimHolder
+                        let dependencies = item.blockedBy.isEmpty ? "" :
+                            "  [\(L("cli.task.blocked_by")): \(item.blockedBy.joined(separator: ", "))]"
+                        print("\(item.id)  \(item.status)  \(item.priority)  [\(holder)]  \(item.title)\(dependencies)")
                     }
                 }
                 client.close()
@@ -277,7 +282,7 @@ struct TaskCommand: AsyncParsableCommand {
             try await VeilCLI.run {
                 let client = try await connect(options)
                 let projectID = try await resolveProjectTarget(client, project)
-                let response: VPTaskItemResponse = try await client.call(.taskCreate, VPTaskCreateRequest.with {
+                let response: VPWorkItemResponse = try await client.call(.workCreate, VPWorkCreateRequest.with {
                     $0.title = title
                     $0.body = body
                     $0.projectID = projectID
@@ -286,7 +291,7 @@ struct TaskCommand: AsyncParsableCommand {
                     $0.blockedBy = blockedBy
                 })
                 try emit(response, options) {
-                    print("\(response.task.id)  \(response.task.status)  \(response.task.title)")
+                    print("\(response.item.id)  \(response.item.status)  \(response.item.title)")
                 }
                 client.close()
             }
@@ -296,7 +301,7 @@ struct TaskCommand: AsyncParsableCommand {
     struct Update: AsyncParsableCommand {
         static var configuration: CommandConfiguration { CommandConfiguration(abstract: L("cli.task.update.abstract")) }
         @OptionGroup var options: GlobalOptions
-        @Argument(help: ArgumentHelp(L("cli.task.id"))) var taskID: String
+        @Argument(help: ArgumentHelp(L("cli.task.id"))) var workID: String
         @Option(name: .long, help: ArgumentHelp(L("cli.task.status"))) var status: String?
         @Flag(name: .long, help: ArgumentHelp(L("cli.task.claim"))) var claim = false
         @Flag(name: .long, help: ArgumentHelp(L("cli.task.release"))) var release = false
@@ -306,8 +311,8 @@ struct TaskCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
-                let response: VPTaskItemResponse = try await client.call(.taskUpdate, VPTaskUpdateRequest.with {
-                    $0.taskID = taskID
+                let response: VPWorkItemResponse = try await client.call(.workUpdate, VPWorkUpdateRequest.with {
+                    $0.workID = workID
                     $0.actor = actor
                     $0.status = status ?? ""
                     if claim { $0.claim = true }
@@ -315,7 +320,7 @@ struct TaskCommand: AsyncParsableCommand {
                     $0.note = note ?? ""
                 })
                 try emit(response, options) {
-                    print("\(response.task.id)  \(response.task.status)  \(response.task.title)")
+                    print("\(response.item.id)  \(response.item.status)  \(response.item.title)")
                 }
                 client.close()
             }
@@ -334,7 +339,7 @@ struct TaskCommand: AsyncParsableCommand {
         func run() async throws {
             try await VeilCLI.run {
                 let client = try await connect(options)
-                let response: VPTaskSlotsResponse = try await client.call(.taskSlots, VPTaskSlotsRequest.with {
+                let response: VPWorkSlotsResponse = try await client.call(.workSlots, VPWorkSlotsRequest.with {
                     $0.laneID = laneID
                     $0.limit = limit
                     $0.driver = driver ?? ""

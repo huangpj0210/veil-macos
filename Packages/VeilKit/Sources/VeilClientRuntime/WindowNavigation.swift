@@ -8,6 +8,12 @@ public protocol WindowNavigationRoute: Hashable, Sendable {
     var isConversation: Bool { get }
     static func threadRoute(_ id: String) -> Self
     static var defaultConversationRoute: Self { get }
+    /// Initial route when opening a new window (RT-08). Defaults to `defaultConversationRoute`.
+    static var initialRoute: Self { get }
+}
+
+public extension WindowNavigationRoute {
+    static var initialRoute: Self { defaultConversationRoute }
 }
 
 /// Pure navigation stack and split-pane state for a main window.
@@ -144,17 +150,24 @@ public enum ThreadDismissal {
     /// Threads that were previously in `previous.threads` (active shell set) and left in a shell delta.
     /// Checking `previous.threads[id] != nil` avoids closing a `.done` thread opened from the Board when
     /// a non-dismissing update (like toggling pin) arrives via `inactiveThreadIds`.
+    /// Bound task threads are excluded here because completing a task via acceptance (`done`) must keep
+    /// the thread open so the user sees the completed task bar and integration outlet (THR-20, §6.4);
+    /// archiving a task thread is handled via `didDeactivate` (lifecycle `.archived`) and explicit close.
     public static func deactivatedThreads(
         from previous: ShellModel,
         applying update: VPShellUpdate,
         to current: ShellModel
     ) -> Set<String> {
         guard previous.hasSnapshot, case let .delta(delta) = update.kind else { return [] }
-        return Set(delta.inactiveThreadIds.filter { previous.threads[$0] != nil && current.threads[$0] == nil })
+        return Set(delta.inactiveThreadIds.filter { id in
+            guard let prev = previous.threads[id], current.threads[id] == nil else { return false }
+            return prev.taskID.isEmpty
+        })
     }
 
     /// Whether an open `ThreadStore` transitioned into a dismissing lifecycle via a live delta.
     /// Snapshots return `false` so opening a `.done` thread from the Board or reconnecting never dismisses it.
+    /// Task threads transitioning to `.done` (via acceptance) also return `false` (THR-20).
     public static func didDeactivate(
         previousLifecycle: VPThreadLifecycle?,
         update: VPThreadUpdate,
@@ -164,6 +177,9 @@ public enum ThreadDismissal {
               delta.hasThread,
               let current = currentLifecycle,
               current.dismissesDisplayedThread else {
+            return false
+        }
+        if !delta.thread.taskID.isEmpty, current == .done {
             return false
         }
         return previousLifecycle != current

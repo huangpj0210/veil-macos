@@ -31,6 +31,7 @@ final class PanelPresentation {
 
 enum PanelPlacement {
     case trailing
+    case outsideComposer(minHeight: CGFloat)
     case centeredAbove(minHeight: CGFloat)
 }
 
@@ -176,6 +177,14 @@ struct FloatingPanel<Content: View>: NSViewRepresentable {
                 origin.x = rect.midX - size.width / 2
                 // Short screens can still fit the picker above the button by scrolling its lists.
                 size.height = min(size.height, max(minHeight, visible.maxY - origin.y))
+            }
+            if case let .outsideComposer(minHeight) = placement {
+                let above = visible.maxY - rect.maxY - 2 * gap
+                let below = rect.minY - visible.minY - 2 * gap
+                let useBelow = above < size.height && below > above
+                size.height = min(size.height, max(minHeight, useBelow ? below : above))
+                if useBelow { origin.y = rect.minY - gap - size.height }
+                origin.y = min(max(origin.y, visible.minY + gap), visible.maxY - gap - size.height)
             }
             if origin.y + size.height > visible.maxY { origin.y = max(visible.minY, rect.minY - gap - size.height) }
             origin.x = min(max(origin.x, visible.minX + gap), visible.maxX - size.width - gap)

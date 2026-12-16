@@ -9,7 +9,7 @@ struct OrchestrationMenu: View {
     @Environment(\.closeTeamTask) private var closeTeamTask
     let thread: VPThreadSummary
     let config: VPOrchestratorState?
-    @State private var showingConfig = false
+    @State private var changingMode = false
     @State private var showingSideChat = false
     @State private var showingPipeline = false
     @State private var showingUsage = false
@@ -20,59 +20,93 @@ struct OrchestrationMenu: View {
     }
 
     var body: some View {
-        Menu {
+        let subtasks = children
+        Group {
             if thread.parentThreadID.isEmpty {
-                Button("orchestration.direct") { change(.direct) }
-                    .disabled(thread.status.isActive || thread.workMode == .direct)
-                Button("orchestration.mode") { change(.orchestrated) }
-                    .disabled(thread.status.isActive || config?.effective.hasPrimary != true)
-                Button("orchestration.override") { showingConfig = true }
-                    .disabled(config?.effective.hasPrimary != true)
-                if host.isConnected, host.shell.providers[thread.selection.instanceID]?.capabilities.permissionModes.contains(.supervised) == true {
-                    Button("sidechat.ask") { showingSideChat = true }
-                }
-                if host.isConnected, thread.isGit(project: host.shell.projects[thread.projectID]) {
-                    Divider()
-                    Button("pipeline.launch") { showingPipeline = true }
-                        .disabled(thread.status.isActive || thread.status == .queued || config == nil)
+                WorkModePicker(mode: thread.workMode, selection: thread.selection, config: config,
+                               threadID: thread.id, busy: thread.status.isActive, changing: changingMode,
+                               taskCount: subtasks.count, needsAttention: subtasks.contains { $0.pendingRequests > 0 },
+                               select: change) { dismiss in
+                    if host.shell.providers[thread.selection.instanceID]?.capabilities.permissionModes.contains(.supervised) == true {
+                        action("sidechat.ask", icon: "bubble.left") {
+                            dismiss()
+                            showingSideChat = true
+                        }
+                    }
+                    if thread.isGit(project: host.shell.projects[thread.projectID]) {
+                        action("pipeline.launch", icon: "arrow.triangle.branch") {
+                            dismiss()
+                            showingPipeline = true
+                        }
+                        .disabled(thread.status.isActive || config == nil)
+                    }
+                    if !subtasks.isEmpty {
+                        Menu {
+                            taskActions(subtasks, dismiss: dismiss)
+                        } label: {
+                            actionLabel("orchestration.tasks", icon: "list.bullet", submenu: true)
+                        }
+                        .menuStyle(.button).buttonStyle(HoverHighlightStyle()).menuIndicator(.hidden)
+                    }
+                    action("orchestration.usage", icon: "chart.bar") {
+                        dismiss()
+                        showingUsage = true
+                    }
                 }
             } else {
-                Button("orchestration.parent") {
-                    if let closeTeamTask {
-                        closeTeamTask()
-                    } else if host.team.chat(id: thread.parentThreadID) != nil ||
-                                host.shell.threads[thread.parentThreadID].map(TeamPlan.isChat) == true {
-                        window.go(.chats(chatID: thread.parentThreadID))
-                    } else {
-                        window.go(.thread(thread.parentThreadID))
-                    }
-                }
-                if thread.roleID.isEmpty, thread.pipelineTemplate.isEmpty, thread.workspaceMode == .scratch {
-                    Button("sidechat.return") {
-                        let draft = host.draft(for: thread.parentThreadID)
-                        if !draft.threadRefs.contains(where: { $0.id == thread.id }) {
-                            draft.threadRefs.append(.init(id: thread.id, title: VeilLabels.title(thread)))
-                        }
-                        if draft.text.isEmpty { draft.text = String(localized: "sidechat.followup") }
-                        window.go(.thread(thread.parentThreadID))
-                    }
+                childMenu(subtasks)
+            }
+        }
+        .onChange(of: thread.selection) { _, _ in switched = true }
+        .guide(switched ? .switching : thread.workMode == .orchestrated ? .delegation : nil)
+        .sheet(isPresented: $showingSideChat) { SideChatSheet(thread: thread) }
+        .sheet(isPresented: $showingPipeline) {
+            PipelineLauncher(thread: thread, profile: config?.effective ?? .init())
+        }
+        .sheet(isPresented: $showingUsage) { DelegationReport(thread: thread) }
+    }
+
+    private func action(_ title: LocalizedStringKey, icon: String, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) { actionLabel(title, icon: icon) }
+            .buttonStyle(HoverHighlightStyle())
+    }
+
+    private func actionLabel(_ title: LocalizedStringKey, icon: String, submenu: Bool = false) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: icon).frame(width: 22).foregroundStyle(VeilTheme.composerSecondaryText)
+            Text(title)
+            Spacer(minLength: 4)
+            if submenu { Image(systemName: "chevron.right").font(.caption) }
+        }
+        .font(.system(size: 12.5))
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .contentShape(Rectangle())
+    }
+
+    private func childMenu(_ children: [VPThreadSummary]) -> some View {
+        Menu {
+            Button("orchestration.parent") {
+                if let closeTeamTask {
+                    closeTeamTask()
+                } else if host.team.chat(id: thread.parentThreadID) != nil ||
+                            host.shell.threads[thread.parentThreadID].map(TeamPlan.isChat) == true {
+                    window.go(.chats(chatID: thread.parentThreadID))
+                } else {
+                    window.go(.thread(thread.parentThreadID))
                 }
             }
-            if !children.isEmpty {
-                Section("orchestration.tasks") {
-                    ForEach(children, id: \.id) { child in
-                        Button { window.go(.thread(child.id)) } label: {
-                            Text(verbatim: [TeamPlan.roleDisplay(for: child, in: host.team.model)?.text ?? "",
-                                            VeilLabels.title(child), VeilLabels.status(child.status)]
-                                .filter { !$0.isEmpty }
-                                .joined(separator: " · "))
-                        }
+            if thread.roleID.isEmpty, thread.pipelineTemplate.isEmpty, thread.workspaceMode == .scratch {
+                Button("sidechat.return") {
+                    let draft = host.draft(for: thread.parentThreadID)
+                    if !draft.threadRefs.contains(where: { $0.id == thread.id }) {
+                        draft.threadRefs.append(.init(id: thread.id, title: VeilLabels.title(thread)))
                     }
-                    if children.contains(where: { $0.status.isActive }) {
-                        Button("orchestration.stop", role: .destructive) { Task { await host.interrupt(thread: thread.id) } }
-                    }
+                    if draft.text.isEmpty { draft.text = String(localized: "sidechat.followup") }
+                    window.go(.thread(thread.parentThreadID))
                 }
             }
+            taskActions(children, dismiss: {})
             Button("orchestration.usage") { showingUsage = true }
         } label: {
             HStack(spacing: 3) {
@@ -92,18 +126,35 @@ struct OrchestrationMenu: View {
         }
         .menuStyle(.button).buttonStyle(HoverHighlightStyle()).menuIndicator(.hidden)
         .fixedSize().help(Text("orchestration.title"))
-        .onChange(of: thread.selection) { _, _ in switched = true }
-        .guide(switched ? .switching : thread.workMode == .orchestrated ? .delegation : nil)
-        .sheet(isPresented: $showingConfig) { OrchestrationEditor(threadID: thread.id) }
-        .sheet(isPresented: $showingSideChat) { SideChatSheet(thread: thread) }
-        .sheet(isPresented: $showingPipeline) {
-            PipelineLauncher(thread: thread, profile: config?.effective ?? .init())
+    }
+
+    @ViewBuilder
+    private func taskActions(_ children: [VPThreadSummary], dismiss: @escaping () -> Void) -> some View {
+        if !children.isEmpty {
+            Section("orchestration.tasks") {
+                ForEach(children, id: \.id) { child in
+                    Button { dismiss(); window.go(.thread(child.id)) } label: {
+                        Text(verbatim: [TeamPlan.roleDisplay(for: child, in: host.team.model)?.text ?? "",
+                                        VeilLabels.title(child), VeilLabels.status(child.status)]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · "))
+                    }
+                }
+                if children.contains(where: { $0.status.isActive }) {
+                    Button("orchestration.stop", role: .destructive) {
+                        dismiss()
+                        Task { await host.interrupt(thread: thread.id) }
+                    }
+                }
+            }
         }
-        .sheet(isPresented: $showingUsage) { DelegationReport(thread: thread) }
     }
 
     private func change(_ mode: VPWorkMode) {
+        guard !changingMode, !thread.status.isActive else { return }
+        changingMode = true
         Task {
+            defer { changingMode = false }
             let _: VPEmpty? = await host.call(.threadSetSelection, VPThreadSetSelectionRequest.with {
                 $0.threadID = thread.id
                 $0.workMode = mode

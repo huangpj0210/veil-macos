@@ -39,6 +39,7 @@ targets:
       - path: Apps/VeilMac/Resources/Localizable.xcstrings
       - path: Apps/VeilMac/Resources/InfoPlist.xcstrings
       - path: Apps/VeilMac/Resources/MCP.xcassets
+      - path: Apps/VeilMac/Resources/Team.xcassets
       - path: Apps/VeilMac/Resources/LaunchAgents/com.veildawn.veil.veild.plist
         buildPhase:
           copyFiles:

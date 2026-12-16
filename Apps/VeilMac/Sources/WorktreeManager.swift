@@ -27,7 +27,7 @@ struct WorktreeManagerButton: View {
     }
 }
 
-private struct WorktreeManager: View {
+struct WorktreeManager: View {
     @Environment(HostStore.self) private var host
     @Environment(\.dismiss) private var dismiss
     let projectID: String
@@ -40,12 +40,33 @@ private struct WorktreeManager: View {
     @State private var cleaning = ""
     @State private var results = [VPIntegrationResult]()
 
+    private struct QueueRow: Identifiable {
+        struct ID: Hashable { let threadID: String }
+        let index: Int
+        let tree: VPWorktreeInfo
+        var id: ID { ID(threadID: tree.threadID) }
+    }
+
+    private struct ResultRow: Identifiable {
+        struct ID: Hashable { let threadID: String }
+        let result: VPIntegrationResult
+        var id: ID { ID(threadID: result.threadID) }
+    }
+
     private var members: [VPWorktreeInfo] {
         listing?.worktrees.filter { !$0.isMain && !$0.threadID.isEmpty } ?? []
     }
 
     private var selected: [VPWorktreeInfo] {
         queue.compactMap { id in members.first { $0.threadID == id } }
+    }
+
+    private var queueRows: [QueueRow] {
+        selected.enumerated().map { QueueRow(index: $0.offset, tree: $0.element) }
+    }
+
+    private var resultRows: [ResultRow] {
+        results.map { ResultRow(result: $0) }
     }
 
     var body: some View {
@@ -68,15 +89,15 @@ private struct WorktreeManager: View {
                     if let verify {
                         Section("trees.queue") {
                             Text("trees.instructions").foregroundStyle(.secondary)
-                            ForEach(Array(selected.enumerated()), id: \.element.threadID) { index, tree in
+                            ForEach(queueRows) { row in
                                 HStack {
-                                    Text(verbatim: (index + 1).formatted()).monospacedDigit()
-                                    Text(verbatim: tree.branch)
+                                    Text(verbatim: (row.index + 1).formatted()).monospacedDigit()
+                                    Text(verbatim: row.tree.branch)
                                     Spacer()
-                                    Button { queue.swapAt(index, index - 1) } label: { Image(systemName: "arrow.up") }
-                                        .disabled(index == 0).help(Text("trees.earlier"))
-                                    Button { queue.swapAt(index, index + 1) } label: { Image(systemName: "arrow.down") }
-                                        .disabled(index >= queue.count - 1).help(Text("trees.later"))
+                                    Button { queue.swapAt(row.index, row.index - 1) } label: { Image(systemName: "arrow.up") }
+                                        .disabled(row.index == 0).help(Text("trees.earlier"))
+                                    Button { queue.swapAt(row.index, row.index + 1) } label: { Image(systemName: "arrow.down") }
+                                        .disabled(row.index >= queue.count - 1).help(Text("trees.later"))
                                 }.buttonStyle(.borderless)
                             }
                             Text(verbatim: HiddenControlVisuals.visualize(verify.command))
@@ -92,7 +113,8 @@ private struct WorktreeManager: View {
                 }
                 if !results.isEmpty {
                     Section("trees.results") {
-                        ForEach(results, id: \.threadID) { result in
+                        ForEach(resultRows) { row in
+                            let result = row.result
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack {
                                     Text(verbatim: result.threadID).font(.caption.monospaced())
@@ -190,6 +212,7 @@ private struct WorktreeManager: View {
         }
         let response: VPWorkspaceIntegrateResponse? = await host.call(.workspaceIntegrate, input)
         results = response?.results ?? []
+        if response != nil { host.taskRevision &+= 1 }
         await load()
     }
 }

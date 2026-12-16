@@ -63,7 +63,7 @@ private struct ThreadScheduledTaskPill: View {
         switch task.status {
         case .paused: "pause.circle.fill"
         case .completed: "checkmark.circle.fill"
-        default: "calendar.badge.clock"
+        default: NavigationSymbol.scheduled
         }
     }
 

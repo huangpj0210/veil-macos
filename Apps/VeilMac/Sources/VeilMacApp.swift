@@ -41,6 +41,8 @@ final class VeilAppDelegate: NSObject, NSApplicationDelegate {
 struct VeilMacApp: App {
     @NSApplicationDelegateAdaptor(VeilAppDelegate.self) private var appDelegate
     @State private var host = HostStore()
+    @State private var settingsNavigation = SettingsNavigation()
+    @Environment(\.openSettings) private var openSettings
     @AppStorage(MacShortcut.key) private var shortcutOverrides = ""
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(VeilFontScale.storageKey) private var fontScaleRaw = VeilFontScale.standard.rawValue
@@ -61,9 +63,12 @@ struct VeilMacApp: App {
         WindowGroup(id: "main") {
             MainView()
                 .environment(host)
+                .environment(settingsNavigation)
                 .environment(\.veilFontScale, (VeilFontScale(rawValue: fontScaleRaw) ?? .standard).scale)
                 .preferredColorScheme(effectiveColorScheme)
-                .frame(minWidth: 960, minHeight: 600)
+                // MAC-10/MA-85: Reserve 32pt for the current macOS title bar so
+                // the outer window frame can shrink to the 960x600 minimum.
+                .frame(minWidth: 960, minHeight: 568)
                 .task {
                     appDelegate.host = host
                     QuickEntry.shared.install(host: host)
@@ -80,8 +85,8 @@ struct VeilMacApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("menu.check_updates") {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                    NotificationCenter.default.post(name: .veilSelectSettingsCategory, object: "host")
+                    settingsNavigation.requestedCategory = .host
+                    openSettings()
                 }
             }
             CommandGroup(replacing: .newItem) {
@@ -103,6 +108,8 @@ struct VeilMacApp: App {
                 Button("menu.onboarding") { NotificationCenter.default.post(name: .veilShowOnboarding, object: nil) }
             }
             CommandGroup(replacing: .sidebar) {
+                Button("menu.home") { NotificationCenter.default.post(name: .veilShowHome, object: nil) }
+                    .keyboardShortcut(MacShortcut.value("home", encoded: shortcutOverrides))
                 Button("menu.toggle_sidebar") { NotificationCenter.default.post(name: .veilToggleSidebar, object: nil) }
                     .keyboardShortcut(MacShortcut.value("toggle_sidebar", encoded: shortcutOverrides))
                 Button("menu.toggle_overview") { NotificationCenter.default.post(name: .veilTogglePanel, object: RightPane.overview) }
@@ -122,6 +129,7 @@ struct VeilMacApp: App {
         Settings {
             SettingsView()
                 .environment(host)
+                .environment(settingsNavigation)
                 .environment(\.veilFontScale, (VeilFontScale(rawValue: fontScaleRaw) ?? .standard).scale)
                 .preferredColorScheme(effectiveColorScheme)
         }
@@ -146,6 +154,7 @@ struct VeilMacApp: App {
 
 extension Notification.Name {
     static let veilNewThread = Notification.Name("com.veildawn.veil.newThread")
+    static let veilShowHome = Notification.Name("com.veildawn.veil.showHome")
     static let veilToggleSidebar = Notification.Name("com.veildawn.veil.toggleSidebar")
     static let veilTogglePanel = Notification.Name("com.veildawn.veil.togglePanel")
     static let veilToggleTerminal = Notification.Name("com.veildawn.veil.toggleTerminal")
@@ -155,10 +164,10 @@ extension Notification.Name {
     static let veilToggleSplit = Notification.Name("com.veildawn.veil.toggleSplit")
     /// Object: the thread id to show in the main window.
     static let veilOpenThread = Notification.Name("com.veildawn.veil.openThread")
+    /// Object: the task id to present in TaskDetailView in the main window (MAC-32).
+    static let veilOpenTask = Notification.Name("com.veildawn.veil.openTask")
     /// Object: a parsed `PromptLink` from a `veil://` URL.
     static let veilOpenPromptLink = Notification.Name("com.veildawn.veil.openPromptLink")
-    /// Object: raw string id of a `SettingsCategory`.
-    static let veilSelectSettingsCategory = Notification.Name("com.veildawn.veil.selectSettingsCategory")
 }
 
 enum MenuBarPreferences {
@@ -210,6 +219,8 @@ struct MenuBarLabel: View {
     @ViewBuilder private var label: some View {
         HStack(spacing: 4) {
             Image(systemName: iconName)
+                .font(.system(size: 15))
+                .frame(width: 18, height: 18)
             if showCounts, counts.running > 0 || counts.needsYou > 0 {
                 Text("\(Int(counts.running))/\(Int(counts.needsYou))")
                     .font(.system(size: 12).monospacedDigit())

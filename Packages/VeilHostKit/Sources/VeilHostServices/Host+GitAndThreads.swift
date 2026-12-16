@@ -230,6 +230,11 @@ extension HostContext {
                 environment: environment.current
             )
             try? store.indexPullRequest(thread: thread.id, label: "#\(pr.number) \(pr.title) \(pr.url)")
+            if let taskID = thread.taskID {
+                _ = try? await processor.submit(.task(.recordIntegration(
+                    taskID: taskID, integration: .prOpened, prURL: pr.url, prNumber: UInt32(clamping: pr.number)
+                )), origin: .system)
+            }
             return .with { $0.pr = Self.vpPullRequest(pr) }
         } catch {
             throw mapSourceControlError(error)

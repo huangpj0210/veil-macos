@@ -9,6 +9,8 @@ struct ChatPresentation: Equatable {
     var prompt: String?
     var group = false
     var grouping = ChatGrouping()
+    var chatID: String? = nil
+    var authorMemberID: String? = nil
 }
 
 /// MA-50. Only the message row observes streamed text. The timeline continues
@@ -28,6 +30,7 @@ struct ChatMessageRow<Details: View>: View {
     @State private var copied = false
     @State private var expanded = false
     @State private var showingDetails = false
+    @State private var showingConvertToTask = false
 
     private var sent: Bool { item.kind == .userMessage }
     private var timestamp: Int64 { item.createdAtMs > 0 ? item.createdAtMs : item.updatedAtMs }
@@ -37,7 +40,8 @@ struct ChatMessageRow<Details: View>: View {
     var body: some View {
         let wide = !sent && ((item.text.contains("|") && item.text.contains("\n")) || item.text.contains("```") || item.text.contains("~~~"))
         ChatMessageFrame(author: chat.author, ms: timestamp, grouping: chat.grouping,
-                         active: item.status == .inProgress, wide: wide) {
+                         active: item.status == .inProgress, wide: wide,
+                         actionsVisible: canAct && (hovering || copied || showingDetails || showingConvertToTask)) {
             if sent { outgoing } else { incoming }
         } actions: {
             if canAct {
@@ -54,18 +58,32 @@ struct ChatMessageRow<Details: View>: View {
                     .frame(width: 28, height: 28)
                     .accessibilityLabel(Text("topbar.actions"))
                 }
-                .opacity(hovering || copied || showingDetails ? 1 : 0)
             }
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .popover(isPresented: $showingDetails) { details.padding(12) }
+        .popover(isPresented: $showingConvertToTask) {
+            if let chatID = chat.chatID, let teamChat = host.team.chat(id: chatID) {
+                let members = (teamChat.kind == .group ? teamChat.memberIds : [teamChat.memberID]).compactMap { host.team.member(id: $0) }
+                ChatToTaskPopover(
+                    chat: teamChat,
+                    messageItemID: item.id,
+                    messageText: item.text,
+                    authorMemberID: sent ? nil : chat.authorMemberID,
+                    members: members.isEmpty ? host.team.members : members
+                )
+            }
+        }
         .contextMenu { if canAct { menuActions } }
         .accessibilityActions { if canAct { menuActions } }
     }
 
     @ViewBuilder private var menuActions: some View {
         Button("team.chat.reply", action: reply)
+        if chat.chatID != nil {
+            Button("chat.action.convert_to_task") { showingConvertToTask = true }
+        }
         Button(VeilLabels.string("message.copy"), action: copy)
         if let edit { Button(VeilLabels.string("message.edit_resend")) { edit(item) } }
         if metadata != nil { Button("topbar.actions") { showingDetails = true } }
@@ -114,25 +132,29 @@ struct ChatMessageRow<Details: View>: View {
                 .foregroundStyle(.white)
                 .chatBubble(sent: true, grouping: chat.grouping)
             }
+            ChatSourceTaskBadges(messageItemID: item.id, alignTrailing: true)
         }
     }
 
     private var incoming: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let prompt = chat.prompt, !prompt.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("team.chat.you").fontWeight(.semibold)
-                    Text(verbatim: prompt).lineLimit(2)
+        VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let prompt = chat.prompt, !prompt.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("team.chat.you").fontWeight(.semibold)
+                        Text(verbatim: prompt).lineLimit(2)
+                    }
+                    .font(.system(size: 12.5))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(9)
+                    .background(VeilTheme.primaryText.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
                 }
-                .font(.system(size: 12.5))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(9)
-                .background(VeilTheme.primaryText.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+                MarkdownView(item.text, fontSize: ChatLayout.bodySize).equatable()
+                loadMore
             }
-            MarkdownView(item.text, fontSize: ChatLayout.bodySize).equatable()
-            loadMore
+            .chatBubble(sent: false, grouping: chat.grouping)
+            ChatSourceTaskBadges(messageItemID: item.id, alignTrailing: false)
         }
-        .chatBubble(sent: false, grouping: chat.grouping)
     }
 
     @ViewBuilder private var loadMore: some View {
@@ -164,6 +186,9 @@ struct ChatMessageRow<Details: View>: View {
                 .accessibilityLabel(Text("team.chat.insert \(emoji)"))
             }
             icon("arrowshape.turn.up.left", title: Text("team.chat.reply"), action: reply)
+            if chat.chatID != nil {
+                icon("checklist", title: Text("chat.action.convert_to_task")) { showingConvertToTask = true }
+            }
             icon(copied ? "checkmark" : "square.on.square",
                  title: Text(verbatim: VeilLabels.string(copied ? "message.copied" : "message.copy")), action: copy)
             if let edit {

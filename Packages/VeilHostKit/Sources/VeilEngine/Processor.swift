@@ -55,6 +55,7 @@ public actor CommandProcessor {
                            alongside write: (Database, CommandReceipt) throws -> T) throws -> T {
         let references = envelope.command.references
         try store.hydrate(&state, turns: references.turns, requests: references.requests, items: references.items,
+                          tasks: references.tasks, tasksByThread: references.tasksByThread,
                           threadTurnsFrom: references.threadTurnsFrom)
         let decision = try Decider.decide(envelope, state: state)
         let (committed, result) = try store.commit(envelope: envelope, decision: decision, alongside: write)

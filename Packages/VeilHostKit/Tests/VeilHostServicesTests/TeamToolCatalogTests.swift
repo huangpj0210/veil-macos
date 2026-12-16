@@ -87,15 +87,17 @@ extension TeamEndToEndTests {
         let answer = try await discover(.init(.answer))
         #expect(Set(answer.keys) == ["veil_thread_read"])
         let task = try await discover(.init(.memberTask, canDelegate: true))
-        #expect(task["veil_delegate_task"]?["properties"]?["role"] != nil)
-        #expect(task["veil_delegate_task"]?["properties"]?["member"] == nil)
+        #expect(task["veil_delegate_task"]?["properties"]?["member"] != nil)
+        #expect(task["veil_delegate_task"]?["properties"]?["role"] == nil)
         #expect(task["veil_memory_write"] == nil)
+        #expect(task["veil_delegate_task"] == group["veil_delegate_task"])
         let ordinary = try await discover(.init(.ordinary))
         #expect(ordinary["veil_delegate_task"] == nil)
         #expect(ordinary["veil_member_ask"] == nil)
         #expect(ordinary["veil_schedule_create"] != nil)
         let orchestrated = try await discover(.init(.ordinary, canDelegate: true))
-        #expect(orchestrated["veil_delegate_task"] == task["veil_delegate_task"])
+        #expect(orchestrated["veil_delegate_task"]?["properties"]?["role"] != nil)
+        #expect(orchestrated["veil_delegate_task"]?["properties"]?["member"] == nil)
     }
 
     @Test func aGroupAcceptsOnlyItsCurrentDelegationSchema() async throws {

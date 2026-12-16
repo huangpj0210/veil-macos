@@ -82,7 +82,10 @@ struct ComposerTextView: NSViewRepresentable {
         }
         if coordinator.focusRequest != focusRequest {
             coordinator.focusRequest = focusRequest
-            Task { @MainActor in textView.window?.makeFirstResponder(textView) }
+            Task { @MainActor in
+                guard textView.isEditable else { return }
+                textView.window?.makeFirstResponder(textView)
+            }
         }
         if coordinator.clickAcceptNonce != clickAcceptNonce {
             coordinator.clickAcceptNonce = clickAcceptNonce

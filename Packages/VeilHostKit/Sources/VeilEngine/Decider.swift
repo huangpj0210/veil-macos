@@ -26,6 +26,7 @@ struct DecisionContext {
         case project(ProjectID), projectDeleted(ProjectID), instance(InstanceID), instanceDeleted(InstanceID), session(SessionID), thread(ThreadID)
         case turn(TurnID), item(ItemID), request(RequestID)
         case browserSpace(ThreadID), browserPage(SurfaceID)
+        case task(TaskID)
     }
 
     var state: EngineState
@@ -35,6 +36,7 @@ struct DecisionContext {
     var dirty: Set<Key> = []
     var textOps: [TextOp] = []
     var subagentOps: [EventPayload] = []
+    var taskHistoryEvents: [EventPayload] = []
     var outbox: [OutboxEntry] = []
     var result: CommandResult = .none
     /// Settle the entire event batch (including a possible session exit)
@@ -141,17 +143,33 @@ struct DecisionContext {
         case let .createThread(spec):
             guard spec.delegation == nil else { throw DomainError(VPErrorCode.notAuthorized) }
             try createThread(spec)
+        case let .renameThread(threadID, title):
+            try renameThread(threadID: threadID, title: title)
+        case let .task(cmd):
+            try handle(cmd)
+        case let .titleReady(threadID, taskID, title):
+            try applyTitleReady(threadID: threadID, taskID: taskID, title: title)
         case let .resumeAfterRestart(id, turn, context):
             try resumeAfterRestart(id, turn, context: context)
         case let .summaryReady(id, turn, title, summary):
             guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
             if var row = state.threads[id], row.lastTurnID == turn, row.lifecycle == .active, row.activeTurnID == nil {
-                if row.suggestTitle == true, let title = title.flatMap(Self.cleanTitle) {
+                if row.suggestTitle == true, !row.userRenamed, let title = title.flatMap(Self.cleanTitle) {
                     row.title = title
                     row.suggestTitle = false
                 }
                 row.completionSummary = summary.map { String($0.prefix(240)) }
                 put(row, bump: false)
+                if let taskID = row.taskID, var taskRecord = state.tasks[taskID] {
+                    if !taskRecord.userRenamed, let title = row.title, !title.isEmpty { taskRecord.title = title }
+                    if var del = taskRecord.currentDelivery, del.turnID == turn, let summary = row.completionSummary,
+                       (del.summary ?? "").isEmpty {
+                        del.summary = summary
+                        taskRecord.currentDelivery = del
+                        recordHistory(del)
+                    }
+                    put(taskRecord)
+                }
             }
         case let .integrationResult(id, step, conflicts):
             guard case .system = envelope.origin else { throw DomainError(VPErrorCode.notAuthorized) }
@@ -182,6 +200,9 @@ struct DecisionContext {
                   spec.initialRoute == nil, spec.initialMessage?.role == nil else { throw DomainError(VPErrorCode.notAuthorized) }
             try checkDelegation(job, depth: depth, fanout: fanout)
             try createThread(spec)
+            if case let .thread(childID, turnID) = result {
+                createDelegatedSubtaskIfNeeded(childThreadID: childID, turnID: turnID, job: job, spec: spec)
+            }
         case let .configureOrchestration(id, mode, primary, prompt):
             var record = try thread(id)
             try requireOrdinaryThread(record)
@@ -198,14 +219,17 @@ struct DecisionContext {
             put(record)
         case let .chat(command):
             try handle(command)
-        case let .sendMessage(threadID, message, delivery, route):
+        case let .sendMessage(threadID, rawMessage, delivery, route):
             guard state.threads[threadID]?.delegation?.managed != true else { throw DomainError(VPErrorCode.threadCannotRun) }
+            var message = rawMessage
+            let taskSend = try prepareTaskSend(threadID: threadID, message: &message, delivery: delivery)
             if let prompt = message.orchestrationPrompt, var row = state.threads[threadID],
                row.workMode == .orchestrated, row.orchestrationPrompt != prompt {
                 row.orchestrationPrompt = prompt
                 put(row)
             }
             let sent = try send(threadID, message, delivery: delivery, route: route)
+            finishTaskSend(taskSend, turnID: sent.turn, itemID: sent.item)
             result = .sent(turn: sent.turn, item: sent.item, queued: sent.queued)
         case let .interruptTurn(threadID):
             cancelPipeline(threadID)
@@ -218,6 +242,15 @@ struct DecisionContext {
             try respond(requestID, decision)
         case let .setLifecycle(threadID, lifecycle, pinned):
             var thread = try thread(threadID)
+            if let taskID = thread.taskID, let lifecycle {
+                if lifecycle == .done || lifecycle == .later {
+                    throw DomainError(VPErrorCode.taskInvalidTransition, ["task": taskID.rawValue, "lifecycle": lifecycle.rawValue])
+                }
+                if lifecycle == .archived, let task = state.tasks[taskID] {
+                    if task.stage.isTerminal { try archiveTask(taskID) } else { try cancelTask(taskID) }
+                    thread = state.threads[threadID] ?? thread
+                }
+            }
             if let lifecycle { thread.lifecycle = lifecycle }
             if lifecycle == .done || lifecycle == .archived {
                 cancelPipeline(threadID)
@@ -292,8 +325,17 @@ struct DecisionContext {
             }
             let previousMode = thread.runtimeMode
             if let selection {
+                if let taskID = thread.taskID, let task = state.tasks[taskID], case .member = task.assignee,
+                   selection != thread.selection {
+                    throw DomainError(VPErrorCode.notAuthorized)
+                }
                 try selectableInstance(selection.instance)
                 thread.selection = selection
+                if let taskID = thread.taskID, var task = state.tasks[taskID], case .agent = task.assignee {
+                    let driver = state.instances[selection.instance]?.driver
+                    task.assignee = .agent(selection: selection, driver: driver, model: selection.model)
+                    put(task)
+                }
             }
             if let runtimeMode { thread.runtimeMode = runtimeMode }
             if let workMode { thread.workMode = workMode }
@@ -816,6 +858,7 @@ struct DecisionContext {
                 put(thread, bump: false)
             }
         }
+        cancelTasksForDeletedProject(id)
         state.projects[id] = nil
         touch(.projectDeleted(id))
     }
@@ -827,7 +870,7 @@ struct DecisionContext {
         }
         try selectableInstance(spec.selection.instance)
         let threadID: ThreadID = mint.next()
-        let title = spec.title.flatMap(Self.cleanTitle) ?? spec.initialMessage.flatMap { Self.cleanTitle($0.text) }
+        let title = spec.title.flatMap(Self.cleanTitle) ?? spec.initialMessage.flatMap { ShortTitleFormatter.make(from: $0.text) }
         let short = String(threadID.rawValue.suffix(6))
         let slug = Slug.make(title)
 
@@ -896,6 +939,10 @@ struct DecisionContext {
                                   parentThreadID: spec.delegation?.parent ?? spec.sideChatParent, delegation: spec.delegation, orchestrationPrompt: spec.orchestrationPrompt,
                                   forkedFromThreadID: spec.forkedFromThreadID, forkedUpToOrdinal: forkedUpToOrdinal,
                                   createdAt: now, updatedAt: now, nextItemOrdinal: nextItemOrdinal)
+        record.userRenamed = spec.title != nil
+        if let text = spec.initialMessage?.text, !text.isEmpty {
+            record.initialPrompt = String(text.prefix(512))
+        }
         record.chat = try chatBinding(for: spec)
         if !spec.importedHistory.isEmpty {
             guard envelope.origin == .local, spec.initialMessage == nil, spec.forkedFromThreadID == nil,
@@ -911,7 +958,14 @@ struct DecisionContext {
         }
         if let preparation { enqueue(.prepareWorkspace(preparation), lane: threadID) }
         var turnID: TurnID?
-        if let message = spec.initialMessage { turnID = try send(threadID, message, delivery: .queue, route: spec.initialRoute).turn }
+        if let message = spec.initialMessage {
+            if config.summaryEffects, spec.title == nil, spec.chat == nil, spec.delegation == nil, !message.text.isEmpty {
+                outbox.append(OutboxEntry(id: mint.next(), lane: "utility",
+                                          effect: .generateTitle(threadID: threadID, taskID: nil, prompt: message.text),
+                                          bootID: state.bootID, createdAt: now))
+            }
+            turnID = try send(threadID, message, delivery: .queue, route: spec.initialRoute).turn
+        }
         result = .thread(threadID, turn: turnID)
     }
 

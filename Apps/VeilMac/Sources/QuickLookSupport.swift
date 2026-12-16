@@ -35,11 +35,7 @@ enum ComposerDropHelper {
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 handled = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { pngData, _ in
-                    if let pngData, !pngData.isEmpty {
-                        Task { @MainActor in onImageData(pngData) }
-                        return
-                    }
+                let loadOriginal: @MainActor @Sendable () -> Void = {
                     provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                         guard let data, !data.isEmpty,
                               let image = NSImage(data: data),
@@ -50,6 +46,13 @@ enum ComposerDropHelper {
                         }
                         Task { @MainActor in onImageData(converted) }
                     }
+                }
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { pngData, _ in
+                    if let pngData, !pngData.isEmpty {
+                        Task { @MainActor in onImageData(pngData) }
+                        return
+                    }
+                    Task { @MainActor in loadOriginal() }
                 }
             }
         }

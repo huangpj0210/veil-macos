@@ -51,7 +51,7 @@ struct UsagePage: View {
         VStack(spacing: 0) {
             TopBar {
                 HStack(spacing: 10) {
-                    GlobalPageTitle(image: Image(systemName: "chart.bar.xaxis"), title: "usage.title")
+                    GlobalPageTitle(image: Image(systemName: NavigationSymbol.usage), title: "usage.title")
                     if !active.isEmpty {
                         Text("usage.auto_refresh")
                             .font(.system(size: 11.5))
@@ -87,7 +87,7 @@ struct UsagePage: View {
             }
 
             if active.isEmpty && others.isEmpty {
-                ContentUnavailableView("usage.no_agents", systemImage: "chart.bar.xaxis")
+                ContentUnavailableView("usage.no_agents", systemImage: NavigationSymbol.usage)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -137,17 +137,35 @@ struct UsagePage: View {
     // MARK: - KPI Overview Strip
 
     private func kpiStrip(active: [VPProviderInstance], driverCount: Int, now: Date) -> some View {
-        let attentionCount = active.filter {
-            let sev = UsageMetrics.severity(for: store.records[$0.id], now: now)
-            return sev == .warning || sev == .exhausted
-        }.count
+        let severities = active.map { UsageMetrics.severity(for: store.records[$0.id], now: now) }
+        let attentionCount = severities.filter { $0 == .warning || $0 == .exhausted }.count
         let resetSoonCount = active.filter {
             UsageMetrics.resetsSoon(store.records[$0.id]?.response?.account, now: now)
         }.count
-        let issueCount = active.filter {
-            let sev = UsageMetrics.severity(for: store.records[$0.id], now: now)
-            return sev == .error || sev == .pastReset
-        }.count
+        let issueCount = severities.filter { $0 == .error || $0 == .pastReset }.count
+        let hasLoading = severities.contains(.loading)
+        let hasMissingData = severities.contains { $0 == .loading || $0 == .empty }
+        let hasQuotaWindows = active.contains { !(store.records[$0.id]?.response?.account.usage.isEmpty ?? true) }
+
+        let attentionSubtitle: String?
+        if attentionCount > 0 {
+            attentionSubtitle = String(localized: "usage.kpi.attention.sub")
+        } else if !hasMissingData && issueCount == 0 && hasQuotaWindows {
+            attentionSubtitle = String(localized: "usage.kpi.attention.empty")
+        } else {
+            attentionSubtitle = nil
+        }
+
+        let issuesSubtitle: String?
+        if issueCount > 0 {
+            issuesSubtitle = String(localized: "usage.kpi.issues.sub")
+        } else if hasLoading {
+            issuesSubtitle = String(localized: "usage.loading")
+        } else if hasMissingData {
+            issuesSubtitle = nil
+        } else {
+            issuesSubtitle = String(localized: "usage.kpi.issues.empty")
+        }
 
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
             kpiTile(
@@ -161,9 +179,7 @@ struct UsagePage: View {
                 filter: .attention,
                 title: "usage.kpi.attention.title",
                 count: attentionCount,
-                subtitle: attentionCount > 0
-                    ? String(localized: "usage.kpi.attention.sub")
-                    : String(localized: "usage.kpi.attention.empty"),
+                subtitle: attentionSubtitle,
                 tint: attentionCount > 0 ? VeilTheme.warning : VeilTheme.tertiaryText
             )
             kpiTile(
@@ -179,9 +195,7 @@ struct UsagePage: View {
                 filter: .issues,
                 title: "usage.kpi.issues.title",
                 count: issueCount,
-                subtitle: issueCount > 0
-                    ? String(localized: "usage.kpi.issues.sub")
-                    : String(localized: "usage.kpi.issues.empty"),
+                subtitle: issuesSubtitle,
                 tint: issueCount > 0 ? VeilTheme.danger : VeilTheme.tertiaryText
             )
         }
@@ -191,12 +205,14 @@ struct UsagePage: View {
         filter: UsageKPIFilter,
         title: LocalizedStringKey,
         count: Int,
-        subtitle: String,
+        subtitle: String?,
         tint: Color
     ) -> some View {
-        let selected = kpiFilter == filter
+        let isClearAction = filter == .all
+        let isSelected = !isClearAction && kpiFilter == filter
+        let isDisabled = isClearAction && kpiFilter == .all
         return Button {
-            kpiFilter = (selected && filter != .all) ? .all : filter
+            kpiFilter = (isClearAction || isSelected) ? .all : filter
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -205,10 +221,11 @@ struct UsagePage: View {
                         .foregroundStyle(VeilTheme.secondaryText)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if selected {
+                    if isSelected {
                         Text("usage.kpi.filtering")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(VeilTheme.accent)
+                            .lineLimit(1)
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -216,10 +233,12 @@ struct UsagePage: View {
                         .font(.system(size: 20, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(tint)
-                    Text(verbatim: subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .lineLimit(1)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(verbatim: subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
             }
             .padding(12)
@@ -227,11 +246,13 @@ struct UsagePage: View {
             .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(selected ? VeilTheme.accent : VeilTheme.border, lineWidth: selected ? 1.5 : 1)
+                    .strokeBorder(isSelected ? VeilTheme.accent : VeilTheme.border, lineWidth: isSelected ? 1.5 : 1)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Control Toolbar

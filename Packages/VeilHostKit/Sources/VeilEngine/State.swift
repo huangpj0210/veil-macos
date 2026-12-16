@@ -39,6 +39,7 @@ public struct EngineState: Sendable, Equatable {
     public var bootID: String
     public var projects: [ProjectID: ProjectRecord] = [:]
     public var threads: TreeDictionary<ThreadID, ThreadRecord> = [:]
+    public var tasks: TreeDictionary<TaskID, TaskRecord> = [:]
     public var turns: TreeDictionary<TurnID, TurnRecord> = [:]
     public var items: TreeDictionary<ItemID, ItemRecord> = [:]
     public var requests: TreeDictionary<RequestID, RequestRecord> = [:]
@@ -101,6 +102,7 @@ public struct EngineState: Sendable, Equatable {
         let referencedSessions = Set(threads.values.compactMap(\.activeSessionID) + turns.values.compactMap(\.sessionID))
         sessions = sessions.filter { $0.value.status != .closed || referencedSessions.contains($0.key) }
         browserPages = browserPages.filter { $0.value.status == .open }
+        tasks = tasks.filter { $0.value.isActiveInShell }
     }
 }
 

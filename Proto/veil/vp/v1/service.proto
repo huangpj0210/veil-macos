@@ -26,6 +26,7 @@ import "veil/vp/v1/ops.proto";
 import "veil/vp/v1/orchestration.proto";
 import "veil/vp/v1/schedule.proto";
 import "veil/vp/v1/surface.proto";
+import "veil/vp/v1/task.proto";
 import "veil/vp/v1/team.proto";
 import "veil/vp/v1/terminal.proto";
 import "veil/vp/v1/workspace.proto";
@@ -61,6 +62,8 @@ service Host {
   rpc DelegationApply(DelegationApplyRequest) returns (DelegationApplyResponse);
   // @op host.info
   rpc HostInfo(Empty) returns (veil.vp.v1.HostInfo);
+  // @op host.database.archive mutating
+  rpc HostDatabaseArchive(Empty) returns (HostDatabaseArchiveResponse);
   // @op project.automation
   rpc ProjectAutomation(ProjectAutomationRequest) returns (veil.vp.v1.ProjectAutomation);
   // @op project.setupTrust mutating
@@ -97,6 +100,8 @@ service Host {
   rpc ThreadDraftGet(ThreadDraftGetRequest) returns (ThreadDraftResponse);
   // @op thread.draft.put mutating
   rpc ThreadDraftPut(ThreadDraftPutRequest) returns (ThreadDraftResponse);
+  // @op thread.rename mutating
+  rpc ThreadRename(ThreadRenameRequest) returns (Empty);
   // @op thread.setLifecycle mutating
   rpc ThreadSetLifecycle(ThreadSetLifecycleRequest) returns (Empty);
   // @op thread.setSelection mutating
@@ -163,14 +168,41 @@ service Host {
   rpc ShareList(ShareListRequest) returns (ShareListResponse);
   // @op share.answer mutating
   rpc ShareAnswer(ShareAnswerRequest) returns (ShareAnswerResponse);
+  // @op work.list
+  rpc WorkList(WorkListRequest) returns (WorkListResponse);
+  // @op work.create mutating
+  rpc WorkCreate(WorkCreateRequest) returns (WorkItemResponse);
+  // @op work.update mutating
+  rpc WorkUpdate(WorkUpdateRequest) returns (WorkItemResponse);
+  // @op work.slots mutating
+  rpc WorkSlots(WorkSlotsRequest) returns (WorkSlotsResponse);
+  // Engineering tasks (doc 06 §6.2).
+  // @op task.create mutating
+  rpc TaskCreate(TaskCreateRequest) returns (TaskResponse);
+  // @op task.start mutating
+  rpc TaskStart(TaskStartRequest) returns (TaskResponse);
+  // @op task.update mutating
+  rpc TaskUpdate(TaskUpdateRequest) returns (TaskResponse);
+  // @op task.deliver mutating
+  rpc TaskDeliver(TaskDeliverRequest) returns (TaskResponse);
+  // @op task.review mutating
+  rpc TaskReview(TaskReviewRequest) returns (TaskReviewResponse);
+  // @op task.cancel mutating
+  rpc TaskCancel(TaskActionRequest) returns (TaskResponse);
+  // @op task.reopen mutating
+  rpc TaskReopen(TaskActionRequest) returns (TaskResponse);
+  // @op task.untrack mutating
+  rpc TaskUntrack(TaskActionRequest) returns (TaskResponse);
+  // @op task.archive mutating
+  rpc TaskArchive(TaskActionRequest) returns (TaskResponse);
+  // @op task.get
+  rpc TaskGet(TaskGetRequest) returns (TaskResponse);
   // @op task.list
   rpc TaskList(TaskListRequest) returns (TaskListResponse);
-  // @op task.create mutating
-  rpc TaskCreate(TaskCreateRequest) returns (TaskItemResponse);
-  // @op task.update mutating
-  rpc TaskUpdate(TaskUpdateRequest) returns (TaskItemResponse);
-  // @op task.slots mutating
-  rpc TaskSlots(TaskSlotsRequest) returns (TaskSlotsResponse);
+  // @op task.verify mutating
+  rpc TaskVerify(TaskVerifyRequest) returns (TaskVerifyResponse);
+  // @op task.setIntegration mutating
+  rpc TaskSetIntegration(TaskSetIntegrationRequest) returns (TaskResponse);
   // @op secret.list
   rpc SecretList(Empty) returns (SecretListResponse);
   // @op secret.put mutating

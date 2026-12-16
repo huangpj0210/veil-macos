@@ -149,8 +149,8 @@ public enum HostToolCatalog {
             readOnly: true
         ),
         Tool(
-            name: "veil_task_create",
-            description: "Create a task in the host task board, optionally under a parent lane and blocked by prerequisite task IDs.",
+            name: "veil_work_create",
+            description: "Create an item in the host collaboration workboard, optionally under a parent lane and blocked by prerequisite work IDs.",
             schema: obj([
                 "title": ["type": "string"],
                 "body": ["type": "string"],
@@ -162,8 +162,8 @@ public enum HostToolCatalog {
             readOnly: false
         ),
         Tool(
-            name: "veil_task_list",
-            description: "List tasks on the host task board, optionally filtered by parent lane or ready-to-claim status.",
+            name: "veil_work_list",
+            description: "List items on the host collaboration workboard, optionally filtered by parent lane or ready-to-claim status.",
             schema: obj([
                 "parent_id": ["type": "string"],
                 "ready_only": ["type": "boolean"],
@@ -172,10 +172,10 @@ public enum HostToolCatalog {
             readOnly: true
         ),
         Tool(
-            name: "veil_task_update",
-            description: "Claim, update status, append notes, set owner_status, or link commits on a task.",
+            name: "veil_work_update",
+            description: "Claim, update status, append notes, set owner_status, or link commits on a workboard item.",
             schema: obj([
-                "task_id": ["type": "string"],
+                "work_id": ["type": "string"],
                 "status": ["type": "string", "enum": ["open", "in_progress", "blocked", "done", "canceled"]],
                 "claim": ["type": "boolean"],
                 "force_takeover": ["type": "boolean"],
@@ -186,12 +186,12 @@ public enum HostToolCatalog {
                 "body": ["type": "string"],
                 "priority": ["type": "string", "enum": ["low", "normal", "high", "urgent"]],
                 "link_commit": ["type": "string"],
-            ], required: ["task_id"]),
+            ], required: ["work_id"]),
             readOnly: false
         ),
         Tool(
-            name: "veil_task_slots",
-            description: "Configure or preview auto-filling worker concurrency slots for a lane task.",
+            name: "veil_work_slots",
+            description: "Configure or preview auto-filling worker concurrency slots for a workboard lane.",
             schema: obj([
                 "lane_id": ["type": "string"],
                 "limit": ["type": "integer"],
@@ -296,7 +296,7 @@ struct HostToolDispatcher: Sendable {
 
     let processor: CommandProcessor
     let store: EngineStore
-    let taskBoard: TaskBoard
+    let workBoard: WorkBoard
     let shareInbox: ShareInbox
     let waitManager: WaitManager
     let executionWindows: ExecutionWindowCoordinator
@@ -368,22 +368,22 @@ struct HostToolDispatcher: Sendable {
                     return errorResult("access denied")
                 }
                 return jsonResult(["ok": true, "share": Self.encodeShare(share)])
-            case "veil_task_create":
-                return try await handleTaskCreate(arguments: arguments, thread: thread)
-            case "veil_task_list":
+            case "veil_work_create":
+                return try await handleWorkCreate(arguments: arguments, thread: thread)
+            case "veil_work_list":
                 let parentID = arguments["parent_id"]?.string
                 let readyOnly = arguments["ready_only"]?.bool ?? false
                 let includeFinished = arguments["include_finished"]?.bool ?? false
                 let projectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
-                if let parentID, let parent = try await taskBoard.get(id: parentID), parent.projectID != projectID {
+                if let parentID, let parent = try await workBoard.get(id: parentID), parent.projectID != projectID {
                     return errorResult("access denied")
                 }
-                let tasks = try await taskBoard.list(parentID: parentID, projectID: projectID, readyOnly: readyOnly, includeFinished: includeFinished)
-                return jsonResult(["ok": true, "tasks": .array(tasks.map(Self.encodeTask))])
-            case "veil_task_update":
-                return try await handleTaskUpdate(arguments: arguments, thread: thread)
-            case "veil_task_slots":
-                return try await handleTaskSlots(arguments: arguments, thread: thread)
+                let items = try await workBoard.list(parentID: parentID, projectID: projectID, readyOnly: readyOnly, includeFinished: includeFinished)
+                return jsonResult(["ok": true, "items": .array(items.map(Self.encodeWorkItem))])
+            case "veil_work_update":
+                return try await handleWorkUpdate(arguments: arguments, thread: thread)
+            case "veil_work_slots":
+                return try await handleWorkSlots(arguments: arguments, thread: thread)
             case "veil_secret_exec":
                 return try await handleSecretExec(arguments: arguments, thread: thread)
             case "veil_schedule_create", "veil_schedule_list", "veil_schedule_update", "veil_schedule_delete":
@@ -503,16 +503,16 @@ struct HostToolDispatcher: Sendable {
             )
             return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
         case .task:
-            guard let taskID = arguments["task_id"]?.string else { return errorResult("missing task_id") }
-            if let child = ThreadID(validating: taskID) {
+            guard let workID = arguments["work_id"]?.string ?? arguments["task_id"]?.string else { return errorResult("missing task_id") }
+            if let child = ThreadID(validating: workID) {
                 return await delegatedWait(child, parent: thread, session: session)
             }
-            try await assertTaskAccess(taskID, for: thread)
-            let job = try await waitManager.startTask(threadID: thread, taskID: taskID, timeout: .seconds(timeoutSec), label: label)
+            try await assertWorkAccess(workID, for: thread)
+            let job = try await waitManager.startTask(threadID: thread, taskID: workID, timeout: .seconds(timeoutSec), label: label)
             return jsonResult(["ok": true, "armed": true, "job": Self.encodeWaitJob(job)])
         case .board:
             guard let laneID = arguments["lane_id"]?.string else { return errorResult("missing lane_id") }
-            try await assertTaskAccess(laneID, for: thread)
+            try await assertWorkAccess(laneID, for: thread)
             let doneCount = max(1, arguments["done_count"]?.int ?? 1)
             let job = try await waitManager.startBoard(threadID: thread, laneID: laneID, doneCount: doneCount,
                                                        timeout: .seconds(timeoutSec), label: label)
@@ -568,11 +568,11 @@ struct HostToolDispatcher: Sendable {
         return jsonResult(["ok": true, "answered": false, "share": Self.encodeShare(record)])
     }
 
-    private func handleTaskCreate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+    private func handleWorkCreate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
         guard let title = arguments["title"]?.string else { return errorResult("missing title") }
-        let priority: TaskPriority
+        let priority: WorkItemPriority
         if let raw = arguments["priority"]?.string, !raw.isEmpty {
-            guard let parsed = TaskPriority(rawValue: raw) else { return errorResult("invalid priority") }
+            guard let parsed = WorkItemPriority(rawValue: raw) else { return errorResult("invalid priority") }
             priority = parsed
         } else {
             priority = .normal
@@ -581,62 +581,62 @@ struct HostToolDispatcher: Sendable {
         let parentID = arguments["parent_id"]?.string
         let projectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
         if let parentID {
-            guard let parent = try await taskBoard.get(id: parentID), parent.projectID == projectID else {
+            guard let parent = try await workBoard.get(id: parentID), parent.projectID == projectID else {
                 return errorResult("access denied")
             }
         }
         for depID in blockedBy {
-            guard let dep = try await taskBoard.get(id: depID), dep.projectID == projectID else {
+            guard let dep = try await workBoard.get(id: depID), dep.projectID == projectID else {
                 return errorResult("access denied")
             }
         }
         let labels = (arguments["labels"]?.array ?? []).compactMap(\.string)
-        let record = try await taskBoard.create(
+        let record = try await workBoard.create(
             title: title, body: arguments["body"]?.string ?? "",
             parentID: parentID, projectID: projectID,
             priority: priority, blockedBy: blockedBy, labels: labels
         )
-        return jsonResult(["ok": true, "task": Self.encodeTask(record)])
+        return jsonResult(["ok": true, "item": Self.encodeWorkItem(record)])
     }
 
-    private func handleTaskUpdate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
-        guard let taskID = arguments["task_id"]?.string else { return errorResult("missing task_id") }
-        try await assertTaskAccess(taskID, for: thread)
-        let status: TaskStatus?
+    private func handleWorkUpdate(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+        guard let workID = arguments["work_id"]?.string ?? arguments["task_id"]?.string else { return errorResult("missing work_id") }
+        try await assertWorkAccess(workID, for: thread)
+        let status: WorkItemStatus?
         if let raw = arguments["status"]?.string, !raw.isEmpty {
-            guard let parsed = TaskStatus(rawValue: raw) else { return errorResult("invalid status") }
+            guard let parsed = WorkItemStatus(rawValue: raw) else { return errorResult("invalid status") }
             status = parsed
         } else {
             status = nil
         }
-        let priority: TaskPriority?
+        let priority: WorkItemPriority?
         if let raw = arguments["priority"]?.string, !raw.isEmpty {
-            guard let parsed = TaskPriority(rawValue: raw) else { return errorResult("invalid priority") }
+            guard let parsed = WorkItemPriority(rawValue: raw) else { return errorResult("invalid priority") }
             priority = parsed
         } else {
             priority = nil
         }
         let blockedBy = arguments["blocked_by"]?.array.map { $0.compactMap(\.string) }
         if let blockedBy {
-            for depID in blockedBy { try await assertTaskAccess(depID, for: thread) }
+            for depID in blockedBy { try await assertWorkAccess(depID, for: thread) }
         }
-        let record = try await taskBoard.update(
-            id: taskID, actor: thread.rawValue, status: status, claim: arguments["claim"]?.bool,
+        let record = try await workBoard.update(
+            id: workID, actor: thread.rawValue, status: status, claim: arguments["claim"]?.bool,
             forceTakeover: arguments["force_takeover"]?.bool ?? false,
             releaseClaim: arguments["release_claim"]?.bool ?? false,
             note: arguments["note"]?.string, ownerStatus: arguments["owner_status"]?.string,
             blockedBy: blockedBy, body: arguments["body"]?.string, priority: priority,
             linkThread: thread.rawValue, linkCommit: arguments["link_commit"]?.string
         )
-        return jsonResult(["ok": true, "task": Self.encodeTask(record)])
+        return jsonResult(["ok": true, "item": Self.encodeWorkItem(record)])
     }
 
-    private func handleTaskSlots(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
+    private func handleWorkSlots(arguments: JSON, thread: ThreadID) async throws -> HostToolResult {
         guard let laneID = arguments["lane_id"]?.string, let limit = arguments["limit"]?.int else {
             return errorResult("missing lane_id or limit")
         }
-        try await assertTaskAccess(laneID, for: thread)
-        let result = try await taskBoard.configureSlots(
+        try await assertWorkAccess(laneID, for: thread)
+        let result = try await workBoard.configureSlots(
             laneID: laneID, limit: limit, driver: arguments["driver"]?.string,
             model: arguments["model"]?.string, effort: arguments["effort"]?.string,
             preview: arguments["preview"]?.bool ?? false
@@ -646,7 +646,7 @@ struct HostToolDispatcher: Sendable {
             "lane_id": JSON(result.config.laneID),
             "limit": JSON(result.config.limit),
             "active_count": JSON(result.activeCount),
-            "ready_to_start": .array(result.readyToStart.map(Self.encodeTask)),
+            "ready_to_start": .array(result.readyToStart.map(Self.encodeWorkItem)),
         ])
     }
 
@@ -730,12 +730,12 @@ struct HostToolDispatcher: Sendable {
         return (context.cwd, env)
     }
 
-    private func assertTaskAccess(_ taskID: String, for thread: ThreadID) async throws {
+    private func assertWorkAccess(_ workID: String, for thread: ThreadID) async throws {
         let callerProjectID = await processor.read { $0.threads[thread]?.projectID?.rawValue }
-        guard let task = try await taskBoard.get(id: taskID) else {
-            throw DomainError(VPErrorCode.taskNotFound, ["task": taskID])
+        guard let item = try await workBoard.get(id: workID) else {
+            throw DomainError(VPErrorCode.workNotFound, ["work": workID])
         }
-        guard task.projectID == callerProjectID else {
+        guard item.projectID == callerProjectID else {
             throw HostToolFailure("access denied")
         }
     }
@@ -816,16 +816,16 @@ struct HostToolDispatcher: Sendable {
         ]
     }
 
-    static func encodeTask(_ task: TaskRecord) -> JSON {
+    static func encodeWorkItem(_ item: WorkItem) -> JSON {
         [
-            "id": JSON(task.id),
-            "parent_id": task.parentID.map(JSON.string) ?? .null,
-            "title": JSON(task.title),
-            "status": JSON(task.status.rawValue),
-            "priority": JSON(task.priority.rawValue),
-            "blocked_by": .array(task.blockedBy.map(JSON.string)),
-            "claim_holder": task.claimHolder.map(JSON.string) ?? .null,
-            "owner_status": task.ownerStatus.map(JSON.string) ?? .null,
+            "id": JSON(item.id),
+            "parent_id": item.parentID.map(JSON.string) ?? .null,
+            "title": JSON(item.title),
+            "status": JSON(item.status.rawValue),
+            "priority": JSON(item.priority.rawValue),
+            "blocked_by": .array(item.blockedBy.map(JSON.string)),
+            "claim_holder": item.claimHolder.map(JSON.string) ?? .null,
+            "owner_status": item.ownerStatus.map(JSON.string) ?? .null,
         ]
     }
 }

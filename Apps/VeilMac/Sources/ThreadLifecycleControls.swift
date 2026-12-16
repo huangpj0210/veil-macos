@@ -36,42 +36,74 @@ struct UndoToastBar: View {
     @Environment(WindowModel.self) private var window
 
     var body: some View {
-        if let change = host.pendingLifecycleUndo {
-            HStack(spacing: 10) {
-                Text(change.descriptionKey)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(VeilTheme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Button("action.undo") {
-                    Task {
-                        if let threadID = await host.undoLastLifecycleChange(),
-                           change.newLifecycle?.dismissesDisplayedThread == true, window.route != .board {
-                            window.go(.thread(threadID))
+        VStack(spacing: 8) {
+            if let accept = host.pendingTaskAcceptUndo {
+                HStack(spacing: 10) {
+                    Text("task.undo.accepted \(accept.title)")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("action.undo") {
+                        Task { await host.undoTaskAccept() }
+                    }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    Button {
+                        host.dismissTaskAcceptUndo()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverHighlightStyle())
+                    .accessibilityLabel(Text("action.close"))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(VeilTheme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(VeilTheme.border))
+                .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            if let change = host.pendingLifecycleUndo {
+                HStack(spacing: 10) {
+                    Text(change.descriptionKey)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(VeilTheme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("action.undo") {
+                        Task {
+                            if let threadID = await host.undoLastLifecycleChange(),
+                               change.newLifecycle?.dismissesDisplayedThread == true, window.route != .board {
+                                window.go(.thread(threadID))
+                            }
                         }
                     }
+                    .buttonStyle(SecondaryCapsuleStyle())
+                    Button {
+                        host.dismissLifecycleUndo()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(HoverHighlightStyle())
+                    .accessibilityLabel(Text("action.close"))
                 }
-                .buttonStyle(SecondaryCapsuleStyle())
-                Button {
-                    host.dismissLifecycleUndo()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(HoverHighlightStyle())
-                .accessibilityLabel(Text("action.close"))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(VeilTheme.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(VeilTheme.border))
+                .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(VeilTheme.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(VeilTheme.border))
-            .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
-            .padding(.bottom, 16)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+        .padding(.bottom, 16)
     }
 }
 

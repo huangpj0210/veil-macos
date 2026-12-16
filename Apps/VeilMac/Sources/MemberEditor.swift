@@ -26,23 +26,36 @@ struct MemberEditor: View {
     @State private var saving = false
     @State private var confirmingDelete = false
     @State private var errorText: String?
+    @State private var nameTouched = false
 
-    init(target: MemberEditorTarget, members: [VPTeamMember], saved: @escaping (VPTeamMember) -> Void = { _ in }) {
+    init(target: MemberEditorTarget, members: [VPTeamMember], template: TeamPresets.Member? = nil,
+         initialSelection: VPModelSelection = VPModelSelection(), saved: @escaping (VPTeamMember) -> Void = { _ in }) {
         self.saved = saved
         self.target = target
         existing = members
         switch target {
         case .create:
             let look = MemberLook.fresh(among: members)
-            name = ""
-            duty = ""
-            handbook = ""
-            glyph = look.glyph
-            color = look.color
-            selection = VPModelSelection()
+            name = template.map { String(localized: $0.name) } ?? ""
+            duty = template.map { String(localized: $0.duty) } ?? ""
+            handbook = template.map { String(localized: $0.handbook) } ?? ""
+            glyph = template?.glyph ?? look.glyph
+            color = template?.color ?? look.color
+            selection = initialSelection
             fallbacks = []
             ceiling = TeamPlan.presetCeiling
             canDelegate = true
+        case let .duplicate(member):
+            let look = MemberLook.fresh(among: members)
+            name = Self.duplicatedName(from: member.name, existing: members)
+            duty = member.duty
+            handbook = member.handbook
+            glyph = look.glyph
+            color = look.color
+            selection = member.selection
+            fallbacks = member.fallbacks
+            ceiling = TeamPlan.memberModes.contains(member.ceiling) ? member.ceiling : .autoAcceptEdits
+            canDelegate = member.canDelegate
         case let .edit(member):
             name = member.name
             duty = member.duty
@@ -56,7 +69,22 @@ struct MemberEditor: View {
         }
     }
 
-    private var isNew: Bool { target == .create }
+    private static func duplicatedName(from original: String, existing: [VPTeamMember]) -> String {
+        let suffix = String(localized: "team.member.copy_suffix")
+        let base = VPTeamMember.cleanName(original)
+        var candidate = String("\(base) \(suffix)".prefix(VPTeamMember.maxNameLength))
+        var n = 2
+        while TeamPlan.memberNameTaken(candidate, editing: "", members: existing, submitting: false), n < 99 {
+            candidate = String("\(base) \(suffix) \(n)".prefix(VPTeamMember.maxNameLength))
+            n += 1
+        }
+        return candidate
+    }
+
+    private var isNew: Bool {
+        if case .edit = target { return false }
+        return true
+    }
     private var trimmedName: String { VPTeamMember.cleanName(name) }
     private var trimmedDuty: String { duty.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var providers: [VPProviderInstance] { ModelCatalog.ordered(host.shell.providers.values.filter(\.isReady)) }
@@ -71,10 +99,19 @@ struct MemberEditor: View {
     }
     /// Without host tools a member cannot hand out tasks, ask or take notes.
     private var supportsTools: Bool { provider.map { [.http, .stdio].contains($0.capabilities.mcp) } ?? false }
-    private var nameTaken: Bool {
-        TeamPlan.memberNameTaken(name, editing: id, members: existing, submitting: saving || uncertainName == trimmedName)
+    private var nameProblem: TeamPlan.MemberNameProblem? {
+        TeamPlan.validateMemberName(name, editing: id, members: existing, submitting: saving || uncertainName == trimmedName)
     }
-    private var nameInvalid: Bool { trimmedName.isEmpty || trimmedName.count > VPTeamMember.maxNameLength || trimmedName.contains("@") || nameTaken }
+    private var nameInvalid: Bool { nameProblem != nil }
+    private var nameProblemKey: LocalizedStringKey? {
+        switch nameProblem {
+        case .empty: nameTouched ? "team.editor.name_empty" : nil
+        case .tooLong: "team.editor.name_too_long"
+        case .containsAt: "team.editor.name_contains_at"
+        case .taken: "team.editor.name_taken"
+        case nil: nil
+        }
+    }
     private var dutyInvalid: Bool { trimmedDuty.count > VPTeamMember.maxDutyLength }
     private var handbookInvalid: Bool { handbook.utf8.count > VPTeamMember.maxHandbookBytes }
     /// Editing a face on an existing member does not change the assignment.
@@ -117,10 +154,39 @@ struct MemberEditor: View {
             .padding(.bottom, 10)
             Divider()
             Form {
+                if case .create = target {
+                    Section("team.editor.templates") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(TeamPresets.templates) { preset in
+                                    Button {
+                                        applyTemplate(preset)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            MemberAvatarView(MessageAuthor(name: "", glyph: preset.glyph, color: preset.color), size: 20)
+                                            Text(verbatim: String(localized: preset.name))
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(VeilTheme.primaryText)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(VeilTheme.surface, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(VeilTheme.border))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
                 Section("team.editor.identity") {
                     TextField("team.editor.name", text: $name)
                         .accessibilityIdentifier("team.editor.name")
-                    problem("team.editor.name_problem", when: !name.isEmpty && nameInvalid)
+                        .onChange(of: name) { nameTouched = true }
+                    if let key = nameProblemKey {
+                        problem(key, when: true)
+                    }
                     TextField("team.editor.duty", text: $duty, axis: .vertical)
                         .lineLimit(1...3)
                         .accessibilityIdentifier("team.editor.duty")
@@ -231,21 +297,47 @@ struct MemberEditor: View {
         }
     }
 
+    private func applyTemplate(_ preset: TeamPresets.Member) {
+        let baseName = String(localized: preset.name)
+        var candidate = baseName
+        var n = 2
+        while TeamPlan.memberNameTaken(candidate, editing: id, members: existing, submitting: false), n < 99 {
+            candidate = String("\(baseName) \(n)".prefix(VPTeamMember.maxNameLength))
+            n += 1
+        }
+        name = candidate
+        duty = String(localized: preset.duty)
+        handbook = String(localized: preset.handbook)
+        glyph = preset.glyph
+        color = preset.color
+        nameTouched = true
+    }
+
     private var fallbacksSection: some View {
         Group {
             ForEach(Array(fallbacks.enumerated()), id: \.offset) { index, pick in
-                HStack(alignment: .top) {
-                    // The picker can read its binding while the row is being removed.
-                    RoleTargetPicker(selection: Binding(get: { fallbacks.indices.contains(index) ? fallbacks[index] : pick },
-                                                        set: { if fallbacks.indices.contains(index) { fallbacks[index] = $0 } }),
-                                     providers: fallbackProviders(for: index, current: pick))
-                    Button { fallbacks.remove(at: index) } label: {
-                        Image(systemName: "minus.circle").foregroundStyle(VeilTheme.secondaryText)
+                let agent = host.shell.providers[pick.instanceID]
+                let eff = agent.flatMap { TeamPlan.effectiveCeiling(ceiling, for: $0) }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top) {
+                        // The picker can read its binding while the row is being removed.
+                        RoleTargetPicker(selection: Binding(get: { fallbacks.indices.contains(index) ? fallbacks[index] : pick },
+                                                            set: { if fallbacks.indices.contains(index) { fallbacks[index] = $0 } }),
+                                         providers: fallbackProviders(for: index, current: pick))
+                        Button { fallbacks.remove(at: index) } label: {
+                            Image(systemName: "minus.circle").foregroundStyle(VeilTheme.secondaryText)
+                        }
+                        .buttonStyle(.plain)
+                        .help(Text("team.editor.remove_fallback"))
                     }
-                    .buttonStyle(.plain)
-                    .help(Text("team.editor.remove_fallback"))
+                    if let eff {
+                        Text("team.editor.fallback_ceiling \(VeilLabels.mode(eff))")
+                            .font(.caption)
+                            .foregroundStyle(eff != ceiling ? VeilTheme.warning : VeilTheme.secondaryText)
+                    } else if incompatible(pick) {
+                        problem("team.editor.ceiling_unsupported", when: true)
+                    }
                 }
-                problem("team.editor.ceiling_unsupported", when: incompatible(pick))
             }
             if fallbacks.count < VPTeamMember.maxFallbacks, let spare = spareProvider {
                 Button("team.editor.add_fallback") {

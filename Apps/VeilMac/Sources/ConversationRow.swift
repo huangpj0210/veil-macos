@@ -348,6 +348,7 @@ struct ConversationRow: View, Equatable {
     var body: some View {
         let value = row.value
         VStack(alignment: .leading, spacing: 10) {
+            if case let .activity(group) = value { OperationCards(items: group.items) }
             if let chat, case let .assistant(item) = value {
                 let metadata = isTerminalAssistant ? meta(for: item) : nil
                 ChatMessageRow(chat: chat, item: item, store: store, metadata: metadata) {
@@ -381,6 +382,10 @@ struct ConversationRow: View, Equatable {
                     onNoticeAction: handleNoticeAction
                 )
                 .confirmModeChange($pendingModeChange)
+            }
+
+            if case let .activity(group) = value {
+                WorkResultCards(items: group.items, openFileDiff: openFileDiff, openLog: onToggleActivityExpanded)
             }
 
             if case let .activity(group) = value, group.otherToolCount > 0 {

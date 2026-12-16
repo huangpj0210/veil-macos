@@ -709,3 +709,143 @@ extension TeamPlanTests {
         #expect(TeamPlan.roleDisplay(for: pipelineChild, in: model) == .role("review"))
     }
 }
+
+/// RT-09 / MA-88 / MA-92 / MA-94 / MA-98: Task-integrated chat and member rules.
+@Suite struct TeamTaskWorkflowTests {
+    private func makeProvider(_ id: String, ready: Bool = true, modes: [VPRuntimeMode] = [.auto, .autoAcceptEdits]) -> VPProviderInstance {
+        .with {
+            $0.id = id
+            $0.driver = "driver-" + id
+            $0.state = ready ? .ready : .notLoggedIn
+            $0.capabilities.permissionModes = modes
+        }
+    }
+
+    private func makeMember(_ id: String, _ name: String, instance: String = "p1", fallbacks: [String] = [],
+                            ceiling: VPRuntimeMode = .auto) -> VPTeamMember {
+        .with {
+            $0.id = id
+            $0.name = name
+            $0.selection = .with { $0.instanceID = instance }
+            $0.fallbacks = fallbacks.map { f in .with { $0.instanceID = f } }
+            $0.ceiling = ceiling
+        }
+    }
+
+    private func makeTask(_ id: String, stage: VPTaskStage, chatID: String = "", delegatedFrom: String = "",
+                          memberID: String = "", updated: Int64 = 10, blocked: Int64 = 0, delivered: Int64 = 0,
+                          threadID: String = "", archived: Bool = false) -> VPTaskSummary {
+        .with {
+            $0.id = id
+            $0.title = "Task \(id)"
+            $0.stage = stage
+            $0.updatedAtMs = updated
+            $0.blockedSinceMs = blocked
+            $0.deliveredAtMs = delivered
+            $0.threadID = threadID
+            $0.archived = archived
+            if !chatID.isEmpty {
+                $0.source = .with { $0.kind = .chatMessage; $0.chatID = chatID }
+            } else if !delegatedFrom.isEmpty {
+                $0.source = .with { $0.kind = .delegation; $0.threadID = delegatedFrom }
+            }
+            if !memberID.isEmpty {
+                $0.assignee = .with { $0.kind = .member; $0.memberID = memberID }
+            }
+        }
+    }
+
+    @Test func chatTaskAssigneePrefillFollowsMentionAuthorThenLeadOrPartner() {
+        let fox = makeMember("fox", "Fox")
+        let dev = makeMember("dev", "Dev")
+        let rev = makeMember("rev", "Rev")
+        let members = [fox, dev, rev]
+        let group = chat("grp", .group, members: ["fox", "dev", "rev"], lead: "fox")
+        let direct = chat("dm", .direct, members: ["dev"], direct: "dev")
+
+        // 1. @mentioned member wins over author and lead.
+        #expect(TeamPlan.defaultChatTaskAssignee(messageText: "Please ask @Rev to audit", authorMemberID: "dev", chat: group, members: members) == "rev")
+        // 2. Author member wins over group lead when nobody is mentioned.
+        #expect(TeamPlan.defaultChatTaskAssignee(messageText: "I found a race condition", authorMemberID: "dev", chat: group, members: members) == "dev")
+        // 3. Group lead is used for user messages without mentions.
+        #expect(TeamPlan.defaultChatTaskAssignee(messageText: "Ship the fix", authorMemberID: nil, chat: group, members: members) == "fox")
+        // 4. Direct chat falls back to the direct chat partner.
+        #expect(TeamPlan.defaultChatTaskAssignee(messageText: "Fix tests", authorMemberID: nil, chat: direct, members: [dev]) == "dev")
+    }
+
+    @Test func chatTasksGroupByStageIncludeDelegatedSubtasksAndSkipArchivedOrCancelled() {
+        var shell = ShellModel()
+        shell.apply(.with {
+            $0.snapshot = .with {
+                $0.tasks = [
+                    makeTask("t-need-late", stage: .needsYou, chatID: "grp", blocked: 50),
+                    makeTask("t-need-early", stage: .needsYou, delegatedFrom: "grp", blocked: 10),
+                    makeTask("t-run", stage: .inProgress, chatID: "grp", updated: 40),
+                    makeTask("t-review-late", stage: .awaitingReview, chatID: "grp", delivered: 90),
+                    makeTask("t-review-early", stage: .awaitingReview, delegatedFrom: "grp", delivered: 20),
+                    makeTask("t-other", stage: .inProgress, chatID: "other", updated: 99),
+                    makeTask("t-cancelled", stage: .cancelled, chatID: "grp", updated: 100),
+                ]
+            }
+        }, seq: 1)
+        let terminal = [
+            makeTask("t-done", stage: .done, chatID: "grp", updated: 30),
+            makeTask("t-archived", stage: .done, chatID: "grp", updated: 80, archived: true),
+        ]
+        let groups = TeamPlan.chatTasks(for: "grp", shell: shell, terminal: terminal)
+        #expect(groups[.needsYou]?.map(\.id) == ["t-need-early", "t-need-late"])
+        #expect(groups[.inProgress]?.map(\.id) == ["t-run"])
+        #expect(groups[.awaitingReview]?.map(\.id) == ["t-review-early", "t-review-late"])
+        #expect(groups[.done]?.map(\.id) == ["t-done"])
+
+        // Chat-sourced task thread is recognized by visibleTask even when parentThreadID is empty.
+        var thr = thread("thr-run", .running)
+        thr.taskID = "t-run"
+        #expect(TeamPlan.visibleTask("thr-run", chatID: "grp", threads: ["thr-run": thr], tasks: shell.tasks) == "thr-run")
+        #expect(TeamPlan.visibleTask("thr-run", chatID: "other", threads: ["thr-run": thr], tasks: shell.tasks) == nil)
+    }
+
+    @Test func memberStatusTracksFourStatesAndActiveTaskCount() {
+        let mNeeds = makeMember("m1", "Needs", instance: "p-ready")
+        let mWork = makeMember("m2", "Work", instance: "p-ready")
+        let mIdle = makeMember("m3", "Idle", instance: "p-ready")
+        let mDown = makeMember("m4", "Down", instance: "p-down", fallbacks: ["p-full-only"], ceiling: .auto)
+        let mFallback = makeMember("m5", "FallbackOK", instance: "p-down", fallbacks: ["p-ready"], ceiling: .auto)
+
+        var shell = ShellModel()
+        shell.apply(.with {
+            $0.snapshot = .with {
+                $0.providers = [
+                    makeProvider("p-ready", ready: true, modes: [.auto, .autoAcceptEdits]),
+                    makeProvider("p-down", ready: false, modes: [.auto]),
+                    makeProvider("p-full-only", ready: true, modes: [.fullAccess]),
+                ]
+                $0.tasks = [
+                    makeTask("a", stage: .needsYou, memberID: "m1"),
+                    makeTask("b", stage: .inProgress, memberID: "m1"),
+                    makeTask("c", stage: .inProgress, memberID: "m2"),
+                    makeTask("d", stage: .awaitingReview, memberID: "m2"),
+                ]
+            }
+        }, seq: 1)
+
+        #expect(TeamPlan.memberStatus(mNeeds, shell: shell) == .needsYou)
+        #expect(TeamPlan.memberStatus(mWork, shell: shell) == .working)
+        #expect(TeamPlan.memberStatus(mIdle, shell: shell) == .idle)
+        #expect(TeamPlan.memberStatus(mDown, shell: shell) == .unavailable)
+        #expect(TeamPlan.memberStatus(mFallback, shell: shell) == .idle)
+        #expect(TeamPlan.activeTaskCount(forMember: "m1", in: shell) == 2)
+        #expect(TeamPlan.activeTaskCount(forMember: "m2", in: shell) == 1)
+        #expect(TeamPlan.activeTaskCount(forMember: "m3", in: shell) == 0)
+    }
+
+    @Test func memberNameValidationReportsFourDistinctProblems() {
+        let existing = [makeMember("m1", "Alice")]
+        #expect(TeamPlan.validateMemberName("   ", editing: "", members: existing, submitting: false) == .empty)
+        #expect(TeamPlan.validateMemberName(String(repeating: "a", count: 33), editing: "", members: existing, submitting: false) == .tooLong)
+        #expect(TeamPlan.validateMemberName("Bob@Team", editing: "", members: existing, submitting: false) == .containsAt)
+        #expect(TeamPlan.validateMemberName("alice", editing: "", members: existing, submitting: false) == .taken)
+        #expect(TeamPlan.validateMemberName("Alice", editing: "m1", members: existing, submitting: false) == nil)
+        #expect(TeamPlan.validateMemberName("Bob", editing: "", members: existing, submitting: false) == nil)
+    }
+}

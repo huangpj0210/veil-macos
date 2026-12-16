@@ -34,10 +34,22 @@ extension TeamPlan.TaskGroup {
     }
 }
 
+extension TeamPlan.ChatTaskGroup {
+    var title: LocalizedStringKey {
+        switch self {
+        case .needsYou: "board.column.needs_you"
+        case .inProgress: "board.column.in_progress"
+        case .awaitingReview: "task.stage.awaiting_review"
+        case .done: "board.column.done"
+        }
+    }
+}
+
 /// The right column of the chats page: the tasks members handed out, who is
 /// in the chat, its rules, and what each member is told and remembers.
 struct TeamRightPanel: View {
     @Environment(HostStore.self) private var host
+    @Environment(WindowModel.self) private var window
     let chat: VPTeamChat
     let notes: TeamNoteSessions
     var editMember: (VPTeamMember) -> Void
@@ -50,6 +62,7 @@ struct TeamRightPanel: View {
     @State private var tab: TeamPanelTab?
     /// The member whose handbook or notes are shown; nil is the first member.
     @State private var handbookMemberID: String?
+    @State private var terminalTasks: [VPTaskSummary] = []
 
     /// The tab a development build is told to open (`-VeilTeamTab rules`).
     private static func startingTab(in tabs: [TeamPanelTab]) -> TeamPanelTab {
@@ -63,8 +76,21 @@ struct TeamRightPanel: View {
 
     private var isGroup: Bool { chat.kind == .group }
     private var tabs: [TeamPanelTab] { isGroup ? TeamPanelTab.allCases : [.tasks, .handbook, .memory, .rules] }
-    private var taskGroups: [TeamPlan.TaskGroup: [VPThreadSummary]] {
-        TeamPlan.tasks(in: chat.id, threads: Array(host.shell.threads.values))
+    private var chatTaskGroups: [TeamPlan.ChatTaskGroup: [VPTaskSummary]] {
+        _ = host.shell.tasks
+        return TeamPlan.chatTasks(for: chat.id, shell: host.shell.model, terminal: terminalTasks)
+    }
+    private var activeChatTaskIDsSignature: String {
+        host.shell.tasks.values
+            .filter { TeamPlan.matchesChat($0, chatID: chat.id) }
+            .map(\.id)
+            .sorted()
+            .joined(separator: ",")
+    }
+    private var legacyTaskGroups: [TeamPlan.TaskGroup: [VPThreadSummary]] {
+        // Non-task delegated threads (e.g. read-only roles) that don't have a TaskRecord.
+        let threads = host.shell.threads.values.filter { $0.taskID.isEmpty }
+        return TeamPlan.tasks(in: chat.id, threads: Array(threads))
     }
     private var members: [VPTeamMember] {
         (isGroup ? chat.memberIds : [chat.memberID]).compactMap { host.team.member(id: $0) }
@@ -115,7 +141,18 @@ struct TeamRightPanel: View {
         }
         .onChange(of: chat.id) { _, _ -> Void in
             handbookMemberID = nil
+            terminalTasks = []
             if tab == nil || !tabs.contains(tab!) { tab = tabs.first }
+        }
+        .task(id: "\(chat.id)|\(host.taskRevision)|\(host.isConnected)|\(activeChatTaskIDsSignature)") {
+            guard host.isConnected else { return }
+            let resp = await host.listTasks(VPTaskListRequest.with {
+                $0.onlyTerminal = true
+                $0.limit = 100
+            })
+            if !Task.isCancelled, let resp {
+                terminalTasks = resp.tasks.filter { TeamPlan.matchesChat($0, chatID: chat.id) }
+            }
         }
     }
 
@@ -187,38 +224,135 @@ struct TeamRightPanel: View {
         }
     }
 
-    // MARK: Tasks
+    // MARK: Tasks (RT-09, MA-92)
 
     @ViewBuilder private var tasksList: some View {
-        let groups = taskGroups
-        if groups.isEmpty {
+        let groups = chatTaskGroups
+        let legacy = legacyTaskGroups
+        if groups.isEmpty && legacy.isEmpty {
             TeamPanelEmpty(symbol: "checklist", message: "team.panel.tasks_empty")
         } else {
-            VStack(spacing: 0) {
-                ForEach(TeamPlan.TaskGroup.allCases, id: \.self) { group in
-                    if let tasks = groups[group], !tasks.isEmpty {
-                        HStack(spacing: 8) {
-                            taskIcon(group)
-                            Text(group.title)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(group == .done ? VeilTheme.chatInk : VeilTheme.primaryText)
-                            Text(verbatim: tasks.count.formatted()).monospacedDigit().foregroundStyle(VeilTheme.chatInk)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(height: 33)
-                        .background(VeilTheme.surface)
-                        ForEach(tasks, id: \.id) { task in
-                            Divider()
-                            taskRow(task, group: group)
+            VStack(spacing: 10) {
+                if !groups.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(TeamPlan.ChatTaskGroup.allCases, id: \.self) { group in
+                            if let tasks = groups[group], !tasks.isEmpty {
+                                HStack(spacing: 8) {
+                                    chatTaskIcon(group)
+                                    Text(group.title)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(group == .done ? VeilTheme.chatInk : VeilTheme.primaryText)
+                                    Text(verbatim: tasks.count.formatted()).monospacedDigit().foregroundStyle(VeilTheme.chatInk)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 33)
+                                .background(VeilTheme.surface)
+                                ForEach(tasks, id: \.id) { task in
+                                    Divider()
+                                    chatTaskRow(task, group: group)
+                                }
+                            }
                         }
                     }
+                    .background(VeilTheme.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(VeilTheme.border))
+                }
+                if !legacy.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(TeamPlan.TaskGroup.allCases, id: \.self) { group in
+                            if let tasks = legacy[group], !tasks.isEmpty {
+                                HStack(spacing: 8) {
+                                    taskIcon(group)
+                                    Text(group.title)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(group == .done ? VeilTheme.chatInk : VeilTheme.primaryText)
+                                    Text(verbatim: tasks.count.formatted()).monospacedDigit().foregroundStyle(VeilTheme.chatInk)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 33)
+                                .background(VeilTheme.surface)
+                                ForEach(tasks, id: \.id) { task in
+                                    Divider()
+                                    taskRow(task, group: group)
+                                }
+                            }
+                        }
+                    }
+                    .background(VeilTheme.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(VeilTheme.border))
                 }
             }
-            .background(VeilTheme.background)
-            .clipShape(RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(VeilTheme.border))
         }
+    }
+
+    private func chatTaskIcon(_ group: TeamPlan.ChatTaskGroup) -> some View {
+        let symbol = switch group {
+        case .needsYou: "bell"
+        case .inProgress: "clock"
+        case .awaitingReview: "checkmark.seal"
+        case .done: "checkmark"
+        }
+        let tint: Color = switch group {
+        case .needsYou: VeilTheme.warning
+        case .inProgress: VeilTheme.chatAccent
+        case .awaitingReview: VeilTheme.accent
+        case .done: VeilTheme.chatInk
+        }
+        return Image(systemName: symbol)
+            .font(.system(size: 13, weight: .regular))
+            .foregroundStyle(tint)
+            .frame(width: 16)
+    }
+
+    private func chatTaskRow(_ task: VPTaskSummary, group: TeamPlan.ChatTaskGroup) -> some View {
+        let assignee = TaskStageStyle.assigneeName(for: task, host: host)
+        let status = TaskStageStyle.statusLabel(for: task)
+        let detail = [assignee, status].filter { !$0.isEmpty }.joined(separator: " · ")
+        return Button {
+            if !task.threadID.isEmpty, host.shell.threads[task.threadID] != nil {
+                openTask(task.threadID)
+            } else {
+                window.presentedTaskID = task.id
+            }
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: task.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(2)
+                        .foregroundStyle(group == .done ? VeilTheme.chatInk : VeilTheme.primaryText)
+                    HStack(spacing: 6) {
+                        Text(verbatim: detail)
+                        Spacer(minLength: 0)
+                        ChatStamp(ms: task.updatedAtMs, compact: true).fixedSize()
+                    }
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(VeilTheme.chatInk)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(VeilTheme.chatInk)
+                    .accessibilityHidden(true)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(minHeight: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverHighlightStyle(cornerRadius: 0))
+        .contextMenu {
+            Button("task.action.details") { window.presentedTaskID = task.id }
+            if !task.threadID.isEmpty {
+                Button("launch.open_thread") { window.go(.thread(task.threadID)) }
+            }
+        }
+        .help(Text(verbatim: task.title))
+        .accessibilityIdentifier("team.task.\(task.id)")
     }
 
     private func taskIcon(_ group: TeamPlan.TaskGroup) -> some View {

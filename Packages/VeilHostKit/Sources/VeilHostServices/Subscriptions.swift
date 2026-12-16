@@ -110,6 +110,8 @@ struct ShellSubscription: SnapshotSubscription {
         let snapshot = try host.store.shellSnapshot()
         let instances = await host.instanceMap()
         let counts = await host.processor.read { $0.counts }
+        let threadsByID = await host.processor.read { $0.threads }
+        let subtaskCounts = (try? host.store.subtaskCounts(for: snapshot.tasks.map(\.id))) ?? [:]
         let message = VPShellUpdate.with {
             $0.snapshot = .with {
                 $0.projects = snapshot.projects.map(VPMap.project)
@@ -117,6 +119,10 @@ struct ShellSubscription: SnapshotSubscription {
                 $0.providers = snapshot.instances.map(VPMap.instance)
                 $0.counts = Self.counts(counts)
                 $0.setup = .with { $0.hasProject_p = !snapshot.projects.isEmpty }
+                $0.tasks = snapshot.tasks.map { task in
+                    VPMap.taskSummary(task, thread: task.threadID.flatMap { threadsByID[$0] },
+                                      subtasks: subtaskCounts[task.id] ?? .init())
+                }
             }
         }
         return (snapshot.seq, message)
@@ -124,7 +130,7 @@ struct ShellSubscription: SnapshotSubscription {
 
     func isRelevant(_ payload: EventPayload) -> Bool {
         switch payload {
-        case .project, .projectDeleted, .instance, .instanceDeleted, .thread: true
+        case .project, .projectDeleted, .instance, .instanceDeleted, .thread, .task: true
         default: false
         }
     }
@@ -133,6 +139,8 @@ struct ShellSubscription: SnapshotSubscription {
         var delta = VPShellDelta()
         var threads: [ThreadID: ThreadRecord] = [:]
         var order: [ThreadID] = []
+        var tasks: [TaskID: TaskRecord] = [:]
+        var taskOrder: [TaskID] = []
         var projects: [ProjectID: ProjectRecord] = [:]
         var projectOrder: [ProjectID] = []
         var deletedProjects: [ProjectID] = []
@@ -157,6 +165,8 @@ struct ShellSubscription: SnapshotSubscription {
                 if !deletedProviders.contains(id) { deletedProviders.append(id) }
             case let .thread(record):
                 if threads.updateValue(record, forKey: record.id) == nil { order.append(record.id) }
+            case let .task(record):
+                if tasks.updateValue(record, forKey: record.id) == nil { taskOrder.append(record.id) }
             default:
                 break
             }
@@ -180,6 +190,19 @@ struct ShellSubscription: SnapshotSubscription {
                 }
             }
             delta.counts = Self.counts(await host.processor.read { $0.counts })
+        }
+        if !tasks.isEmpty {
+            let allThreads = await host.processor.read { $0.threads }
+            let subtaskCounts = (try? host.store.subtaskCounts(for: taskOrder)) ?? [:]
+            for id in taskOrder {
+                let record = tasks[id]!
+                if record.isActiveInShell {
+                    let row = record.threadID.flatMap { threads[$0] ?? allThreads[$0] }
+                    delta.tasks.append(VPMap.taskSummary(record, thread: row, subtasks: subtaskCounts[id] ?? .init()))
+                } else {
+                    delta.inactiveTaskIds.append(id.rawValue)
+                }
+            }
         }
         if projectsChanged {
             let hasProject = await host.processor.read { !$0.projects.isEmpty }

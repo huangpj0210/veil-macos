@@ -1,4 +1,5 @@
 import SwiftUI
+import VeilClientRuntime
 import VeilProtocol
 import VeilUI
 
@@ -8,6 +9,7 @@ struct RightPanel: View {
     let thread: VPThreadSummary
     let items: [VPItem]
     let project: VPProject?
+    let missingPath: String?
     @State private var allSources = false
 
     var body: some View {
@@ -89,7 +91,9 @@ struct RightPanel: View {
             let modelName = VeilLabels.selectionModel(thread.selection, in: selectedProvider)
             Row(agent: selectedProvider?.driver ?? thread.driver, text: [agentName, modelName].filter { !$0.isEmpty }.joined(separator: " · "))
             Row(icon: ModeMenu.icon(thread.runtimeMode), text: VeilLabels.mode(thread.runtimeMode))
-            Row(icon: thread.workspaceMode == .worktree ? "arrow.triangle.branch" : "laptopcomputer", text: workspaceKind)
+            let plan = ThreadWorkspacePlan(thread: thread, project: project, parent: host.shell.threads[thread.parentThreadID],
+                                           directoryMissing: missingPath == thread.workspacePath)
+            Row(icon: plan.symbol, text: plan.notice ?? plan.title)
             if !thread.workspacePath.isEmpty {
                 Text(verbatim: (thread.workspacePath as NSString).abbreviatingWithTildeInPath)
                     .font(.system(size: 11.5, design: .monospaced))
@@ -99,14 +103,6 @@ struct RightPanel: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-    }
-
-    private var workspaceKind: String {
-        switch thread.workspaceMode {
-        case .worktree: String(localized: "panel.workspace.worktree")
-        case .scratch: String(localized: "panel.workspace.scratch")
-        default: String(localized: "panel.workspace.main")
         }
     }
 

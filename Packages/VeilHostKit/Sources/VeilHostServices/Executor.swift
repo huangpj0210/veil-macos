@@ -28,6 +28,8 @@ struct HostEffectExecutor: EffectExecutor {
     /// Reads a prompt summary for post-turn commit provenance notes.
     let promptSummary: @Sendable (ItemID) -> String?
     let summarize: @Sendable (ThreadID, TurnID) async -> Command
+    let generateTitle: @Sendable (ThreadID, TaskID?, String) async -> Command
+    let taskDelivered: @Sendable (TaskID, TaskDeliveryID) async -> Command
     let verifyPipeline: @Sendable (ThreadID, ItemID) async -> Command
     let setupWorktree: @Sendable (String, String, ThreadID) async throws -> Void
     let onTurnBaseline: @Sendable (ThreadID, String) async -> Void
@@ -41,6 +43,8 @@ struct HostEffectExecutor: EffectExecutor {
          threadRefs: ThreadRefReader? = nil, promptSummary: @escaping @Sendable (ItemID) -> String? = { _ in nil },
          briefing: MemberBriefing? = nil,
          summarize: @escaping @Sendable (ThreadID, TurnID) async -> Command = { _, _ in .effectCompleted },
+         generateTitle: @escaping @Sendable (ThreadID, TaskID?, String) async -> Command = { _, _, _ in .effectCompleted },
+         taskDelivered: @escaping @Sendable (TaskID, TaskDeliveryID) async -> Command = { _, _ in .effectCompleted },
          verifyPipeline: @escaping @Sendable (ThreadID, ItemID) async -> Command = { .pipelineVerified($0, $1, nil) },
          setupWorktree: @escaping @Sendable (String, String, ThreadID) async throws -> Void,
          onTurnBaseline: @escaping @Sendable (ThreadID, String) async -> Void = { _, _ in },
@@ -54,6 +58,8 @@ struct HostEffectExecutor: EffectExecutor {
         self.promptSummary = promptSummary
         self.briefing = briefing
         self.summarize = summarize
+        self.generateTitle = generateTitle
+        self.taskDelivered = taskDelivered
         self.verifyPipeline = verifyPipeline
         self.setupWorktree = setupWorktree
         self.onTurnBaseline = onTurnBaseline
@@ -63,6 +69,8 @@ struct HostEffectExecutor: EffectExecutor {
     func execute(_ entry: OutboxEntry) async -> Command {
         switch entry.effect {
         case let .summarize(id, turn): return await summarize(id, turn)
+        case let .generateTitle(threadID, taskID, prompt): return await generateTitle(threadID, taskID, prompt)
+        case let .taskDelivered(taskID, deliveryID): return await taskDelivered(taskID, deliveryID)
         case let .verifyPipeline(id, attempt):
             return await verifyPipeline(id, attempt)
         case let .prepareWorkspace(effect):

@@ -5,11 +5,13 @@ import VeilProtocol
 /// What the member editor sheet is for.
 enum MemberEditorTarget: Identifiable, Equatable {
     case create
+    case duplicate(VPTeamMember)
     case edit(VPTeamMember)
 
     var id: String {
         switch self {
         case .create: "create"
+        case let .duplicate(member): "duplicate:\(member.id)"
         case let .edit(member): member.id
         }
     }

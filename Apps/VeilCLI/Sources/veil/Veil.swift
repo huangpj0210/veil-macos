@@ -10,7 +10,7 @@ struct Veil: AsyncParsableCommand {
                              subcommands: [Status.self, Agents.self, ProjectCommand.self, ThreadCommand.self,
                                            Approve.self, Deny.self, Doctor.self, GitCommand.self,
                                            WorkspaceCommand.self, WaitCommand.self, WindowCommand.self,
-                                           ShareCommand.self, TaskCommand.self, ScheduleCommand.self,
+                                           ShareCommand.self, WorkCommand.self, TaskCommand.self, ScheduleCommand.self,
                                            TriggerCommand.self, PipelineCommand.self, SecretCommand.self,
                                            SetupPrompt.self])
     }
@@ -188,6 +188,10 @@ struct Agents: AsyncParsableCommand {
 
 enum RuntimeModeOption: String, ExpressibleByArgument, CaseIterable {
     case supervised, autoAcceptEdits = "auto-accept-edits", auto, fullAccess = "full-access"
+
+    init?(argument: String) {
+        self.init(rawValue: argument.lowercased().replacingOccurrences(of: "_", with: "-"))
+    }
 
     var wire: VPRuntimeMode {
         switch self {

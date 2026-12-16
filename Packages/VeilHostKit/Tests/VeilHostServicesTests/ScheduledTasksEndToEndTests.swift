@@ -313,7 +313,7 @@ import VeilSystem
         let dispatcher = HostToolDispatcher(
             processor: host.context.processor,
             store: host.context.store,
-            taskBoard: host.context.taskBoard,
+            workBoard: host.context.workBoard,
             shareInbox: host.context.shareInbox,
             waitManager: host.context.waitManager,
             executionWindows: host.context.executionWindows,

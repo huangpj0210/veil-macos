@@ -17,6 +17,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     case delegationList = "delegation.list"
     case delegationApply = "delegation.apply"
     case hostInfo = "host.info"
+    case hostDatabaseArchive = "host.database.archive"
     case projectAutomation = "project.automation"
     case projectSetupTrust = "project.setupTrust"
     case projectRun = "project.run"
@@ -35,6 +36,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     case threadPage = "thread.page"
     case threadDraftGet = "thread.draft.get"
     case threadDraftPut = "thread.draft.put"
+    case threadRename = "thread.rename"
     case threadSetLifecycle = "thread.setLifecycle"
     case threadSetSelection = "thread.setSelection"
     case threadDismissRestartInterruption = "thread.dismissRestartInterruption"
@@ -68,10 +70,23 @@ public enum VPOperation: String, CaseIterable, Sendable {
     case windowStatus = "window.status"
     case shareList = "share.list"
     case shareAnswer = "share.answer"
-    case taskList = "task.list"
+    case workList = "work.list"
+    case workCreate = "work.create"
+    case workUpdate = "work.update"
+    case workSlots = "work.slots"
     case taskCreate = "task.create"
+    case taskStart = "task.start"
     case taskUpdate = "task.update"
-    case taskSlots = "task.slots"
+    case taskDeliver = "task.deliver"
+    case taskReview = "task.review"
+    case taskCancel = "task.cancel"
+    case taskReopen = "task.reopen"
+    case taskUntrack = "task.untrack"
+    case taskArchive = "task.archive"
+    case taskGet = "task.get"
+    case taskList = "task.list"
+    case taskVerify = "task.verify"
+    case taskSetIntegration = "task.setIntegration"
     case secretList = "secret.list"
     case secretPut = "secret.put"
     case secretDelete = "secret.delete"
@@ -173,7 +188,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     /// Mutating calls carry a `command_id`; a retry with the same id returns the recorded response.
     public var requiresCommandID: Bool {
         switch self {
-        case .traceCapture, .mobileAction, .orchestratorPut, .pipelineStart, .roleTest, .delegationApply, .projectSetupTrust, .projectRun, .projectAdd, .projectUpdate, .projectDelete, .threadSideChat, .threadResume, .threadCreate, .threadDraftPut, .threadSetLifecycle, .threadSetSelection, .threadDismissRestartInterruption, .threadPromote, .threadFork, .threadRollback, .threadResumeOnReset, .turnSend, .turnInterrupt, .turnCancelQueued, .requestRespond, .fileWrite, .gitCommit, .gitPush, .gitPRCreate, .workspaceIntegrate, .workspaceCleanup, .waitCancel, .shareAnswer, .taskCreate, .taskUpdate, .taskSlots, .secretPut, .secretDelete, .providerCreate, .providerUpdate, .providerDelete, .providerAPIKeyPut, .providerAPIKeyDelete, .providerCloudConfigPut, .providerCloudConfigDelete, .historyImportRun, .triggerFire, .triggerWebhookConfigure, .providerSetupStart, .providerSetupCancel, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut, .mcpInboundPut, .mcpInboundRotate, .settingsPut, .surfaceProfileDelete, .surfaceDataClear, .scheduleCreate, .scheduleUpdate, .scheduleDelete, .scheduleRun, .teamCreatePresets, .memberPut, .memberDelete, .chatCreate, .chatUpdate, .chatReset, .chatDelete, .memoryPut, .memoryRevert, .proposalAnswer, .rulePut, .ruleDelete, .ruleRun: true
+        case .traceCapture, .mobileAction, .orchestratorPut, .pipelineStart, .roleTest, .delegationApply, .hostDatabaseArchive, .projectSetupTrust, .projectRun, .projectAdd, .projectUpdate, .projectDelete, .threadSideChat, .threadResume, .threadCreate, .threadDraftPut, .threadRename, .threadSetLifecycle, .threadSetSelection, .threadDismissRestartInterruption, .threadPromote, .threadFork, .threadRollback, .threadResumeOnReset, .turnSend, .turnInterrupt, .turnCancelQueued, .requestRespond, .fileWrite, .gitCommit, .gitPush, .gitPRCreate, .workspaceIntegrate, .workspaceCleanup, .waitCancel, .shareAnswer, .workCreate, .workUpdate, .workSlots, .taskCreate, .taskStart, .taskUpdate, .taskDeliver, .taskReview, .taskCancel, .taskReopen, .taskUntrack, .taskArchive, .taskVerify, .taskSetIntegration, .secretPut, .secretDelete, .providerCreate, .providerUpdate, .providerDelete, .providerAPIKeyPut, .providerAPIKeyDelete, .providerCloudConfigPut, .providerCloudConfigDelete, .historyImportRun, .triggerFire, .triggerWebhookConfigure, .providerSetupStart, .providerSetupCancel, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut, .mcpInboundPut, .mcpInboundRotate, .settingsPut, .surfaceProfileDelete, .surfaceDataClear, .scheduleCreate, .scheduleUpdate, .scheduleDelete, .scheduleRun, .teamCreatePresets, .memberPut, .memberDelete, .chatCreate, .chatUpdate, .chatReset, .chatDelete, .memoryPut, .memoryRevert, .proposalAnswer, .rulePut, .ruleDelete, .ruleRun: true
         default: false
         }
     }
@@ -181,7 +196,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
     /// Calls a connection runs in arrival order: every mutating call, plus these.
     public var isOrdered: Bool {
         switch self {
-        case .traceCapture, .mobileAction, .orchestratorPut, .pipelineStart, .roleTest, .delegationApply, .projectSetupTrust, .projectRun, .projectAdd, .projectUpdate, .projectDelete, .threadSideChat, .threadResume, .threadCreate, .threadDraftPut, .threadSetLifecycle, .threadSetSelection, .threadDismissRestartInterruption, .threadPromote, .threadFork, .threadRollback, .threadResumeOnReset, .turnSend, .turnInterrupt, .turnCancelQueued, .requestRespond, .fileWrite, .blobPut, .gitCommit, .gitPush, .gitPRCreate, .workspaceIntegrate, .workspaceCleanup, .waitCancel, .shareAnswer, .taskCreate, .taskUpdate, .taskSlots, .secretPut, .secretDelete, .providerCreate, .providerUpdate, .providerDelete, .providerAPIKeyPut, .providerAPIKeyDelete, .providerCloudConfigPut, .providerCloudConfigDelete, .historyImportRun, .triggerFire, .triggerWebhookConfigure, .providerSetupStart, .providerSetupCancel, .providerSetupInput, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut, .mcpInboundPut, .mcpInboundRotate, .settingsPut, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt, .surfaceDialog, .surfaceConfigure, .surfaceFind, .surfaceProfileDelete, .surfaceDataClear, .terminalOpen, .terminalClose, .terminalResize, .scheduleCreate, .scheduleUpdate, .scheduleDelete, .scheduleRun, .teamCreatePresets, .memberPut, .memberDelete, .chatCreate, .chatUpdate, .chatReset, .chatDelete, .memoryPut, .memoryRevert, .proposalAnswer, .rulePut, .ruleDelete, .ruleRun: true
+        case .traceCapture, .mobileAction, .orchestratorPut, .pipelineStart, .roleTest, .delegationApply, .hostDatabaseArchive, .projectSetupTrust, .projectRun, .projectAdd, .projectUpdate, .projectDelete, .threadSideChat, .threadResume, .threadCreate, .threadDraftPut, .threadRename, .threadSetLifecycle, .threadSetSelection, .threadDismissRestartInterruption, .threadPromote, .threadFork, .threadRollback, .threadResumeOnReset, .turnSend, .turnInterrupt, .turnCancelQueued, .requestRespond, .fileWrite, .blobPut, .gitCommit, .gitPush, .gitPRCreate, .workspaceIntegrate, .workspaceCleanup, .waitCancel, .shareAnswer, .workCreate, .workUpdate, .workSlots, .taskCreate, .taskStart, .taskUpdate, .taskDeliver, .taskReview, .taskCancel, .taskReopen, .taskUntrack, .taskArchive, .taskVerify, .taskSetIntegration, .secretPut, .secretDelete, .providerCreate, .providerUpdate, .providerDelete, .providerAPIKeyPut, .providerAPIKeyDelete, .providerCloudConfigPut, .providerCloudConfigDelete, .historyImportRun, .triggerFire, .triggerWebhookConfigure, .providerSetupStart, .providerSetupCancel, .providerSetupInput, .environmentPut, .skillPut, .skillDelete, .mcpPut, .mcpDelete, .mcpBuiltinPut, .mcpInboundPut, .mcpInboundRotate, .settingsPut, .surfaceOpen, .surfaceClose, .surfaceNavigate, .surfaceControl, .surfaceAdopt, .surfaceDialog, .surfaceConfigure, .surfaceFind, .surfaceProfileDelete, .surfaceDataClear, .terminalOpen, .terminalClose, .terminalResize, .scheduleCreate, .scheduleUpdate, .scheduleDelete, .scheduleRun, .teamCreatePresets, .memberPut, .memberDelete, .chatCreate, .chatUpdate, .chatReset, .chatDelete, .memoryPut, .memoryRevert, .proposalAnswer, .rulePut, .ruleDelete, .ruleRun: true
         default: false
         }
     }
@@ -203,6 +218,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .delegationList: VPDelegationListRequest.self
         case .delegationApply: VPDelegationApplyRequest.self
         case .hostInfo: VPEmpty.self
+        case .hostDatabaseArchive: VPEmpty.self
         case .projectAutomation: VPProjectAutomationRequest.self
         case .projectSetupTrust: VPProjectSetupTrust.self
         case .projectRun: VPProjectRunRequest.self
@@ -221,6 +237,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .threadPage: VPThreadPageRequest.self
         case .threadDraftGet: VPThreadDraftGetRequest.self
         case .threadDraftPut: VPThreadDraftPutRequest.self
+        case .threadRename: VPThreadRenameRequest.self
         case .threadSetLifecycle: VPThreadSetLifecycleRequest.self
         case .threadSetSelection: VPThreadSetSelectionRequest.self
         case .threadDismissRestartInterruption: VPThreadDismissRestartInterruptionRequest.self
@@ -254,10 +271,23 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .windowStatus: VPEmpty.self
         case .shareList: VPShareListRequest.self
         case .shareAnswer: VPShareAnswerRequest.self
-        case .taskList: VPTaskListRequest.self
+        case .workList: VPWorkListRequest.self
+        case .workCreate: VPWorkCreateRequest.self
+        case .workUpdate: VPWorkUpdateRequest.self
+        case .workSlots: VPWorkSlotsRequest.self
         case .taskCreate: VPTaskCreateRequest.self
+        case .taskStart: VPTaskStartRequest.self
         case .taskUpdate: VPTaskUpdateRequest.self
-        case .taskSlots: VPTaskSlotsRequest.self
+        case .taskDeliver: VPTaskDeliverRequest.self
+        case .taskReview: VPTaskReviewRequest.self
+        case .taskCancel: VPTaskActionRequest.self
+        case .taskReopen: VPTaskActionRequest.self
+        case .taskUntrack: VPTaskActionRequest.self
+        case .taskArchive: VPTaskActionRequest.self
+        case .taskGet: VPTaskGetRequest.self
+        case .taskList: VPTaskListRequest.self
+        case .taskVerify: VPTaskVerifyRequest.self
+        case .taskSetIntegration: VPTaskSetIntegrationRequest.self
         case .secretList: VPEmpty.self
         case .secretPut: VPSecretPutRequest.self
         case .secretDelete: VPSecretDeleteRequest.self
@@ -365,6 +395,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .delegationList: VPDelegationList.self
         case .delegationApply: VPDelegationApplyResponse.self
         case .hostInfo: VPHostInfo.self
+        case .hostDatabaseArchive: VPHostDatabaseArchiveResponse.self
         case .projectAutomation: VPProjectAutomation.self
         case .projectSetupTrust: VPEmpty.self
         case .projectRun: VPTerminalOpenResponse.self
@@ -383,6 +414,7 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .threadPage: VPThreadPageResponse.self
         case .threadDraftGet: VPThreadDraftResponse.self
         case .threadDraftPut: VPThreadDraftResponse.self
+        case .threadRename: VPEmpty.self
         case .threadSetLifecycle: VPEmpty.self
         case .threadSetSelection: VPEmpty.self
         case .threadDismissRestartInterruption: VPEmpty.self
@@ -416,10 +448,23 @@ public enum VPOperation: String, CaseIterable, Sendable {
         case .windowStatus: VPWindowStatusResponse.self
         case .shareList: VPShareListResponse.self
         case .shareAnswer: VPShareAnswerResponse.self
+        case .workList: VPWorkListResponse.self
+        case .workCreate: VPWorkItemResponse.self
+        case .workUpdate: VPWorkItemResponse.self
+        case .workSlots: VPWorkSlotsResponse.self
+        case .taskCreate: VPTaskResponse.self
+        case .taskStart: VPTaskResponse.self
+        case .taskUpdate: VPTaskResponse.self
+        case .taskDeliver: VPTaskResponse.self
+        case .taskReview: VPTaskReviewResponse.self
+        case .taskCancel: VPTaskResponse.self
+        case .taskReopen: VPTaskResponse.self
+        case .taskUntrack: VPTaskResponse.self
+        case .taskArchive: VPTaskResponse.self
+        case .taskGet: VPTaskResponse.self
         case .taskList: VPTaskListResponse.self
-        case .taskCreate: VPTaskItemResponse.self
-        case .taskUpdate: VPTaskItemResponse.self
-        case .taskSlots: VPTaskSlotsResponse.self
+        case .taskVerify: VPTaskVerifyResponse.self
+        case .taskSetIntegration: VPTaskResponse.self
         case .secretList: VPSecretListResponse.self
         case .secretPut: VPEmpty.self
         case .secretDelete: VPEmpty.self
@@ -575,6 +620,10 @@ extension VPOp where Request == VPEmpty, Response == VPHostInfo {
     public static var hostInfo: Self { Self(.hostInfo) }
 }
 
+extension VPOp where Request == VPEmpty, Response == VPHostDatabaseArchiveResponse {
+    public static var hostDatabaseArchive: Self { Self(.hostDatabaseArchive) }
+}
+
 extension VPOp where Request == VPProjectAutomationRequest, Response == VPProjectAutomation {
     public static var projectAutomation: Self { Self(.projectAutomation) }
 }
@@ -645,6 +694,10 @@ extension VPOp where Request == VPThreadDraftGetRequest, Response == VPThreadDra
 
 extension VPOp where Request == VPThreadDraftPutRequest, Response == VPThreadDraftResponse {
     public static var threadDraftPut: Self { Self(.threadDraftPut) }
+}
+
+extension VPOp where Request == VPThreadRenameRequest, Response == VPEmpty {
+    public static var threadRename: Self { Self(.threadRename) }
 }
 
 extension VPOp where Request == VPThreadSetLifecycleRequest, Response == VPEmpty {
@@ -779,20 +832,63 @@ extension VPOp where Request == VPShareAnswerRequest, Response == VPShareAnswerR
     public static var shareAnswer: Self { Self(.shareAnswer) }
 }
 
+extension VPOp where Request == VPWorkListRequest, Response == VPWorkListResponse {
+    public static var workList: Self { Self(.workList) }
+}
+
+extension VPOp where Request == VPWorkCreateRequest, Response == VPWorkItemResponse {
+    public static var workCreate: Self { Self(.workCreate) }
+}
+
+extension VPOp where Request == VPWorkUpdateRequest, Response == VPWorkItemResponse {
+    public static var workUpdate: Self { Self(.workUpdate) }
+}
+
+extension VPOp where Request == VPWorkSlotsRequest, Response == VPWorkSlotsResponse {
+    public static var workSlots: Self { Self(.workSlots) }
+}
+
+extension VPOp where Request == VPTaskCreateRequest, Response == VPTaskResponse {
+    public static var taskCreate: Self { Self(.taskCreate) }
+}
+
+extension VPOp where Request == VPTaskStartRequest, Response == VPTaskResponse {
+    public static var taskStart: Self { Self(.taskStart) }
+}
+
+extension VPOp where Request == VPTaskUpdateRequest, Response == VPTaskResponse {
+    public static var taskUpdate: Self { Self(.taskUpdate) }
+}
+
+extension VPOp where Request == VPTaskDeliverRequest, Response == VPTaskResponse {
+    public static var taskDeliver: Self { Self(.taskDeliver) }
+}
+
+extension VPOp where Request == VPTaskReviewRequest, Response == VPTaskReviewResponse {
+    public static var taskReview: Self { Self(.taskReview) }
+}
+
+extension VPOp where Request == VPTaskActionRequest, Response == VPTaskResponse {
+    public static var taskCancel: Self { Self(.taskCancel) }
+    public static var taskReopen: Self { Self(.taskReopen) }
+    public static var taskUntrack: Self { Self(.taskUntrack) }
+    public static var taskArchive: Self { Self(.taskArchive) }
+}
+
+extension VPOp where Request == VPTaskGetRequest, Response == VPTaskResponse {
+    public static var taskGet: Self { Self(.taskGet) }
+}
+
 extension VPOp where Request == VPTaskListRequest, Response == VPTaskListResponse {
     public static var taskList: Self { Self(.taskList) }
 }
 
-extension VPOp where Request == VPTaskCreateRequest, Response == VPTaskItemResponse {
-    public static var taskCreate: Self { Self(.taskCreate) }
+extension VPOp where Request == VPTaskVerifyRequest, Response == VPTaskVerifyResponse {
+    public static var taskVerify: Self { Self(.taskVerify) }
 }
 
-extension VPOp where Request == VPTaskUpdateRequest, Response == VPTaskItemResponse {
-    public static var taskUpdate: Self { Self(.taskUpdate) }
-}
-
-extension VPOp where Request == VPTaskSlotsRequest, Response == VPTaskSlotsResponse {
-    public static var taskSlots: Self { Self(.taskSlots) }
+extension VPOp where Request == VPTaskSetIntegrationRequest, Response == VPTaskResponse {
+    public static var taskSetIntegration: Self { Self(.taskSetIntegration) }
 }
 
 extension VPOp where Request == VPEmpty, Response == VPSecretListResponse {
@@ -1122,5 +1218,5 @@ extension VPOp where Request == VPRuleRunRequest, Response == VPRuleResponse {
 extension VPProtocol {
     /// SHA-256 over every file in `Proto/veil/vp/v1`. Host and client send it in
     /// Hello and refuse any mismatch: there are no compatibility paths (§11.4).
-    public static let schemaFingerprint = "291f992f1d56488193e333b34734c163978ab6ed81f74ad6ce12992653b79569"
+    public static let schemaFingerprint = "0f3ae4415bff371a73145a171d386bdc1a8747362a2c1242b4bc01449d07ae68"
 }

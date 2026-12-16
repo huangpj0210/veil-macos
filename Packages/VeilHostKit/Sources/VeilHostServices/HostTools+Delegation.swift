@@ -46,7 +46,8 @@ extension HostToolDispatcher {
             let rows = await processor.read { state in
                 state.threads.values.filter { $0.parentThreadID == id && (target == nil || $0.id.rawValue == target) }
                     .sorted { $0.createdAt > $1.createdAt }.prefix(50).map { child -> JSON in
-                        ["thread_id": JSON(child.id.rawValue), "role": JSON(child.delegation?.role.id ?? ""),
+                        ["thread_id": JSON(child.id.rawValue), "task_id": child.taskID.map { JSON($0.rawValue) } ?? .null,
+                         "role": JSON(child.delegation?.role.id ?? ""),
                          "status": JSON(child.status.rawValue), "instance_id": JSON(child.selection.instance.rawValue),
                          "model": JSON(child.selection.model ?? ""), "fallback": JSON(child.delegation?.role.fallback ?? false),
                          "checkpoint": JSON(child.lastCheckpoint ?? ""), "files": JSON(child.changeStats.files)]
@@ -57,7 +58,7 @@ extension HostToolDispatcher {
         guard parent.allowsDelegation(from: turn) else {
             return errorResult(turn.role?.member?.canDelegate == false ? "member_cannot_delegate" : "invalid_delegation")
         }
-        if parent.chat != nil {
+        if parent.chat != nil || (parent.taskID != nil && turn.role?.member != nil) {
             return try await teamDelegation(args, id, parent: parent, turn: turn, instances: instances)
         }
         guard let task = args["task"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),

@@ -8,28 +8,28 @@ struct CollaborationRoutes {
     let executionWindows: ExecutionWindowCoordinator
     let secretService: OneShotSecretService
     let shareInbox: ShareInbox
-    let taskBoard: TaskBoard
+    let workBoard: WorkBoard
     let waitManager: WaitManager
 
     init(_ host: HostContext) {
         executionWindows = host.executionWindows
         secretService = host.secretService
         shareInbox = host.shareInbox
-        taskBoard = host.taskBoard
+        workBoard = host.workBoard
         waitManager = host.waitManager
     }
 
-    /// Routes for secretDelete, secretList, secretPut, shareAnswer, shareList, taskCreate, taskList, taskSlots, taskUpdate, waitCancel, waitList, windowStatus.
+    /// Routes for secretDelete, secretList, secretPut, shareAnswer, shareList, workCreate, workList, workSlots, workUpdate, waitCancel, waitList, windowStatus.
     static func register(_ routes: inout HostRouter.Builder) {
         routes.on(.waitList) { host, request, call in try await Self(host).handleWaitList(request, call) }
         routes.on(.waitCancel) { host, request, call in try await Self(host).handleWaitCancel(request, call) }
         routes.on(.windowStatus) { host, request, call in try await Self(host).handleWindowStatus(request, call) }
         routes.on(.shareList) { host, request, call in try await Self(host).handleShareList(request, call) }
         routes.on(.shareAnswer) { host, request, call in try await Self(host).handleShareAnswer(request, call) }
-        routes.on(.taskList) { host, request, call in try await Self(host).handleTaskList(request, call) }
-        routes.on(.taskCreate) { host, request, call in try await Self(host).handleTaskCreate(request, call) }
-        routes.on(.taskUpdate) { host, request, call in try await Self(host).handleTaskUpdate(request, call) }
-        routes.on(.taskSlots) { host, request, call in try await Self(host).handleTaskSlots(request, call) }
+        routes.on(.workList) { host, request, call in try await Self(host).handleWorkList(request, call) }
+        routes.on(.workCreate) { host, request, call in try await Self(host).handleWorkCreate(request, call) }
+        routes.on(.workUpdate) { host, request, call in try await Self(host).handleWorkUpdate(request, call) }
+        routes.on(.workSlots) { host, request, call in try await Self(host).handleWorkSlots(request, call) }
         routes.on(.secretList) { host, request, call in try await Self(host).handleSecretList(request, call) }
         routes.on(.secretPut) { host, request, call in try await Self(host).handleSecretPut(request, call) }
         routes.on(.secretDelete) { host, request, call in try await Self(host).handleSecretDelete(request, call) }
@@ -86,27 +86,27 @@ struct CollaborationRoutes {
         return VPShareAnswerResponse.with { $0.share = Self.vpShareCard(updated) }
     }
 
-    func handleTaskList(_ request: VPTaskListRequest, _ call: CallContext) async throws -> VPTaskListResponse {
-        let tasks = try await taskBoard.list(
+    func handleWorkList(_ request: VPWorkListRequest, _ call: CallContext) async throws -> VPWorkListResponse {
+        let items = try await workBoard.list(
             parentID: request.parentID.isEmpty ? nil : request.parentID,
             projectID: request.projectID.isEmpty ? nil : request.projectID,
             readyOnly: request.readyOnly,
             includeFinished: request.includeFinished
         )
-        return VPTaskListResponse.with { $0.tasks = tasks.map(Self.vpTaskItem) }
+        return VPWorkListResponse.with { $0.items = items.map(Self.vpWorkItem) }
     }
 
-    func handleTaskCreate(_ request: VPTaskCreateRequest, _ call: CallContext) async throws -> VPTaskItemResponse {
-        let priority: TaskPriority
+    func handleWorkCreate(_ request: VPWorkCreateRequest, _ call: CallContext) async throws -> VPWorkItemResponse {
+        let priority: WorkItemPriority
         if !request.priority.isEmpty {
-            guard let parsed = TaskPriority(rawValue: request.priority) else {
+            guard let parsed = WorkItemPriority(rawValue: request.priority) else {
                 throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
             }
             priority = parsed
         } else {
             priority = .normal
         }
-        let record = try await taskBoard.create(
+        let record = try await workBoard.create(
             title: request.title,
             body: request.body,
             parentID: request.parentID.isEmpty ? nil : request.parentID,
@@ -115,31 +115,31 @@ struct CollaborationRoutes {
             blockedBy: request.blockedBy,
             labels: request.labels
         )
-        return VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) }
+        return VPWorkItemResponse.with { $0.item = Self.vpWorkItem(record) }
     }
 
-    func handleTaskUpdate(_ request: VPTaskUpdateRequest, _ call: CallContext) async throws -> VPTaskItemResponse {
+    func handleWorkUpdate(_ request: VPWorkUpdateRequest, _ call: CallContext) async throws -> VPWorkItemResponse {
         let actor = request.actor.isEmpty ? "user" : request.actor
-        let status: TaskStatus?
+        let status: WorkItemStatus?
         if request.status.isEmpty {
             status = nil
         } else {
-            guard let parsed = TaskStatus(rawValue: request.status) else {
+            guard let parsed = WorkItemStatus(rawValue: request.status) else {
                 throw DomainError(VPErrorCode.invalidArgument, ["field": "status"])
             }
             status = parsed
         }
-        let priority: TaskPriority?
+        let priority: WorkItemPriority?
         if request.priority.isEmpty {
             priority = nil
         } else {
-            guard let parsed = TaskPriority(rawValue: request.priority) else {
+            guard let parsed = WorkItemPriority(rawValue: request.priority) else {
                 throw DomainError(VPErrorCode.invalidArgument, ["field": "priority"])
             }
             priority = parsed
         }
-        let record = try await taskBoard.update(
-            id: request.taskID,
+        let record = try await workBoard.update(
+            id: request.workID,
             actor: actor,
             status: status,
             claim: request.hasClaim ? request.claim : nil,
@@ -153,11 +153,11 @@ struct CollaborationRoutes {
             linkThread: request.linkThread.isEmpty ? nil : request.linkThread,
             linkCommit: request.linkCommit.isEmpty ? nil : request.linkCommit
         )
-        return VPTaskItemResponse.with { $0.task = Self.vpTaskItem(record) }
+        return VPWorkItemResponse.with { $0.item = Self.vpWorkItem(record) }
     }
 
-    func handleTaskSlots(_ request: VPTaskSlotsRequest, _ call: CallContext) async throws -> VPTaskSlotsResponse {
-        let res = try await taskBoard.configureSlots(
+    func handleWorkSlots(_ request: VPWorkSlotsRequest, _ call: CallContext) async throws -> VPWorkSlotsResponse {
+        let res = try await workBoard.configureSlots(
             laneID: request.laneID,
             limit: Int(request.limit),
             driver: request.driver.isEmpty ? nil : request.driver,
@@ -165,11 +165,11 @@ struct CollaborationRoutes {
             effort: request.effort.isEmpty ? nil : request.effort,
             preview: request.preview
         )
-        return VPTaskSlotsResponse.with {
+        return VPWorkSlotsResponse.with {
             $0.laneID = res.config.laneID
             $0.limit = UInt32(res.config.limit)
             $0.activeCount = UInt32(res.activeCount)
-            $0.readyToStart = res.readyToStart.map(Self.vpTaskItem)
+            $0.readyToStart = res.readyToStart.map(Self.vpWorkItem)
         }
     }
 
@@ -239,24 +239,24 @@ struct CollaborationRoutes {
         }
     }
 
-    static func vpTaskItem(_ task: TaskRecord) -> VPTaskItem {
+    static func vpWorkItem(_ item: WorkItem) -> VPWorkItem {
         .with {
-            $0.id = task.id
-            $0.projectID = task.projectID ?? ""
-            $0.parentID = task.parentID ?? ""
-            $0.title = task.title
-            $0.body = task.body
-            $0.status = task.status.rawValue
-            $0.priority = task.priority.rawValue
-            $0.blockedBy = task.blockedBy
-            $0.labels = task.labels
-            $0.ownerStatus = task.ownerStatus ?? ""
-            $0.claimHolder = task.claimHolder ?? ""
-            $0.claimEpoch = UInt32(max(0, task.claimEpoch))
-            $0.linkedThreads = task.linkedThreads
-            $0.linkedCommits = task.linkedCommits
-            $0.createdAtMs = VPMap.millis(task.createdAt)
-            $0.updatedAtMs = VPMap.millis(task.updatedAt)
+            $0.id = item.id
+            $0.projectID = item.projectID ?? ""
+            $0.parentID = item.parentID ?? ""
+            $0.title = item.title
+            $0.body = item.body
+            $0.status = item.status.rawValue
+            $0.priority = item.priority.rawValue
+            $0.blockedBy = item.blockedBy
+            $0.labels = item.labels
+            $0.ownerStatus = item.ownerStatus ?? ""
+            $0.claimHolder = item.claimHolder ?? ""
+            $0.claimEpoch = UInt32(max(0, item.claimEpoch))
+            $0.linkedThreads = item.linkedThreads
+            $0.linkedCommits = item.linkedCommits
+            $0.createdAtMs = VPMap.millis(item.createdAt)
+            $0.updatedAtMs = VPMap.millis(item.updatedAt)
         }
     }
 }

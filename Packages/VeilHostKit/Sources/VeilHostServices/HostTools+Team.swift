@@ -55,9 +55,14 @@ extension HostToolDispatcher {
                 .delegate(spec, maxDepth: profile.hasMaxDepth ? Int(profile.maxDepth) : 2,
                           maxFanout: profile.hasMaxFanout ? Int(profile.maxFanout) : 4), origin: .agent(id))
             guard case let .thread(child, _) = receipt.result else { throw DomainError(VPErrorCode.hostInternal) }
-            return jsonResult(["ok": true, "thread_id": JSON(child.rawValue), "title": JSON(title), "member": JSON(memberName),
-                               "instance_id": JSON(role.selection.instance.rawValue), "model": JSON(role.selection.model ?? ""),
-                               "fallback": JSON(role.fallback), "automatic_return": true])
+            let childTaskID = await processor.read { $0.threads[child]?.taskID?.rawValue }
+            var out: [String: JSON] = [
+                "ok": true, "thread_id": JSON(child.rawValue), "title": JSON(title), "member": JSON(memberName),
+                "instance_id": JSON(role.selection.instance.rawValue), "model": JSON(role.selection.model ?? ""),
+                "fallback": JSON(role.fallback), "automatic_return": true,
+            ]
+            if let childTaskID { out["task_id"] = JSON(childTaskID) }
+            return jsonResult(.object(out))
         } catch let error as DomainError where error.code == VPErrorCode.threadBusy {
             return errorResult(error.args["limit"] == "depth" ? "depth_limit" : "fanout_limit")
         }

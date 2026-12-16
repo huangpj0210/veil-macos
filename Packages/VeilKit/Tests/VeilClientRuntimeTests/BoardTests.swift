@@ -15,6 +15,96 @@ private func thread(_ id: String, _ status: VPThreadStatus, lifecycle: VPThreadL
 }
 
 @Suite struct BoardTests {
+    @Test func activityKeepsTaskBindingsOutOfTheExtraAlertAndHonorsProjectScope() {
+        var ordinary = thread("ordinary", .waitingAnswer, updated: 50)
+        ordinary.projectID = "p"
+        ordinary.pendingRequests = 2
+        var bound = thread("bound", .waitingApproval, updated: 90)
+        bound.projectID = "p"
+        bound.taskID = "task"
+        var working = thread("working", .running, updated: 100)
+        working.projectID = "p"
+        var idle = thread("idle", .idle, updated: 120)
+        idle.projectID = "p"
+        idle.taskID = "delivery"
+        var chat = thread("chat", .waitingAnswer, updated: 20)
+        chat.chatKind = .group
+        var shell = ShellModel()
+        shell.apply(.with {
+            $0.snapshot = .with {
+                $0.threads = [ordinary, bound, working, idle, chat, thread("other", .failed, updated: 40),
+                              thread("closed", .failed, lifecycle: .done), thread("later", .failed, lifecycle: .later)]
+                $0.tasks = [
+                    .with { $0.id = "task"; $0.threadID = "bound"; $0.stage = .needsYou; $0.blockedSinceMs = 10 },
+                    .with { $0.id = "delivery"; $0.threadID = "idle"; $0.stage = .awaitingReview }
+                ]
+            }
+        }, seq: 1)
+
+        #expect(BoardActivity.untrackedNeedsYou(in: shell, projectID: "p") == 1)
+        #expect(BoardActivity.untrackedNeedsYou(in: shell, projectID: "") == 2)
+        #expect(BoardActivity.all.rows(in: shell, projectID: "p").map(\.id) == ["bound", "ordinary", "working", "idle"])
+        let pending = BoardActivity.needsYou.rows(in: shell, projectID: "p")
+        #expect(pending.map(\.id) == ["bound", "chat", "other", "ordinary"])
+        let home = HomePlan.build(shell: shell, team: TeamModel())
+        #expect(home.needsYouTotal == pending.count)
+        #expect(home.needsYou.map(\.id) == Array(pending.prefix(3).map(\.id)))
+        #expect(home.awaitingReview.map(\.id) == ["delivery"])
+
+        ordinary.taskID = "tracked"
+        shell.apply(.with {
+            $0.delta = .with {
+                $0.threads = [ordinary]
+                $0.tasks = [.with { $0.id = "tracked"; $0.threadID = ordinary.id; $0.stage = .needsYou }]
+            }
+        }, seq: 2)
+        #expect(BoardActivity.untrackedNeedsYou(in: shell, projectID: "p") == 0)
+        #expect(BoardActivity.needsYou.rows(in: shell, projectID: "").count == pending.count)
+        #expect(TaskPlan.build(activeTasks: Array(shell.tasks.values), terminalTasks: []).tasks(in: .needsYou).count == 2)
+    }
+
+    @Test func aForwardedRequestIsOnlyActionableOnThePresenter() {
+        var parent = thread("owner", .waitingApproval)
+        parent.pendingRequests = 1
+        var child = thread("worker", .waitingApproval)
+        child.parentThreadID = parent.id
+        child.weakAttention = true
+        var shell = ShellModel()
+        shell.apply(.with { $0.snapshot = .with { $0.threads = [parent, child] } }, seq: 1)
+        #expect(BoardActivity.untrackedNeedsYou(in: shell, projectID: "") == 1)
+        #expect(BoardActivity.needsYou.rows(in: shell, projectID: "").map(\.id) == ["owner"])
+        #expect(BoardActivity.all.rows(in: shell, projectID: "").map(\.id) == ["owner", "worker"])
+        #expect(HomePlan.build(shell: shell, team: TeamModel()).needsYou.map(\.id) == ["owner"])
+        #expect(BoardColumn.requestAncestor(child, threads: shell.threads)?.id == "owner")
+    }
+
+    @Test func taskCardOnlyOffersItsOwnBlockerEvenWhenAnotherApprovalIsFirst() {
+        var task = VPTaskSummary.with { $0.stage = .needsYou; $0.blockingRequestID = "mine" }
+        let child = VPRuntimeRequest.with { $0.id = "forwarded"; $0.kind = .commandApproval }
+        let own = VPRuntimeRequest.with { $0.id = "mine"; $0.kind = .question }
+        #expect(AttentionRules.blocker(for: task, among: [child, own]) == own)
+        #expect(AttentionRules.blocker(for: task, among: [child]) == nil)
+        task.blockingRequestID = ""
+        #expect(AttentionRules.blocker(for: task, among: [child]) == nil)
+    }
+
+    @Test func onlyOrdinaryLiveRootsCanBeTracked() {
+        var candidate = thread("thread", .running)
+        #expect(candidate.canTrackAsTask)
+        candidate.pipelineTemplate = "pipeline"
+        #expect(!candidate.canTrackAsTask)
+        candidate.pipelineTemplate = ""
+        candidate.parentThreadID = "parent"
+        #expect(!candidate.canTrackAsTask)
+        candidate.parentThreadID = ""
+        candidate.taskID = "task"
+        #expect(!candidate.canTrackAsTask)
+        candidate.taskID = ""
+        candidate.chatKind = .group
+        #expect(!candidate.canTrackAsTask)
+        #expect(!thread("done", .idle, lifecycle: .done).canTrackAsTask)
+    }
+
     @Test func columnsFollowTheDerivedStatus() {
         #expect(BoardColumn.of(thread("a", .waitingApproval)) == .needsYou)
         #expect(BoardColumn.of(thread("b", .failed)) == .needsYou)

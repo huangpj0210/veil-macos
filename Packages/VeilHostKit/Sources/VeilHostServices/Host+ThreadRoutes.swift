@@ -15,6 +15,7 @@ extension HostContext {
         routes.on(.threadList) { host, request, call in try await host.handleThreadList(request, call) }
         routes.on(.threadCreate) { host, request, call in try await host.handleThreadCreate(request, call) }
         routes.on(.threadPage) { host, request, call in try await host.handleThreadPage(request, call) }
+        routes.on(.threadRename) { host, request, call in try await host.handleThreadRename(request, call) }
         routes.on(.threadSetLifecycle) { host, request, call in try await host.handleThreadSetLifecycle(request, call) }
         routes.on(.threadSetSelection) { host, request, call in try await host.handleThreadSetSelection(request, call) }
         routes.on(.threadPromote) { host, request, call in try await host.handleThreadPromote(request, call) }
@@ -75,6 +76,12 @@ extension HostContext {
         let receipt = try await submit(.createThread(spec), commandID: call.commandID, origin: .local)
         guard case let .thread(thread, turn) = receipt.result else { throw DomainError(VPErrorCode.hostInternal) }
         return VPThreadCreateResponse.with { $0.threadID = thread.rawValue; $0.turnID = turn?.rawValue ?? "" }
+    }
+
+    func handleThreadRename(_ request: VPThreadRenameRequest, _ call: CallContext) async throws -> VPEmpty {
+        let threadID: ThreadID = try Self.id(request.threadID, "thread_id")
+        _ = try await submit(.renameThread(threadID: threadID, title: request.title), commandID: call.commandID, origin: .local)
+        return VPEmpty()
     }
 
     func handleThreadPage(_ request: VPThreadPageRequest, _ call: CallContext) async throws -> VPThreadPageResponse {

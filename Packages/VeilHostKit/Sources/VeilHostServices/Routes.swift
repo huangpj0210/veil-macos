@@ -51,6 +51,7 @@ struct HostRouter: Sendable {
         HostContext.registerLibrary(&routes)
         InboundMCPRoutes.register(&routes)
         CollaborationRoutes.register(&routes)
+        TaskRoutes.register(&routes)
         MobileRoutes.register(&routes)
         SurfaceRoutes.register(&routes)
         SurfaceDataRoutes.register(&routes)

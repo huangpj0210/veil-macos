@@ -1,0 +1,392 @@
+// Veil Protocol (VP) v1 — engineering tasks, deliveries, rounds and reviews.
+// Design doc 06 §5, §6.2.
+syntax = "proto3";
+
+package veil.vp.v1;
+
+import "veil/vp/v1/frame.proto";
+import "veil/vp/v1/model.proto";
+
+option swift_prefix = "VP";
+
+enum TaskStage {
+  TASK_STAGE_UNSPECIFIED = 0;
+  TASK_STAGE_TODO = 1;
+  TASK_STAGE_IN_PROGRESS = 2;
+  TASK_STAGE_NEEDS_YOU = 3;
+  TASK_STAGE_AWAITING_REVIEW = 4;
+  TASK_STAGE_DONE = 5;
+  TASK_STAGE_CANCELLED = 6;
+}
+
+enum TaskSubstate {
+  TASK_SUBSTATE_UNSPECIFIED = 0;
+  TASK_SUBSTATE_UNASSIGNED = 1;
+  TASK_SUBSTATE_ASSIGNEE_UNAVAILABLE = 2;
+  TASK_SUBSTATE_RUNNING = 3;
+  TASK_SUBSTATE_QUEUED = 4;
+  TASK_SUBSTATE_PREPARING = 5;
+  TASK_SUBSTATE_PAUSED = 6;
+  TASK_SUBSTATE_WAITING_CHILDREN = 7;
+  TASK_SUBSTATE_CHILD_NEEDS_YOU = 8;
+  TASK_SUBSTATE_NEEDS_APPROVAL = 9;
+  TASK_SUBSTATE_NEEDS_ANSWER = 10;
+  TASK_SUBSTATE_NEEDS_GATE = 11;
+  TASK_SUBSTATE_NEEDS_HANDBACK = 12;
+  TASK_SUBSTATE_FAILED = 13;
+  TASK_SUBSTATE_LIMITED = 14;
+  TASK_SUBSTATE_CANNOT_RUN = 15;
+  TASK_SUBSTATE_INTERRUPTED = 16;
+  TASK_SUBSTATE_ACCEPTED = 17;
+  TASK_SUBSTATE_RETURNED = 18;
+}
+
+enum TaskAssigneeKind {
+  TASK_ASSIGNEE_KIND_UNSPECIFIED = 0;
+  TASK_ASSIGNEE_KIND_MEMBER = 1;
+  TASK_ASSIGNEE_KIND_AGENT = 2;
+}
+
+enum TaskSourceKind {
+  TASK_SOURCE_KIND_UNSPECIFIED = 0;
+  TASK_SOURCE_KIND_HOME = 1;
+  TASK_SOURCE_KIND_THREAD = 2;
+  TASK_SOURCE_KIND_CHAT_MESSAGE = 3;
+  TASK_SOURCE_KIND_CHAT_COMPOSER = 4;
+  TASK_SOURCE_KIND_MEMBER = 5;
+  TASK_SOURCE_KIND_BOARD = 6;
+  TASK_SOURCE_KIND_DELEGATION = 7;
+}
+
+enum TaskRoundTrigger {
+  TASK_ROUND_TRIGGER_UNSPECIFIED = 0;
+  TASK_ROUND_TRIGGER_INITIAL = 1;
+  TASK_ROUND_TRIGGER_CHANGES_REQUESTED = 2;
+  TASK_ROUND_TRIGGER_RESUMED = 3;
+  TASK_ROUND_TRIGGER_CONTINUED = 4;
+}
+
+enum TaskRoundOutcome {
+  TASK_ROUND_OUTCOME_UNSPECIFIED = 0;
+  TASK_ROUND_OUTCOME_RUNNING = 1;
+  TASK_ROUND_OUTCOME_DELIVERED = 2;
+  TASK_ROUND_OUTCOME_CHANGES_REQUESTED = 3;
+  TASK_ROUND_OUTCOME_PAUSED = 4;
+  TASK_ROUND_OUTCOME_FAILED = 5;
+  TASK_ROUND_OUTCOME_CANCELLED = 6;
+}
+
+enum TaskReviewVerdict {
+  TASK_REVIEW_VERDICT_UNSPECIFIED = 0;
+  TASK_REVIEW_VERDICT_ACCEPTED = 1;
+  TASK_REVIEW_VERDICT_CHANGES_REQUESTED = 2;
+}
+
+enum TaskIntegrationState {
+  TASK_INTEGRATION_STATE_UNSPECIFIED = 0;
+  TASK_INTEGRATION_STATE_UNMERGED = 1;
+  TASK_INTEGRATION_STATE_APPLIED = 2;
+  TASK_INTEGRATION_STATE_MERGED = 3;
+  TASK_INTEGRATION_STATE_PR_OPENED = 4;
+}
+
+enum TaskEvidenceLevel {
+  TASK_EVIDENCE_LEVEL_UNSPECIFIED = 0;
+  TASK_EVIDENCE_LEVEL_NONE = 1;
+  TASK_EVIDENCE_LEVEL_SELF_REPORT = 2;
+  TASK_EVIDENCE_LEVEL_TURN_COMMANDS = 3;
+  TASK_EVIDENCE_LEVEL_HOST_VERIFIED = 4;
+  TASK_EVIDENCE_LEVEL_HOST_VERIFY_FAILED = 5;
+}
+
+message TaskAssignee {
+  TaskAssigneeKind kind = 1;
+  string member_id = 2;
+  string member_name = 3;
+  uint32 member_revision = 4;
+  ModelSelection selection = 5;
+  RuntimeMode ceiling = 6;
+  bool used_fallback = 7;
+  string fallback_from = 8;
+  string driver = 9;
+  string model = 10;
+}
+
+message TaskSource {
+  TaskSourceKind kind = 1;
+  string thread_id = 2;
+  string chat_id = 3;
+  string message_item_id = 4;
+  string member_id = 5;
+  string source_turn_id = 6;
+}
+
+message TaskLaunchOptions {
+  WorkspaceMode workspace_mode = 1;
+  string base_branch = 2;
+  RuntimeMode runtime_mode = 3;
+  WorkMode work_mode = 4;
+}
+
+message TaskHostVerification {
+  string action_id = 1;
+  string command_name = 2;
+  string command_digest = 3;
+  int32 exit_code = 4;
+  int64 duration_ms = 5;
+  string checkpoint = 6;
+  int64 ran_at_ms = 7;
+  bool invalidated = 8;
+}
+
+message TaskCommandEvidence {
+  string item_id = 1;
+  string command = 2;
+  int32 exit_code = 3;
+  int64 duration_ms = 4;
+  bool after_last_file_change = 5;
+}
+
+message TaskRound {
+  string id = 1;
+  string task_id = 2;
+  uint32 number = 3;
+  TaskRoundTrigger trigger = 4;
+  string start_turn_id = 5;
+  string start_item_id = 6;
+  string end_turn_id = 7;
+  string driver = 8;
+  ModelSelection selection = 9;
+  string member_id = 10;
+  string member_name = 11;
+  bool used_fallback = 12;
+  string fallback_from = 13;
+  int64 started_at_ms = 14;
+  int64 completed_at_ms = 15;
+  TaskRoundOutcome outcome = 16;
+  string review_comment = 17;
+}
+
+message TaskDeliverySummary {
+  string id = 1;
+  uint32 round_number = 2;
+  string checkpoint = 3;
+  ChangeStats change_stats = 4;
+  string summary = 5;
+  TaskEvidenceLevel evidence_level = 6;
+  bool has_changes = 7;
+  int64 created_at_ms = 8;
+  bool superseded = 9;
+}
+
+message TaskDelivery {
+  string id = 1;
+  string task_id = 2;
+  uint32 round_number = 3;
+  string turn_id = 4;
+  string checkpoint = 5;
+  string base_checkpoint = 6;
+  WorkspaceMode workspace_mode = 7;
+  bool is_git = 8;
+  repeated string attributed_paths = 9;
+  ChangeStats change_stats = 10;
+  string summary = 11;
+  string final_reply_item_id = 12;
+  string final_reply_text = 13;
+  TaskHostVerification host_verification = 14;
+  repeated TaskCommandEvidence command_evidence = 15;
+  bool has_changes = 16;
+  bool superseded = 17;
+  int64 created_at_ms = 18;
+}
+
+message TaskReview {
+  string id = 1;
+  string task_id = 2;
+  string delivery_id = 3;
+  TaskReviewVerdict verdict = 4;
+  string comment = 5;
+  int64 created_at_ms = 6;
+  bool reverted = 7;
+}
+
+// Compact task representation carried in the shell stream (§6.2, QA-07 budget).
+message TaskSummary {
+  string id = 1;
+  string project_id = 2;
+  string title = 3;
+  bool user_renamed = 4;
+  TaskAssignee assignee = 5;
+  TaskSource source = 6;
+  string parent_task_id = 7;
+  TaskLaunchOptions launch = 8;
+  string thread_id = 9;
+  TaskStage stage = 10;
+  TaskSubstate substate = 11;
+  VeilError status_error = 12;
+  string blocking_request_id = 13;
+  uint32 round_count = 14;
+  TaskDeliverySummary current_delivery = 15;
+  TaskReview latest_review = 16;
+  TaskIntegrationState integration = 17;
+  string integration_pr_url = 18;
+  uint32 integration_pr_number = 19;
+  bool is_delegated_subtask = 20;
+  bool has_changes = 21;
+  bool archived = 22;
+  string branch = 23;
+  WorkspaceMode workspace_mode = 24;
+  bool is_git = 25;
+  uint32 subtask_total = 26;
+  uint32 subtask_done = 27;
+  uint32 subtask_needs_you = 28;
+  uint32 subtask_awaiting_review = 29;
+  int64 created_at_ms = 30;
+  int64 started_at_ms = 31;
+  int64 delivered_at_ms = 32;
+  int64 completed_at_ms = 33;
+  int64 archived_at_ms = 34;
+  int64 updated_at_ms = 35;
+  int64 blocked_since_ms = 36;
+  int64 limit_reset_at_ms = 37;
+  bool resume_on_reset = 38;
+  repeated WorkspaceOverlap workspace_overlaps = 39;
+  bool overlap_scan_partial = 40;
+}
+
+// Full task detail returned by task.get and mutating task calls (§5.1).
+message TaskDetail {
+  TaskSummary summary = 1;
+  string requirements = 2;
+  string acceptance_criteria = 3;
+  repeated Attachment attachments = 4;
+  repeated string thread_refs = 5;
+  string workspace_path = 6;
+  TaskDelivery current_delivery = 7;
+  repeated TaskRound rounds = 8;
+  repeated TaskDelivery deliveries = 9;
+  repeated TaskReview reviews = 10;
+  repeated TaskSummary subtasks = 11;
+  bool project_has_verify = 12;
+  string project_verify_command = 13;
+  string project_verify_digest = 14;
+  bool project_verify_trusted = 15;
+}
+
+// task.create
+message TaskCreateRequest {
+  string project_id = 1;
+  string title = 2;
+  string requirements = 3;
+  string acceptance_criteria = 4;
+  repeated Attachment attachments = 5;
+  repeated string thread_refs = 6;
+  // Set either member_id or selection (or neither for unassigned todo).
+  string assignee_member_id = 7;
+  ModelSelection assignee_selection = 8;
+  TaskSource source = 9;
+  TaskLaunchOptions launch = 10;
+  // When true, start immediately (create main thread + round 1 atomically).
+  bool start_now = 11;
+  // When set, convert/track an existing ordinary top-level thread in place.
+  string track_thread_id = 12;
+}
+
+// task.start
+message TaskStartRequest {
+  string task_id = 1;
+}
+
+// task.update
+message TaskUpdateRequest {
+  string task_id = 1;
+  optional string title = 2;
+  optional string requirements = 3;
+  optional string acceptance_criteria = 4;
+  // Set set_assignee=true to change assignee (todo stage only).
+  bool set_assignee = 5;
+  string assignee_member_id = 6;
+  ModelSelection assignee_selection = 7;
+  // Set set_project=true to change project (todo stage only).
+  bool set_project = 8;
+  string project_id = 9;
+  TaskLaunchOptions launch = 10;
+}
+
+// task.deliver
+message TaskDeliverRequest {
+  string task_id = 1;
+}
+
+// task.review
+message TaskReviewRequest {
+  string task_id = 1;
+  string delivery_id = 2;
+  TaskReviewVerdict verdict = 3;
+  string comment = 4;
+  repeated Attachment attachments = 5;
+  repeated string thread_refs = 6;
+}
+
+message TaskReviewResponse {
+  TaskDetail task = 1;
+  bool already_applied = 2;
+}
+
+// task.cancel / task.reopen / task.untrack / task.archive
+message TaskActionRequest {
+  string task_id = 1;
+}
+
+// task.get
+message TaskGetRequest {
+  string task_id = 1;
+}
+
+message TaskResponse {
+  TaskDetail task = 1;
+}
+
+// task.list
+message TaskListRequest {
+  string project_id = 1;
+  string assignee_member_id = 2;
+  string parent_task_id = 3;
+  TaskStage stage = 4;
+  bool include_terminal = 5;
+  bool only_terminal = 6;
+  bool include_archived = 7;
+  string search = 8;
+  uint32 limit = 9;
+  string page_token = 10;
+}
+
+message TaskListResponse {
+  repeated TaskSummary tasks = 1;
+  string next_page_token = 2;
+}
+
+// task.verify
+message TaskVerifyRequest {
+  string task_id = 1;
+  string delivery_id = 2;
+  // When user confirms running the project's verify command for the first time
+  // (or after it changed), pass its digest to trust and run immediately.
+  string trust_digest = 3;
+}
+
+message TaskVerifyResponse {
+  TaskDetail task = 1;
+  bool requires_trust = 2;
+  string command_name = 3;
+  string command_text = 4;
+  string command_digest = 5;
+}
+
+// task.setIntegration
+message TaskSetIntegrationRequest {
+  string task_id = 1;
+  TaskIntegrationState integration = 2;
+  string pr_url = 3;
+  uint32 pr_number = 4;
+}

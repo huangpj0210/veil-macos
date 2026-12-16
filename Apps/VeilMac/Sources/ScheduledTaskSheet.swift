@@ -262,7 +262,7 @@ struct ScheduledTaskSheet: View {
                 )
                 .frame(width: 34, height: 34)
                 .overlay {
-                    Image(systemName: "calendar.badge.clock")
+                    Image(systemName: NavigationSymbol.scheduled)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(VeilTheme.accent)
                 }

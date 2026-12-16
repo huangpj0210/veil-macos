@@ -1744,6 +1744,24 @@ public nonisolated struct VPThreadSummary: @unchecked Sendable {
     set {_uniqueStorage()._isQuestion = newValue}
   }
 
+  /// Bound engineering task ID, if this thread is the main thread of a task.
+  public var taskID: String {
+    get {_storage._taskID}
+    set {_uniqueStorage()._taskID = newValue}
+  }
+
+  /// True once the user explicitly renamed the thread (blocks auto-title overwrite).
+  public var userRenamed: Bool {
+    get {_storage._userRenamed}
+    set {_uniqueStorage()._userRenamed = newValue}
+  }
+
+  /// Bounded first user prompt text for hover tooltips (THR-17).
+  public var initialPrompt: String {
+    get {_storage._initialPrompt}
+    set {_uniqueStorage()._initialPrompt = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3747,7 +3765,7 @@ nonisolated extension VPChangeStats: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ThreadSummary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}project_id\0\u{1}title\0\u{1}status\0\u{1}group\0\u{1}lifecycle\0\u{1}pinned\0\u{1}driver\0\u{1}selection\0\u{3}runtime_mode\0\u{3}work_mode\0\u{3}workspace_mode\0\u{3}pending_requests\0\u{3}change_stats\0\u{3}parent_thread_id\0\u{1}branch\0\u{3}workspace_path\0\u{3}status_error\0\u{3}created_at_ms\0\u{3}updated_at_ms\0\u{3}weak_attention\0\u{3}turn_started_at_ms\0\u{3}turn_completed_at_ms\0\u{3}context_usage\0\u{3}role_id\0\u{3}used_fallback\0\u{3}delegation_checkpoint\0\u{3}workspace_overlaps\0\u{3}overlap_scan_partial\0\u{3}pipeline_template\0\u{3}pipeline_status\0\u{3}pipeline_stage\0\u{3}restart_turn_id\0\u{3}completion_summary\0\u{3}limit_reset_at_ms\0\u{3}resume_on_reset\0\u{3}chat_kind\0\u{3}member_id\0\u{3}reset_ordinal\0\u{3}is_question\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}project_id\0\u{1}title\0\u{1}status\0\u{1}group\0\u{1}lifecycle\0\u{1}pinned\0\u{1}driver\0\u{1}selection\0\u{3}runtime_mode\0\u{3}work_mode\0\u{3}workspace_mode\0\u{3}pending_requests\0\u{3}change_stats\0\u{3}parent_thread_id\0\u{1}branch\0\u{3}workspace_path\0\u{3}status_error\0\u{3}created_at_ms\0\u{3}updated_at_ms\0\u{3}weak_attention\0\u{3}turn_started_at_ms\0\u{3}turn_completed_at_ms\0\u{3}context_usage\0\u{3}role_id\0\u{3}used_fallback\0\u{3}delegation_checkpoint\0\u{3}workspace_overlaps\0\u{3}overlap_scan_partial\0\u{3}pipeline_template\0\u{3}pipeline_status\0\u{3}pipeline_stage\0\u{3}restart_turn_id\0\u{3}completion_summary\0\u{3}limit_reset_at_ms\0\u{3}resume_on_reset\0\u{3}chat_kind\0\u{3}member_id\0\u{3}reset_ordinal\0\u{3}is_question\0\u{3}task_id\0\u{3}user_renamed\0\u{3}initial_prompt\0")
 
   fileprivate class _StorageClass {
     var _id: String = String()
@@ -3790,6 +3808,9 @@ nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _memberID: String = String()
     var _resetOrdinal: UInt64 = 0
     var _isQuestion: Bool = false
+    var _taskID: String = String()
+    var _userRenamed: Bool = false
+    var _initialPrompt: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -3840,6 +3861,9 @@ nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _memberID = source._memberID
       _resetOrdinal = source._resetOrdinal
       _isQuestion = source._isQuestion
+      _taskID = source._taskID
+      _userRenamed = source._userRenamed
+      _initialPrompt = source._initialPrompt
     }
   }
 
@@ -3898,6 +3922,9 @@ nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 38: try { try decoder.decodeSingularStringField(value: &_storage._memberID) }()
         case 39: try { try decoder.decodeSingularUInt64Field(value: &_storage._resetOrdinal) }()
         case 40: try { try decoder.decodeSingularBoolField(value: &_storage._isQuestion) }()
+        case 41: try { try decoder.decodeSingularStringField(value: &_storage._taskID) }()
+        case 42: try { try decoder.decodeSingularBoolField(value: &_storage._userRenamed) }()
+        case 43: try { try decoder.decodeSingularStringField(value: &_storage._initialPrompt) }()
         default: break
         }
       }
@@ -4030,6 +4057,15 @@ nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if _storage._isQuestion != false {
         try visitor.visitSingularBoolField(value: _storage._isQuestion, fieldNumber: 40)
       }
+      if !_storage._taskID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._taskID, fieldNumber: 41)
+      }
+      if _storage._userRenamed != false {
+        try visitor.visitSingularBoolField(value: _storage._userRenamed, fieldNumber: 42)
+      }
+      if !_storage._initialPrompt.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._initialPrompt, fieldNumber: 43)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -4079,6 +4115,9 @@ nonisolated extension VPThreadSummary: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._memberID != rhs_storage._memberID {return false}
         if _storage._resetOrdinal != rhs_storage._resetOrdinal {return false}
         if _storage._isQuestion != rhs_storage._isQuestion {return false}
+        if _storage._taskID != rhs_storage._taskID {return false}
+        if _storage._userRenamed != rhs_storage._userRenamed {return false}
+        if _storage._initialPrompt != rhs_storage._initialPrompt {return false}
         return true
       }
       if !storagesAreEqual {return false}

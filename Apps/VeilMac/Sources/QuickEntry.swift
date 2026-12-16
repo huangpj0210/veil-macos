@@ -152,15 +152,15 @@ private struct QuickEntryForm: View {
 
     private func start() {
         guard !busy, let provider = providers.first(where: { $0.id == instance }) else { return }
-        let request = VPThreadCreateRequest.with {
-            $0.projectID = projectID
-            $0.workspaceMode = projectID.isEmpty ? .scratch : .main
-            $0.workMode = .direct
-            $0.runtimeMode = .supervised
-            $0.selection = AgentsDirectory.defaultSelection(for: provider)
-            $0.initialMessage.text = text
-            $0.initialMessage.clientMessageID = UUID().uuidString
-        }
+        guard case var .success(request) = LaunchPlan.buildThreadRequest(
+            text: text,
+            projectID: projectID,
+            provider: provider,
+            mode: .supervised,
+            workspaceMode: projectID.isEmpty ? .scratch : .main,
+            projects: host.shell.projects
+        ) else { return }
+        request.initialMessage.clientMessageID = UUID().uuidString
         busy = true
         failed = false
         Task {

@@ -29,10 +29,17 @@ public enum TeamPlan {
     }
 
     /// A removed or reparented task must not displace another chat's inspector.
-    public static func visibleTask(_ id: String?, chatID: String, threads: [String: VPThreadSummary]) -> String? {
-        guard let id, let thread = threads[id], thread.parentThreadID == chatID,
-              taskColumn(of: thread) != nil else { return nil }
-        return id
+    public static func visibleTask(_ id: String?, chatID: String, threads: [String: VPThreadSummary],
+                                   tasks: [String: VPTaskSummary] = [:]) -> String? {
+        guard let id, let thread = threads[id] else { return nil }
+        if thread.parentThreadID == chatID, taskColumn(of: thread) != nil {
+            return id
+        }
+        if !thread.taskID.isEmpty, let task = tasks[thread.taskID], matchesChat(task, chatID: chatID),
+           !task.archived, task.stage != .cancelled {
+            return id
+        }
+        return nil
     }
 
     public enum Presence: Sendable, Equatable {
@@ -424,6 +431,152 @@ extension TeamPlan {
         guard parts.count == 2, parts[0].count <= 2, parts[1].count == 2,
               let hour = Int(parts[0]), let minute = Int(parts[1]), (0...23).contains(hour), (0...59).contains(minute) else { return nil }
         return (hour, minute)
+    }
+    /// RT-09 / MA-92: Groups of tasks sourced from a chat (or delegated from it).
+    public enum ChatTaskGroup: CaseIterable, Sendable, Equatable {
+        case needsYou
+        case inProgress
+        case awaitingReview
+        case done
+    }
+
+    public static func matchesChat(_ task: VPTaskSummary, chatID: String) -> Bool {
+        guard !chatID.isEmpty, task.hasSource else { return false }
+        if task.source.chatID == chatID { return true }
+        if task.source.kind == .delegation, task.source.threadID == chatID { return true }
+        return false
+    }
+
+    /// RT-09 / MA-92: Tasks belonging to a chat, grouped for the chat's right panel.
+    public static func chatTasks(for chatID: String, shell: ShellModel,
+                                 terminal: [VPTaskSummary] = []) -> [ChatTaskGroup: [VPTaskSummary]] {
+        var merged: [String: VPTaskSummary] = [:]
+        for task in terminal where matchesChat(task, chatID: chatID) {
+            merged[task.id] = task
+        }
+        for task in shell.tasks(forChat: chatID) {
+            merged[task.id] = task
+        }
+        var groups: [ChatTaskGroup: [VPTaskSummary]] = [:]
+        for task in merged.values where !task.archived && task.stage != .cancelled {
+            let group: ChatTaskGroup
+            switch task.stage {
+            case .needsYou: group = .needsYou
+            case .awaitingReview: group = .awaitingReview
+            case .done: group = .done
+            case .todo, .inProgress, .cancelled, .unspecified, .UNRECOGNIZED: group = .inProgress
+            }
+            groups[group, default: []].append(task)
+        }
+        if groups[.needsYou] != nil {
+            groups[.needsYou]?.sort { lhs, rhs in
+                let lt = lhs.blockedSinceMs > 0 ? lhs.blockedSinceMs : lhs.updatedAtMs
+                let rt = rhs.blockedSinceMs > 0 ? rhs.blockedSinceMs : rhs.updatedAtMs
+                return (lt, lhs.id) < (rt, rhs.id)
+            }
+        }
+        if groups[.awaitingReview] != nil {
+            groups[.awaitingReview]?.sort { lhs, rhs in
+                let lt = lhs.deliveredAtMs > 0 ? lhs.deliveredAtMs : lhs.updatedAtMs
+                let rt = rhs.deliveredAtMs > 0 ? rhs.deliveredAtMs : rhs.updatedAtMs
+                return (lt, lhs.id) < (rt, rhs.id)
+            }
+        }
+        for group in [ChatTaskGroup.inProgress, .done] where groups[group] != nil {
+            groups[group]?.sort { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
+        }
+        return groups
+    }
+
+    /// MA-88: Prefill priority for converting a chat message or dispatching from a chat composer:
+    /// 1. First `@mentioned` member in the message
+    /// 2. The message author member (if present in `members`)
+    /// 3. The group lead or direct-chat partner
+    public static func defaultChatTaskAssignee(
+        messageText: String,
+        authorMemberID: String?,
+        chat: VPTeamChat,
+        members: [VPTeamMember]
+    ) -> String? {
+        if let mentioned = mentioned(in: messageText, among: members) {
+            return mentioned.id
+        }
+        if let authorMemberID, !authorMemberID.isEmpty, members.contains(where: { $0.id == authorMemberID }) {
+            return authorMemberID
+        }
+        if let fallback = addressee(of: chat), !fallback.isEmpty {
+            return fallback
+        }
+        return members.first?.id
+    }
+
+    /// RT-09 / MA-94: 4-state member status combining tasks, active turns, and agent availability.
+    public enum MemberStatus: Sendable, Equatable {
+        case idle
+        case working
+        case needsYou
+        case unavailable
+    }
+
+    /// Returns true if the member's primary selection or any fallback candidate has a ready
+    /// provider whose permission modes can satisfy the member's ceiling.
+    public static func isMemberAvailable(_ member: VPTeamMember, providers: [String: VPProviderInstance]) -> Bool {
+        let candidates = [member.selection] + member.fallbacks
+        for candidate in candidates where !candidate.instanceID.isEmpty {
+            guard let provider = providers[candidate.instanceID], provider.isReady else { continue }
+            if effectiveCeiling(member.ceiling, for: provider) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// RT-09 / MA-94: Live status of a member for the Members directory and detail views.
+    public static func memberStatus(_ member: VPTeamMember, shell: ShellModel) -> MemberStatus {
+        let tasks = shell.tasks(forMember: member.id).filter { !$0.archived && $0.stage != .done && $0.stage != .cancelled }
+        if tasks.contains(where: { $0.stage == .needsYou }) {
+            return .needsYou
+        }
+        let threadPresence = presence(ofMember: member.id, threads: Array(shell.threads.values))
+        if threadPresence == .needsYou {
+            return .needsYou
+        }
+        if tasks.contains(where: { $0.stage == .inProgress }) || threadPresence == .working {
+            return .working
+        }
+        if shell.hasSnapshot && !isMemberAvailable(member, providers: shell.providers) {
+            return .unavailable
+        }
+        return .idle
+    }
+
+    /// RT-09 / MA-94: Number of in-flight tasks currently owned by a member (inProgress or needsYou).
+    public static func activeTaskCount(forMember memberID: String, in shell: ShellModel) -> Int {
+        shell.tasks(forMember: memberID).count { task in
+            !task.archived && (task.stage == .inProgress || task.stage == .needsYou)
+        }
+    }
+
+    /// MA-98: Distinct validation errors for a member's name.
+    public enum MemberNameProblem: Sendable, Equatable {
+        case empty
+        case tooLong
+        case containsAt
+        case taken
+    }
+
+    public static func validateMemberName(
+        _ name: String,
+        editing id: String,
+        members: [VPTeamMember],
+        submitting: Bool
+    ) -> MemberNameProblem? {
+        let cleaned = VPTeamMember.cleanName(name)
+        if cleaned.isEmpty { return .empty }
+        if cleaned.count > VPTeamMember.maxNameLength { return .tooLong }
+        if cleaned.contains("@") { return .containsAt }
+        if memberNameTaken(name, editing: id, members: members, submitting: submitting) { return .taken }
+        return nil
     }
 }
 

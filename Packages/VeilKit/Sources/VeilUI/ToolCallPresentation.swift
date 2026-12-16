@@ -52,7 +52,7 @@ public enum ToolCallPresentation {
             case "veil_wait_start", "veil_wait_list", "veil_wait_cancel", "veil_wait_transfer": return "clock"
             case "veil_window_run": return "gauge.with.needle"
             case "veil_share", "veil_share_show": return "square.and.arrow.up"
-            case "veil_task_create", "veil_task_list", "veil_task_update", "veil_task_slots": return "checklist"
+            case "veil_work_create", "veil_work_list", "veil_work_update", "veil_work_slots": return "checklist"
             case "veil_schedule_create", "veil_schedule_list", "veil_schedule_update", "veil_schedule_delete": return "calendar.badge.clock"
             case "veil_secret_exec": return "lock.shield"
             case "veil_device_list", "veil_device_open", "veil_device_screenshot",
@@ -360,13 +360,13 @@ public enum ToolCallPresentation {
             return VeilLabels.string(running ? "tool.host.share.running" : "tool.host.share")
         case "veil_share_show":
             return VeilLabels.string(running ? "tool.host.share_show.running" : "tool.host.share_show")
-        case "veil_task_create":
+        case "veil_work_create":
             return VeilLabels.string(running ? "tool.host.task_create.running" : "tool.host.task_create")
-        case "veil_task_list":
+        case "veil_work_list":
             return VeilLabels.string(running ? "tool.host.task_list.running" : "tool.host.task_list")
-        case "veil_task_update":
+        case "veil_work_update":
             return VeilLabels.string(running ? "tool.host.task_update.running" : "tool.host.task_update")
-        case "veil_task_slots":
+        case "veil_work_slots":
             return VeilLabels.string(running ? "tool.host.task_slots.running" : "tool.host.task_slots")
         case "veil_secret_exec":
             return VeilLabels.string(running ? "tool.host.secret_exec.running" : "tool.host.secret_exec")

@@ -45,7 +45,7 @@ struct ScheduledTasksPage: View {
     var body: some View {
         VStack(spacing: 0) {
             TopBar {
-                GlobalPageTitle(image: Image("scheduleTitle"), title: "scheduled.title")
+                GlobalPageTitle(image: Image(systemName: NavigationSymbol.scheduled), title: "scheduled.title")
             } trailing: {
                 HStack(spacing: 8) {
                     if !host.shell.projects.isEmpty {
@@ -142,11 +142,10 @@ struct ScheduledTasksPage: View {
 
     private var notificationPermissionBanner: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "bell.badge.fill")
-                .font(.system(size: 16))
-                .foregroundStyle(VeilTheme.accent)
+            Image(decorative: "scheduleNotification")
+                .resizable()
+                .scaledToFit()
                 .frame(width: 34, height: 34)
-                .background(VeilTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("scheduled.notify_banner.title")
@@ -164,7 +163,7 @@ struct ScheduledTasksPage: View {
                 Button("settings.notifications.enable") {
                     Task { await host.notifier.requestAuthorization() }
                 }
-                .buttonStyle(PrimaryCapsuleStyle())
+                .buttonStyle(SecondaryCapsuleStyle())
             } else if host.notificationStatus == .denied {
                 Button("settings.notifications.open_system") {
                     NotificationSettings.openSystemSettings()
@@ -184,9 +183,9 @@ struct ScheduledTasksPage: View {
             .buttonStyle(.plain)
             .accessibilityLabel(Text("action.close"))
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
     }
 
     // MARK: - Filter Toolbar
@@ -374,40 +373,38 @@ struct ScheduledTasksPage: View {
     // MARK: - Empty State & Starter Templates
 
     private var emptyStateView: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(spacing: 8) {
                 Image(decorative: "scheduleCalendar")
                     .resizable()
                     .scaledToFit()
                     .frame(width: 80, height: 80)
                 Text("scheduled.empty.title")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(VeilTheme.primaryText)
                 Text("scheduled.empty.description")
                     .font(.system(size: 13))
                     .foregroundStyle(VeilTheme.secondaryText)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
+                    .frame(maxWidth: 480)
                 Button {
                     openNewTask()
                 } label: {
                     Label("scheduled.new_task", systemImage: "plus")
                 }
                 .buttonStyle(PrimaryCapsuleStyle())
-                .padding(.top, 4)
+                .padding(.top, 8)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
-            .padding(.horizontal, 20)
-            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous).strokeBorder(VeilTheme.border))
+            .padding(.vertical, 16)
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("scheduled.templates.heading")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(VeilTheme.secondaryText)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(VeilTheme.primaryText)
+                    .accessibilityAddTraits(.isHeader)
 
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
                     starterTemplateCard(
                         icon: "scheduleHealth",
                         titleKey: "scheduled.template.health.title",
@@ -469,47 +466,70 @@ struct ScheduledTasksPage: View {
                     Text(verbatim: title)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(VeilTheme.primaryText)
-                        .lineLimit(1)
                     Spacer(minLength: 0)
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(VeilTheme.secondaryText)
+                        .accessibilityHidden(true)
                 }
                 Text(verbatim: desc)
                     .font(.system(size: 12))
                     .foregroundStyle(VeilTheme.secondaryText)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                Text(verbatim: ScheduleFormatter.cadenceSummary(rule))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(VeilTheme.tertiaryText)
-                    .padding(.top, 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .accessibilityHidden(true)
+                    Text(verbatim: ScheduleFormatter.cadenceSummary(rule))
+                }
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(VeilTheme.secondaryText)
+                .padding(.top, 4)
             }
-            .padding(14)
+            .multilineTextAlignment(.leading)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VeilTheme.border))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TemplateButtonStyle())
+    }
+
+    private struct TemplateButtonStyle: ButtonStyle {
+        @State private var hovering = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            configuration.label
+                .background(configuration.isPressed ? VeilTheme.rowSelected : VeilTheme.surface, in: shape)
+                .overlay(shape.strokeBorder(hovering ? VeilTheme.accent : VeilTheme.border))
+                .onHover { hovering = $0 }
+        }
     }
 
     // MARK: - Helpers
 
     private var projectMenu: some View {
-        let projects = host.shell.projects.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let projects = host.shell.projects.values.sorted {
+            $0.displayName(in: host.shell.projects).localizedStandardCompare($1.displayName(in: host.shell.projects)) == .orderedAscending
+        }
+        let selectedProject = host.shell.projects[projectFilter]
         return Menu {
             Picker(selection: $projectFilter) {
                 Text("board.project.all").tag("")
-                ForEach(projects, id: \.id) { project in Text(verbatim: project.name).tag(project.id) }
+                ForEach(projects, id: \.id) { project in
+                    Text(verbatim: project.displayName(in: host.shell.projects)).tag(project.id)
+                }
             } label: { EmptyView() }
             .pickerStyle(.inline)
         } label: {
             Chip(
                 icon: projectFilter.isEmpty ? "square.stack" : "folder",
-                text: host.shell.projects[projectFilter]?.name ?? String(localized: "board.project.all")
+                text: selectedProject?.displayName(in: host.shell.projects) ?? String(localized: "board.project.all")
             )
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .help(selectedProject.map { Text(verbatim: $0.rootPath) } ?? Text("board.project"))
     }
 
     private func clearStaleProjectFilter() {
@@ -573,7 +593,7 @@ private struct ScheduledTaskRow: View {
         switch task.status {
         case .paused: "pause.circle.fill"
         case .completed: "checkmark.circle.fill"
-        default: "calendar.badge.clock"
+        default: NavigationSymbol.scheduled
         }
     }
 
@@ -595,9 +615,9 @@ private struct ScheduledTaskRow: View {
         return nil
     }
 
-    private var projectName: String? {
+    private var project: VPProject? {
         guard !task.projectID.isEmpty else { return nil }
-        return host.shell.projects[task.projectID]?.name
+        return host.shell.projects[task.projectID]
     }
 
     var body: some View {
@@ -647,9 +667,10 @@ private struct ScheduledTaskRow: View {
                                 AgentLogo(inst.driver, size: 11)
                                 Text(verbatim: VeilLabels.instance(inst))
                             }
-                            if let projectName {
+                            if let project {
                                 Text(verbatim: "·")
-                                Text(verbatim: projectName)
+                                Text(verbatim: project.displayName(in: host.shell.projects))
+                                    .help(Text(verbatim: project.rootPath))
                             }
                         }
                         .font(.system(size: 12))
@@ -670,7 +691,7 @@ private struct ScheduledTaskRow: View {
             HStack(spacing: 2) {
                 if hovering {
                     if !task.threadID.isEmpty {
-                        rowIconButton("bubble.left", help: "scheduled.action.open_chat", action: onOpen)
+                        rowIconButton(NavigationSymbol.threads, help: "scheduled.action.open_chat", action: onOpen)
                     }
                     rowIconButton("bolt.fill", help: "scheduled.action.run_now", action: onRunNow)
                     rowIconButton("pencil", help: "scheduled.action.edit", action: onEdit)

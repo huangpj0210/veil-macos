@@ -625,6 +625,7 @@ func copyToPasteboard(_ value: String) {
     NSPasteboard.general.setString(value, forType: .string)
 }
 
+@MainActor
 @ViewBuilder
 func mcpScopeTabHeader(
     hasCompatibleProviders: Bool,

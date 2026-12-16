@@ -93,6 +93,14 @@ Only simulators started by Veil with a verifiable boot identity are eligible for
 
 Grant access from the viewer to the current thread and agent instance for up to 15 minutes. Closing a preview leaves the grant active. Take over before entering personal information. Host and project denials take precedence. The tools are `veil_device_list`, `veil_device_open`, `veil_device_screenshot`, `veil_device_snapshot` and `veil_device_input`. Only granted simulators appear. Input needs a fresh frame ID. Taking over discards pending image and hierarchy results and blocks subsequent agent requests.
 
+## Assign and review a task
+
+1. Write a draft in chat and choose the task action. If the chat has no project and projects are available, select one. A scratch directory starts without your project files. Cancelling the picker keeps the draft.
+2. To add acceptance criteria or save a to-do, convert a sent message into a task from its menu. The status below the message links back to the task.
+3. Handle tool approvals on Home. Check the workspace and delivery diff before accepting. Request changes with a comment or continue in the task thread. Merge separately after acceptance.
+
+Use `veil task show <task-id>` to see acceptance criteria and the delivery ID. Specify `--agent` with `--model`. Choose either a member or an agent. If the project defines a verification command, run `veil task verify <task-id>` and check the command before trusting it.
+
 ## Diagnostics and updates
 
 Start protocol tracing in Host settings and reproduce the issue. Tracing defaults to off and stops after 15 minutes. Up to 256 samples per connection are retained for the eight most recent connections in memory. Stop and clear, start another capture or restart the host to erase them. Pooled connections can span multiple turns.

@@ -219,21 +219,23 @@ struct ChromeButton: View {
 /// Subtle hover and press feedback for chrome buttons.
 struct HoverHighlightStyle: ButtonStyle {
     var cornerRadius: CGFloat = 7
+    var disabledOpacity: Double = 0.35
     func makeBody(configuration: Configuration) -> some View {
-        HoverHighlightLabel(configuration: configuration, cornerRadius: cornerRadius)
+        HoverHighlightLabel(configuration: configuration, cornerRadius: cornerRadius, disabledOpacity: disabledOpacity)
     }
 }
 
 private struct HoverHighlightLabel: View {
     let configuration: ButtonStyleConfiguration
     let cornerRadius: CGFloat
+    let disabledOpacity: Double
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         configuration.label
             .background(hovering && isEnabled ? VeilTheme.rowHover : Color.clear, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.35)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : disabledOpacity)
             .onHover { hovering = $0 }
     }
 }

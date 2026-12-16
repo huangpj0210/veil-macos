@@ -98,6 +98,7 @@ extension ThreadRecord {
               delegation?.question != true, delegation?.role.member?.actsForItself != false,
               turn.role?.member?.actsForItself != false, turn.role?.member?.canDelegate != false else { return false }
         if chat != nil { return turn.role?.member?.canDelegate == true }
+        if taskID != nil, let member = turn.role?.member { return member.canDelegate }
         return delegation != nil || (workMode == .orchestrated && !turn.isRouted && turn.role == nil)
     }
 }
@@ -108,8 +109,8 @@ extension DecisionContext {
         guard (1...8).contains(depth), (1...32).contains(fanout), job.maxSeconds > 0, job.maxTokens > 0,
               !job.returned, !job.cancelled, job.limitRequest == nil, job.limitReason == nil,
               let turn = state.turns[job.source], parent.allowsDelegation(from: turn),
-              // A chat task reports to the member who delegated it, and nowhere else.
-              job.returnTo == (parent.chat == nil || job.question == true ? nil : turn.role),
+              // A team chat or member task reports back to the member who delegated it.
+              job.returnTo == ((parent.chat == nil && (parent.taskID == nil || turn.role?.member == nil)) || job.question == true ? nil : turn.role),
               let target = state.instances[job.role.selection.instance], target.state.isRunnable else {
             throw DomainError(VPErrorCode.threadCannotRun)
         }
@@ -259,7 +260,7 @@ extension DecisionContext {
     /// results: one turn reads them all instead of one turn per task.
     mutating func joinQueuedReturn(_ parentID: ThreadID, _ message: MessageInput) -> Bool {
         guard let member = message.role?.member?.id, message.cause?.kind == .delegationReturn,
-              let parent = state.threads[parentID], parent.chat != nil else { return false }
+              let parent = state.threads[parentID], parent.chat != nil || parent.taskID != nil else { return false }
         let returns: Set<String> = ["role.returned", "member.answered"]
         guard let id = parent.queuedTurnIDs.last(where: { id in
             guard let turn = state.turns[id], turn.status == .queued, turn.role?.member?.id == member,

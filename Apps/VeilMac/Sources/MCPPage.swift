@@ -217,7 +217,10 @@ struct MCPPage: View {
                         onAddServer: { showAddSheet = true }
                     )
                     .zIndex(1)
-                    detailWorkspace(items.first { $0.id == selection } ?? items.first)
+                    detailWorkspace(
+                        visible.first { $0.id == selection } ?? visible.first,
+                        hasItems: !items.isEmpty
+                    )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(VeilTheme.background)
                 }
@@ -240,11 +243,20 @@ struct MCPPage: View {
                 selection = first.id
             }
         }
+        .onChange(of: visible.map(\.id), initial: true) {
+            guard !visible.contains(where: { $0.id == selection }) else { return }
+            if case .pending(let compatID) = selection,
+               let saved = catalog.servers.first(where: { $0.compatID == compatID }),
+               visible.contains(where: { $0.id == .server(saved.id) }) {
+                selection = .server(saved.id)
+            } else if let first = visible.first {
+                selection = first.id
+            }
+        }
         .sheet(isPresented: $showAddSheet) {
             MCPAddServerSheet { savedID in
                 if let savedID {
-                    selection = .server(savedID)
-                    activeTab = .scope
+                    revealServer(savedID, tab: .scope)
                 }
             }
             .environment(host)
@@ -258,8 +270,7 @@ struct MCPPage: View {
         .sheet(item: $editorTarget) { target in
             MCPServerEditor(server: target.server) { savedID in
                 if let savedID {
-                    selection = .server(savedID)
-                    activeTab = .scope
+                    revealServer(savedID, tab: .scope)
                 }
             }
             .environment(host)
@@ -396,7 +407,7 @@ struct MCPPage: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
-    @ViewBuilder private func detailWorkspace(_ item: MCPListItem?) -> some View {
+    @ViewBuilder private func detailWorkspace(_ item: MCPListItem?, hasItems: Bool) -> some View {
         switch item {
         case .builtin(let group, let policy):
             MCPBuiltinGroupWorkspace(
@@ -417,14 +428,40 @@ struct MCPPage: View {
                 onRemove: { removalServer = $0 }
             )
         case nil:
-            emptyPlaceholder
+            if hasItems {
+                filteredEmptyPlaceholder
+            } else {
+                emptyPlaceholder
+            }
         }
     }
 
     private func integrationSaved(_ id: String) {
-        selection = .server(id)
-        activeTab = .tools
+        revealServer(id, tab: .tools)
         Task { await library.test(host, id: id) }
+    }
+
+    private func revealServer(_ id: String, tab: MCPInspectorTab) {
+        if let item = MCPListItem.items(in: catalog).first(where: { $0.id == .server(id) }),
+           !(matches(item, filter: filter) && matches(item, query: search.trimmingCharacters(in: .whitespacesAndNewlines))) {
+            search = ""
+            filter = .all
+        }
+        selection = .server(id)
+        activeTab = tab
+    }
+
+    private var filteredEmptyPlaceholder: some View {
+        ContentUnavailableView {
+            Label("mcp.filter.empty", systemImage: "magnifyingglass")
+        } actions: {
+            Button("mcp.filter.reset") {
+                filter = .all
+                search = ""
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyPlaceholder: some View {

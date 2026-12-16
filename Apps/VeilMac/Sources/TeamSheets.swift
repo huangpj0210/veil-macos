@@ -48,7 +48,10 @@ struct GroupEditor: View {
 
     private var isNew: Bool { chat == nil }
     private var projects: [VPProject] {
-        host.shell.projects.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let projects = host.shell.projects
+        return projects.values.sorted {
+            $0.displayName(in: projects).localizedStandardCompare($1.displayName(in: projects)) == .orderedAscending
+        }
     }
     /// The members chosen, in the order they are listed.
     private var chosen: [VPTeamMember] { host.team.members.filter { memberIDs.contains($0.id) } }
@@ -72,12 +75,12 @@ struct GroupEditor: View {
                         Picker("team.group.project", selection: $projectID) {
                             Text("team.group.choose_project").tag("")
                             ForEach(projects, id: \.id) { project in
-                                Text(verbatim: project.name).tag(project.id)
+                                Text(verbatim: project.displayName(in: host.shell.projects)).tag(project.id)
                             }
                         }
                         .accessibilityIdentifier("team.group.project")
                     } else if let project = host.shell.projects[projectID] {
-                        LabeledContent("team.group.project", value: project.name)
+                        LabeledContent("team.group.project", value: project.displayName(in: host.shell.projects))
                     }
                 }
                 Section {

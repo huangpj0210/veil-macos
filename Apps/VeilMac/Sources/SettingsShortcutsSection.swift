@@ -15,6 +15,7 @@ struct SettingsShortcutsSection: View {
     }
 
     private static let shortcuts: [ShortcutItem] = [
+        ShortcutItem(id: "home", titleKey: "menu.home", groupKey: "settings.shortcuts.group.navigation", keys: ["⇧", "⌘", "H"]),
         ShortcutItem(id: "title", titleKey: "palette.title", groupKey: "settings.shortcuts.group.navigation", keys: ["⌘", "K"]),
         ShortcutItem(id: "new_thread", titleKey: "menu.new_thread", groupKey: "settings.shortcuts.group.window", keys: ["⌘", "N"]),
         ShortcutItem(id: "new_window", titleKey: "menu.new_window", groupKey: "settings.shortcuts.group.window", keys: ["⇧", "⌘", "N"]),
@@ -37,6 +38,47 @@ struct SettingsShortcutsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            SettingsCard(
+                title: "settings.shortcuts.list",
+                subtitle: "shortcut.customize",
+                scope: .device
+            ) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                    ],
+                    spacing: 8
+                ) {
+                    ForEach(Self.shortcuts) { item in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.titleKey)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(VeilTheme.primaryText)
+                                    .lineLimit(1)
+                                Text(item.groupKey)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(VeilTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            if item.id == "settings" {
+                                Text(verbatim: item.keys.joined()).monospaced()
+                            } else {
+                                ShortcutPicker(id: item.id)
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
+                    }
+                }
+            }
+
+            QuickEntrySettings()
+
             SettingsCard(
                 title: "settings.menubar",
                 subtitle: "settings.menubar.explain",
@@ -74,47 +116,6 @@ struct SettingsShortcutsSection: View {
                     .padding(.vertical, 5)
                     .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(VeilTheme.border))
-                }
-            }
-
-            QuickEntrySettings()
-
-            SettingsCard(
-                title: "settings.shortcuts.list",
-                subtitle: "shortcut.customize",
-                scope: .device
-            ) {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10),
-                    ],
-                    spacing: 8
-                ) {
-                    ForEach(Self.shortcuts) { item in
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.titleKey)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(VeilTheme.primaryText)
-                                    .lineLimit(1)
-                                Text(item.groupKey)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(VeilTheme.secondaryText)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 6)
-                            if item.id == "settings" {
-                                Text(verbatim: item.keys.joined()).monospaced()
-                            } else {
-                                ShortcutPicker(id: item.id)
-                            }
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VeilTheme.border))
-                    }
                 }
             }
         }

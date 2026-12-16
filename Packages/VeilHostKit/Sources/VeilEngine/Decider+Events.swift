@@ -526,8 +526,10 @@ extension DecisionContext {
             }
         }
 
+        reconcileTasks(affectedThreads: affected)
+
         var events: [EventPayload] = []
-        events.reserveCapacity(order.count + textOps.count)
+        events.reserveCapacity(order.count + textOps.count + taskHistoryEvents.count)
         for key in order {
             switch key {
             case let .project(id): state.projects[id].map { events.append(.project($0)) }
@@ -541,8 +543,10 @@ extension DecisionContext {
             case let .request(id): state.requests[id].map { events.append(.request($0)) }
             case let .browserSpace(id): state.browserSpaces[id].map { events.append(.browserSpace($0)) }
             case let .browserPage(id): state.browserPages[id].map { events.append(.browserPage($0)) }
+            case let .task(id): state.tasks[id].map { events.append(.task($0)) }
             }
         }
+        events.append(contentsOf: taskHistoryEvents)
         events.append(contentsOf: textOps.map(EventPayload.text))
         events.append(contentsOf: subagentOps)
         return Decision(events: events, outbox: outbox, result: result, state: state)
@@ -621,10 +625,11 @@ extension DecisionContext {
         let shown = thread.activeTurnID.flatMap { state.turns[$0] } ?? thread.lastTurnID.flatMap { state.turns[$0] }
         // MA-50. While waiting for a slot, presence belongs to the next
         // speaker. A queued message never displaces a member still running.
-        if thread.chat != nil || thread.delegation?.role.member != nil {
+        if thread.chat != nil || thread.delegation?.role.member != nil || thread.taskID != nil {
             let queued = thread.queuedTurnIDs.first.flatMap { state.turns[$0] }
-            if let speaker = thread.activeTurnID.flatMap({ state.turns[$0] }) ?? queued ?? shown {
-                thread.lastMemberID = speaker.role?.member?.id
+            if let speaker = thread.activeTurnID.flatMap({ state.turns[$0] }) ?? queued ?? shown,
+               let memberID = speaker.role?.member?.id {
+                thread.lastMemberID = memberID
             }
         }
         thread.turnStartedAt = shown?.startedAt ?? thread.turnStartedAt

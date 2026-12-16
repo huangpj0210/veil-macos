@@ -55,8 +55,15 @@ struct ProjectOverridesEditor: View {
     let disabled: Bool
     let onChange: ([String: Bool]) -> Void
 
+    private var projectsByID: [String: VPProject] {
+        Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
+    }
+
     private var sortedProjects: [VPProject] {
-        projects.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let lookup = projectsByID
+        return projects.sorted {
+            $0.displayName(in: lookup).localizedStandardCompare($1.displayName(in: lookup)) == .orderedAscending
+        }
     }
 
     var body: some View {
@@ -77,9 +84,10 @@ struct ProjectOverridesEditor: View {
                     .foregroundStyle(VeilTheme.secondaryText)
             } else {
                 VStack(spacing: 0) {
+                    let lookup = projectsByID
                     ForEach(Array(sortedProjects.enumerated()), id: \.element.id) { index, project in
                         if index > 0 { Divider() }
-                        projectRow(project)
+                        projectRow(project, in: lookup)
                     }
                 }
                 .background(VeilTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -101,7 +109,7 @@ struct ProjectOverridesEditor: View {
         return active ? "library.project_override.effective_on" : "library.project_override.effective_off"
     }
 
-    private func projectRow(_ project: VPProject) -> some View {
+    private func projectRow(_ project: VPProject, in lookup: [String: VPProject]) -> some View {
         let effective = overrides[project.id] ?? globalEnabled
         let inheritKey: LocalizedStringKey = globalEnabled
             ? "library.project_override.inherit_on"
@@ -125,7 +133,7 @@ struct ProjectOverridesEditor: View {
                 .foregroundStyle(VeilTheme.secondaryText)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(verbatim: project.name)
+                    Text(verbatim: project.displayName(in: lookup))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(VeilTheme.primaryText)
                         .lineLimit(1)
@@ -137,6 +145,7 @@ struct ProjectOverridesEditor: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+            .help(Text(verbatim: project.rootPath))
             Spacer(minLength: 8)
             Picker("", selection: selection) {
                 Text(inheritKey).tag(ProjectOverrideChoice.inherit)

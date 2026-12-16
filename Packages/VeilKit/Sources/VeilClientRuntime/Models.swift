@@ -24,10 +24,19 @@ public struct ShellModel: Sendable, Equatable {
     public var cursor: UInt64 = 0
     public var projects: [String: VPProject] = [:]
     public var threads: [String: VPThreadSummary] = [:]
+    public var tasks: [String: VPTaskSummary] = [:]
     public var providers: [String: VPProviderInstance] = [:]
     public var counts = VPCounts()
     public var setup = VPSetupState()
     public var hasSnapshot = false
+
+    // Secondary task indexes kept in sync on every apply (RT-01).
+    public private(set) var tasksByThreadID: [String: String] = [:]
+    public private(set) var tasksBySourceChatID: [String: [String]] = [:]
+    public private(set) var tasksBySourceMessageID: [String: [String]] = [:]
+    public private(set) var tasksByAssigneeMemberID: [String: [String]] = [:]
+    public private(set) var tasksByProjectID: [String: [String]] = [:]
+    public private(set) var tasksByParentTaskID: [String: [String]] = [:]
 
     public init() {}
 
@@ -36,17 +45,28 @@ public struct ShellModel: Sendable, Equatable {
         case let .snapshot(snapshot):
             projects = Dictionary(snapshot.projects.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             threads = Dictionary(snapshot.threads.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+            tasks = Dictionary(snapshot.tasks.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             providers = Dictionary(snapshot.providers.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             counts = snapshot.counts
             setup = snapshot.setup
             hasSnapshot = true
             cursor = seq
+            rebuildTaskIndexes()
         case let .delta(delta):
             guard !hasSnapshot || seq == 0 || seq > cursor else { return }
             for project in delta.projects { projects[project.id] = project }
             for id in delta.removedProjectIds { projects[id] = nil }
             for thread in delta.threads { threads[thread.id] = thread }
             for id in delta.inactiveThreadIds { threads[id] = nil }
+            var tasksChanged = false
+            for task in delta.tasks {
+                tasks[task.id] = task
+                tasksChanged = true
+            }
+            for id in delta.inactiveTaskIds {
+                if tasks.removeValue(forKey: id) != nil { tasksChanged = true }
+            }
+            if tasksChanged { rebuildTaskIndexes() }
             for provider in delta.providers { providers[provider.id] = provider }
             for id in delta.removedProviderIds { providers[id] = nil }
             if delta.hasCounts { counts = delta.counts }
@@ -55,6 +75,65 @@ public struct ShellModel: Sendable, Equatable {
         case nil:
             break
         }
+    }
+
+    private mutating func rebuildTaskIndexes() {
+        var byThread: [String: String] = [:]
+        var byChat: [String: [String]] = [:]
+        var byMessage: [String: [String]] = [:]
+        var byMember: [String: [String]] = [:]
+        var byProject: [String: [String]] = [:]
+        var byParent: [String: [String]] = [:]
+        for task in tasks.values.sorted(by: { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }) {
+            if !task.threadID.isEmpty { byThread[task.threadID] = task.id }
+            if task.hasSource {
+                if !task.source.chatID.isEmpty {
+                    byChat[task.source.chatID, default: []].append(task.id)
+                } else if task.source.kind == .delegation, !task.source.threadID.isEmpty {
+                    byChat[task.source.threadID, default: []].append(task.id)
+                }
+                if !task.source.messageItemID.isEmpty { byMessage[task.source.messageItemID, default: []].append(task.id) }
+            }
+            if task.hasAssignee, task.assignee.kind == .member, !task.assignee.memberID.isEmpty {
+                byMember[task.assignee.memberID, default: []].append(task.id)
+            }
+            if !task.projectID.isEmpty { byProject[task.projectID, default: []].append(task.id) }
+            if !task.parentTaskID.isEmpty { byParent[task.parentTaskID, default: []].append(task.id) }
+        }
+        tasksByThreadID = byThread
+        tasksBySourceChatID = byChat
+        tasksBySourceMessageID = byMessage
+        tasksByAssigneeMemberID = byMember
+        tasksByProjectID = byProject
+        tasksByParentTaskID = byParent
+    }
+
+    public func task(forThread threadID: String) -> VPTaskSummary? {
+        tasksByThreadID[threadID].flatMap { tasks[$0] }
+    }
+
+    public func tasks(forChat chatID: String) -> [VPTaskSummary] {
+        (tasksBySourceChatID[chatID] ?? []).compactMap { tasks[$0] }
+    }
+
+    public func tasks(forSourceMessage itemID: String) -> [VPTaskSummary] {
+        (tasksBySourceMessageID[itemID] ?? []).compactMap { tasks[$0] }
+    }
+
+    public func tasks(forMember memberID: String) -> [VPTaskSummary] {
+        (tasksByAssigneeMemberID[memberID] ?? []).compactMap { tasks[$0] }
+    }
+
+    public func tasks(forProject projectID: String) -> [VPTaskSummary] {
+        (tasksByProjectID[projectID] ?? []).compactMap { tasks[$0] }
+    }
+
+    public func subtasks(of parentTaskID: String) -> [VPTaskSummary] {
+        (tasksByParentTaskID[parentTaskID] ?? []).compactMap { tasks[$0] }
+    }
+
+    public var awaitingReviewCount: Int {
+        tasks.values.count { !$0.archived && $0.stage == .awaitingReview }
     }
 
     /// Threads in sidebar order: group, then most recently updated first.

@@ -55,6 +55,10 @@ public enum EventPayload: Codable, Sendable, Equatable {
     case browserSpace(BrowserSpaceRecord)
     case browserPage(BrowserPageRecord)
     case mobileControl(MobileControlAuditRecord)
+    case task(TaskRecord)
+    case taskRound(TaskRoundRecord)
+    case taskDelivery(TaskDeliveryRecord)
+    case taskReview(TaskReviewRecord)
 
     /// Threads whose subscribers care about this event.
     public var threadIDs: [ThreadID] {
@@ -69,6 +73,8 @@ public enum EventPayload: Codable, Sendable, Equatable {
         case let .browserSpace(record): [record.threadID]
         case let .browserPage(record): record.threadID.map { [$0] } ?? []
         case let .mobileControl(record): record.threadID.map { [$0] } ?? []
+        case let .task(record): record.threadID.map { [$0] } ?? []
+        case .taskRound, .taskDelivery, .taskReview: []
         }
     }
 
@@ -88,6 +94,10 @@ public enum EventPayload: Codable, Sendable, Equatable {
         case .browserSpace: "browser_space"
         case .browserPage: "browser_page"
         case .mobileControl: "device_control"
+        case .task: "task"
+        case .taskRound: "task_round"
+        case .taskDelivery: "task_delivery"
+        case .taskReview: "task_review"
         }
     }
 }

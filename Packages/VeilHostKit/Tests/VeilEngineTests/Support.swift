@@ -69,6 +69,8 @@ extension Effect {
     var name: String {
         switch self {
         case .summarize: "summarize"
+        case .generateTitle: "generateTitle"
+        case .taskDelivered: "taskDelivered"
         case .verifyPipeline: "verifyPipeline"
         case .prepareWorkspace: "prepareWorkspace"
         case let .captureCheckpoint(effect): "checkpoint.\(effect.phase.rawValue)"

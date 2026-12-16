@@ -290,9 +290,9 @@ extension DecisionContext {
         return session.context
     }
 
-    /// A member's delegated tasks are capped by its own ceiling (MA-52).
+    /// A member's delegated tasks are capped by its own ceiling (MA-52, ENG-17).
     func delegationCap(of turn: TurnRecord, in parent: ThreadRecord) -> RuntimeMode {
-        min(parent.runtimeMode, parent.delegation?.role.ceiling ?? (parent.chat == nil ? nil : turn.role?.ceiling) ?? .fullAccess)
+        min(parent.runtimeMode, parent.delegation?.role.ceiling ?? ((parent.chat != nil || parent.taskID != nil) ? turn.role?.ceiling : nil) ?? .fullAccess)
     }
 
     private mutating func resetChat(_ threadID: ThreadID) throws {

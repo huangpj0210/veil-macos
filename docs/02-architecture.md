@@ -234,6 +234,8 @@ veil/
 | Surface | 一个实时画面：浏览器页面、iOS 模拟器或真机、Android 模拟器或真机。有当前控制者与观看者集合（§10） |
 | PipelineRun / StageRun | 流水线的一次运行及其各阶段 |
 | Draft | 线程的未发送草稿，存于宿主 |
+| Task / TaskRound / TaskDelivery / TaskReview | 研发任务实体及其轮次、冻结交付（含检查点、变更统计与三级证据）和人工验收记录。与线程一对一绑定，与智能体自维护的协作清单 `WorkItem`（`WorkBoard`）彻底分离 |
+| WorkItem | 协作清单条目（原 `TaskRecord` / `TaskBoard` 改名），用于线程内智能体协同占位与认领，不承担人工验收 |
 
 标识符统一用带类型前缀的 UUIDv7（如 `thr_…`、`trn_…`），按时间有序，便于索引与排查。应用内标识是主键，智能体的原生标识只作为引用保存，且查询时必须带上实例、会话、线程的范围。
 
@@ -255,6 +257,13 @@ queued -> starting -> running <-> waiting_request -> completed
 线程的“启动中”只用于建立或恢复智能体会话。宿主收到 `sessionReady` 后，在同一个在线会话上继续发送或执行排队消息时，线程直接显示“运行中”。回合本身仍处于 `starting`，直到适配器报告 `turnStarted`，此前的停止请求暂存，插话仍须等待。一个批次内先处理完回合结束和进程退出事件，再调度下一条消息。
 
 线程对外的状态（运行中、等待审批、失败、无法运行、空闲……）由回合状态、未决请求和智能体可用性派生，在宿主侧计算并持久化。浏览器调用因人接管而被拒绝过的线程另有一个"等待交还"标记（§10.3），归入"需要你"的弱提示。客户端只渲染，不用本地时钟或缓存自行推断。"需要你"的计数同样由宿主给出，保证菜单栏、灵动岛与应用徽标一致。
+
+### 5.4 任务阶段推导、线程联动与数据格式戳
+
+- **阶段纯推导（ENG-05）：** 任务的六阶段（`todo` / `in_progress` / `needs_you` / `awaiting_review` / `done` / `cancelled`）与子状态由任务记录及主线程状态在引擎 `finish()` 内纯函数推导，与线程更新在同一 SQLite 事务提交，并随 `shell.subscribe` 同帧下发（终态任务离开活跃集，经 `task.list` 分页读取）。
+- **结算与验收（ENG-06~09、HS-06~08）：** 线程空闲、无未回流子线程且末工作回合成功时冻结交付（维护性 `/compact` 回合不结算、不使交付失效）。验收通过只接受 `.device` 来源并按 `delivery_id` 做 CAS 校验与 Git 检查点比对；委托子任务无文件改动时回流即自动完成（`returned`），有改动则进入待验收。
+- **线程联动守卫（ENG-11）：** 任务线程拒绝普通完成与稍后操作；归档等同取消或归档任务；回滚使当前交付失效；分叉不继承任务；已完成或已取消任务线程拒绝新消息直到重新打开。
+- **数据格式戳（HOST-08）：** SQLite 以 `PRAGMA user_version = 2` 标记当前格式版本。启动只读预检发现版本不一致时，宿主不启动引擎、不改动现有数据库，经降级路由返回 `host.database_incompatible`；用户确认后通过 `host.database.archive` 将旧库改名归档并新建空库。
 
 ## 6. 宿主引擎
 
@@ -723,7 +732,7 @@ struct ACPProfile: Sendable {
 - **隔离。** 每个线程默认一个 worktree（§9.2）。共享主检出的线程在运行期间禁止切换分支。
 - **冲突雷达。** 每次采集检查点时，计算线程相对合并基点改动的文件集合。同一项目内活动线程的集合两两求交，有交集就在看板与线程详情中提示，并按改动范围给出建议的合入顺序。
 - **合并队列。** 按基线分支串行：变基到最新基线 → 运行项目的验证命令 → 快进合并或推送并创建 PR。任何一步失败即停下，把失败上下文附到对应线程，由人决定是否让智能体解决冲突。
-- **看板。** 看板的分栏直接取自线程的派生状态（§5.3），不引入额外的状态机。
+- **看板。** 任务分栏直接取自宿主推导的任务阶段。客户端从同一帧的线程与任务摘要生成可展开的「线程动态」，与首页共享请求归属规则。只有未绑定任务的普通线程计入额外提醒。
 
 ### 8.2 编排器：主模型与角色子模型（MA-10 ~ MA-19）
 
@@ -1018,7 +1027,7 @@ stages:
 - *事件*：`EventRuleWatcher` 每 5 分钟对有启用规则的项目用官方 `gh` 查一次（`pr list --state merged`、`run list`）。游标从规则创建时开始，不补发历史事件；同一个事件只触发一次（按规则与事件标识去重）；一次发现的多个事件合成一个回合。事件内容包在 `<veil_source_event>` 里，放在用户的指令前面。`gh` 没有安装或没有登录时规则暂停并写明原因。宿主不接收 Webhook，也不持有任何 GitHub 凭据。
 - *无人查看*：聊天连续 7 天没有用户消息、期间规则触发满 5 次时，这个聊天的规则全部暂停（原因为「无人查看」），时间线上留一行，可一键恢复。
 
-**客户端。** `TeamStore` 订阅 `team.subscribe`（成员、群、事件规则，以及变更的成员笔记）；定时规则沿用 `schedule.subscribe`。成员或用户写入、撤销笔记时，提交后的版本随增量同步到已打开的客户端，编辑区保留用户尚未保存的输入。`TeamPlan` 是纯投影：谁接话、左栏的状态、任务的分组、一条提议对应的排期。`Route.members` 展示全局名录与成员档案，查看档案不创建会话。`Route.chats(chatID:)` 展示会话列表、消息和可收起的详情栏，打开派发任务时原位分栏。两页都由 `team.v1` 门控。聊天线程不出现在线程侧栏、看板和「需要你」列表里。
+**客户端。** `TeamStore` 订阅 `team.subscribe`（成员、群、事件规则，以及变更的成员笔记）；定时规则沿用 `schedule.subscribe`。成员或用户写入、撤销笔记时，提交后的版本随增量同步到已打开的客户端，编辑区保留用户尚未保存的输入。`TeamPlan` 是纯投影：谁接话、左栏的状态、任务的分组、一条提议对应的排期。`Route.members` 展示全局名录与成员档案，查看档案不创建会话。`Route.chats(chatID:)` 展示会话列表、消息和可收起的详情栏，打开派发任务时原位分栏。两页都由 `team.v1` 门控。聊天线程不出现在线程侧栏和任务列中。聊天里的待处理请求可以从首页及其「需要你 → 全部」入口返回原聊天。
 
 - 聊天复用线程订阅、分页、搜索、审批与草稿。`ThreadChatConfig` 解析发言人，`ChatMessageRow` 分别呈现用户与成员的气泡。回复把引用作为可编辑的 Markdown 放入草稿，引用中的 @ 不参与路由。成员互问按需展开原问题线程的用户与助手消息，迟到的回答显示为「某成员回答了」，同样可以展开。会话列表的预览由宿主维护：`TeamChat.last_message` 是最后一条用户或成员的消息（一行、最多 140 字），跳过工具、规则指令和重新开始之前的记录，随 `team.subscribe` 推送；客户端不再为每一行读时间线。
 - `MemberAvatarStyle` 在原有 `avatar` 字段内编码造型、眼神与动效开关，保留 `color` 的 sRGB 色值。旧图标在显示时映射，不重写档案。`MemberAvatarView` 在成员页、会话列表、消息及详情中共用，以 30 fps 的 Core Animation 图层播放眨眼和视线变化。关闭动效或系统开启「减弱动态效果」时只绘制静态图形。
@@ -1406,11 +1415,12 @@ message Frame {
 
 | 分组 | 操作（在 `Proto/veil/vp/v1/service.proto` 声明，生成 `VeilProtocol/Generated/Operations.swift`） |
 | --- | --- |
-| 宿主与项目 | `host.info`、`project.add`、`project.list`、`project.update`、`project.delete` |
-| 侧栏与线程 | `shell.subscribe`、`thread.list`、`thread.create`、`thread.subscribe`、`thread.page`、`thread.draft.get`、`thread.draft.put`、`thread.setLifecycle`、`thread.setSelection`、`thread.promote`、`thread.fork`、`thread.rollback` |
+| 宿主与项目 | `host.info`、`host.database.archive`、`project.add`、`project.list`、`project.update`、`project.delete` |
+| 侧栏与线程 | `shell.subscribe`、`thread.list`、`thread.create`、`thread.rename`、`thread.subscribe`、`thread.page`、`thread.search`、`thread.draft.get`、`thread.draft.put`、`thread.setLifecycle`、`thread.setSelection`、`thread.promote`、`thread.fork`、`thread.rollback` |
+| 任务与验收 | `task.create`、`task.start`、`task.update`、`task.deliver`、`task.review`、`task.cancel`、`task.reopen`、`task.untrack`、`task.archive`、`task.get`、`task.list`、`task.verify`、`task.setIntegration` |
 | 回合与请求 | `turn.send`、`turn.interrupt`、`turn.cancelQueued`、`request.respond`、`item.body`、`item.output.subscribe` |
 | 文件与 Git | `file.find`、`file.list`、`file.read`、`file.write`、`blob.put`、`diff.read`、`git.why`、`git.status`、`git.commit`、`git.push`、`git.pr.create`、`workspace.worktrees`、`workspace.cleanup` |
-| 宿主协同与机密 | `wait.list`、`wait.cancel`、`window.status`、`share.list`、`share.answer`、`task.list`、`task.create`、`task.update`、`task.slots`、`secret.list`、`secret.put`、`secret.delete` |
+| 宿主协同与机密 | `wait.list`、`wait.cancel`、`window.status`、`share.list`、`share.answer`、`work.list`、`work.create`、`work.update`、`work.slots`、`secret.list`、`secret.put`、`secret.delete` |
 | 智能体与资源库 | `provider.list`、`provider.create`、`provider.update`、`provider.delete`、`provider.apiKey.put`、`provider.apiKey.delete`、`provider.usage`、`provider.refresh`、`provider.setup.*`、`provider.environment.*`、`skill.*`、`mcp.*`、`mcp.inbound.*` |
 | 设定与诊断 | `settings.get`、`settings.put`、`doctor.run` |
 | 实时画面 | `surface.list`、`surface.prewarm`、`surface.open`、`surface.close`、`surface.navigate`、`surface.control`、`surface.adopt`、`surface.dialog`、`surface.configure`、`surface.snapshot`、`surface.cursor_ack`、`surface.inspect_point`、`surface.data.list`、`surface.data.clear`、`surface.watch`（媒体流）、`surface.input`（有序输入流） |
@@ -1559,7 +1569,7 @@ VeilMedia        decode + display
 
 | 能力 | 实现 |
 | --- | --- |
-| 主窗口 | 三栏导航（`MainView`、`Sidebar`、`ConversationView`、`RightPanel` / `ReviewPanel`），支持多窗口（`WindowModel.swift`、`⇧⌘N`）与独立看板/智能体/MCP/用量/定时任务页 |
+| 主窗口 | 首页（`HomePage`）、三栏线程工作台（`MainView`、`Sidebar`、`ConversationView`、`RightPanel` / `ReviewPanel`）、任务看板与线程动态（`BoardPage` / `TaskBoardView`）、复用任务详情与创建输入（`TaskDetailView` / `LaunchComposerView`）、聊天与成员页（`ChatsPage` / `MembersPage`），支持多窗口（`WindowModel.swift`、`⇧⌘N`）与智能体/MCP/用量/定时任务页 |
 | 菜单栏 | 窗口样式的菜单栏附加项（`MenuBarContent`）。弹窗只读展示 PRV-09 的实例额度缓存，按屏幕可用高度限制列表高度，纵向滚动并按需加载卡片 |
 | 快速输入面板 | 不抢占激活状态的浮动面板（`FloatingPanel`） |
 | 浮动画面 | 浏览器可从检查器独立弹出窗口，默认不抢焦点 |

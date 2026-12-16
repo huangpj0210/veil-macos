@@ -12,7 +12,7 @@ public enum VeilSetupPrompt {
     - Wrap heavy compiles/test suites in `veil_window_run` (`kind: "heavy"`) and benchmarks in `veil_window_run` (`kind: "quiet"`); inspect active windows and host pressure with `veil window status`.
 
     ### Shared Task DAG, Interactive Shares & One-Shot Secrets
-    - Coordinate multi-agent work via `veil_task_list`, `veil_task_create`, `veil_task_update` (exclusive `claim`, stale-holder safe `note`, `blockedBy` DAG), and `veil_task_slots` (or `veil task ...`).
+    - Coordinate multi-agent work via `veil_work_list`, `veil_work_create`, `veil_work_update` (exclusive `claim`, stale-holder safe `note`, `blockedBy` DAG), and `veil_work_slots` (or `veil work ...`).
     - Send structured, safe review/decision cards via `veil_share` (allowlisted blocks: `markdown`, `metrics`, `choices`, `yesNo`, `attachment`, `localhostPreview`; no raw HTML/JS) and read answers with `veil_share_show` or `veil share list`.
     - Never ask for or echo raw credentials in chat: invoke `veil_secret_exec` (or ask the user to store one via `veil secret set <name>`) so the host prompts with high-risk approval and redacts secret values from output.
 

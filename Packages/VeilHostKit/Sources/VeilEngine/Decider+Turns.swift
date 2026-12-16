@@ -470,6 +470,7 @@ extension DecisionContext {
             thread.changeStats = ChangeStats()
         }
         put(thread)
+        handleTaskRollback(threadID: threadID)
         let count = max(1, rolledBackTurns > 0 ? rolledBackTurns : affectedCount)
         var notice = newItem(thread: threadID, turn: nil, kind: .notice, status: .completed)
         var args = ["turns": String(count), "restored": restoredCheckpoint != nil ? "1" : "0"]

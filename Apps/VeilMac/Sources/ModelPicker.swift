@@ -11,6 +11,7 @@ struct ModelPickerButton: View {
     let selection: VPModelSelection
     let presentation: PanelPresentation
     var multipleAccounts = false
+    var selectedMember: VPTeamMember? = nil
     @State private var hovering = false
 
     private var model: VPModelInfo? { ModelCatalog.model(of: selection, in: provider) }
@@ -18,13 +19,19 @@ struct ModelPickerButton: View {
     var body: some View {
         Button { presentation.toggle() } label: {
             HStack(spacing: 5) {
-                if let provider { AgentLogo(provider.driver, size: 13).foregroundStyle(VeilTheme.primaryText) }
-                Text(verbatim: title).foregroundStyle(VeilTheme.primaryText)
-                    .truncationMode(.middle)
-                if let effort = ModelCatalog.effort(of: selection, model: model) {
-                    Text(verbatim: VeilLabels.effort(effort)).foregroundStyle(VeilTheme.composerSecondaryText)
+                if let member = selectedMember {
+                    MemberAvatarView(member.author, size: 15, animate: false)
+                    Text(verbatim: member.name).foregroundStyle(VeilTheme.primaryText)
+                        .truncationMode(.tail)
+                } else {
+                    if let provider { AgentLogo(provider.driver, size: 13).foregroundStyle(VeilTheme.primaryText) }
+                    Text(verbatim: title).foregroundStyle(VeilTheme.primaryText)
+                        .truncationMode(.middle)
+                    if let effort = ModelCatalog.effort(of: selection, model: model) {
+                        Text(verbatim: VeilLabels.effort(effort)).foregroundStyle(VeilTheme.composerSecondaryText)
+                    }
+                    if let tier { Text(verbatim: VeilLabels.serviceTier(tier)).foregroundStyle(VeilTheme.composerSecondaryText) }
                 }
-                if let tier { Text(verbatim: VeilLabels.serviceTier(tier)).foregroundStyle(VeilTheme.composerSecondaryText) }
                 Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold)).foregroundStyle(VeilTheme.tertiaryText)
             }
             .font(.system(size: 12.5, weight: .medium))
@@ -57,11 +64,12 @@ struct ModelPickerButton: View {
     }
 }
 
-/// Three columns in a floating panel: agents, the chosen agent's models, and
-/// the selected model's options, with the speed tier and permission mode
-/// below. Permission changes are confirmed before applying the choice.
+/// Creation keeps model options in a compact footer. Running threads
+/// keep a separate column for options and handoff details.
 struct ModelPickerPanel: View {
-    static let size = CGSize(width: 712, height: 408)
+    static func size(inThread: Bool) -> CGSize {
+        inThread ? CGSize(width: 712, height: 408) : CGSize(width: 512, height: 352)
+    }
     static let minHeight: CGFloat = 280
 
     @Environment(HostStore.self) private var host
@@ -75,6 +83,9 @@ struct ModelPickerPanel: View {
     /// Queue or steer for messages sent during a running turn, shown next to
     /// the speed tier. Nil when no turn is running or the agent cannot steer.
     var delivery: Binding<VPDelivery>? = nil
+    /// Selected team member ID and handler when opened from creation inputs (MAC-16).
+    var selectedMemberID: String? = nil
+    var chooseMember: ((VPTeamMember) -> Void)? = nil
     /// Closes the panel; `true` gives the composer its focus back.
     let close: (Bool) -> Void
 
@@ -90,6 +101,7 @@ struct ModelPickerPanel: View {
     /// Set by keyboard moves and on opening; hovering never scrolls the list.
     @State private var scrollTarget: String?
     @State private var pendingSwitch: PendingSwitch?
+    @State private var membersExpanded = false
     @Namespace private var railSelection
 
     private static let shortcutCount = 9
@@ -138,8 +150,8 @@ struct ModelPickerPanel: View {
                 picker
             }
         }
-        .frame(width: Self.size.width)
-        .frame(minHeight: Self.minHeight, maxHeight: Self.size.height)
+        .frame(width: Self.size(inThread: inThread).width)
+        .frame(minHeight: Self.minHeight, maxHeight: Self.size(inThread: inThread).height)
         .onAppear(perform: prepare)
         .onChange(of: selection) {
             pendingSwitch = nil
@@ -157,42 +169,75 @@ struct ModelPickerPanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 rail.frame(width: 172)
-                modelColumn.frame(width: 300)
-                Divider()
-                optionsColumn
+                modelColumn.frame(width: inThread ? 300 : 340)
+                if inThread {
+                    Divider()
+                    optionsColumn
+                }
             }
             .frame(maxHeight: .infinity)
             Divider()
-            footer
+            if inThread {
+                footer
+            } else {
+                if selectedMemberID == nil, selectedModel?.nonInteractiveApprovals == true {
+                    Label("picker.account.limits", systemImage: "checkmark.shield")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                }
+                creationFooter
+            }
         }
     }
 
     // MARK: Agents
 
     private var rail: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            RailRow(title: String(localized: "picker.favorites"), caption: nil, selected: !searching && browse == .favorites, active: false,
-                    namespace: railSelection) {
-                Image(systemName: "star.fill").font(.system(size: 12)).foregroundStyle(.yellow)
-            } action: { show(.favorites) }
-            Divider().padding(.horizontal, 8).padding(.vertical, 5)
-            ScrollView {
-                VStack(spacing: 2) {
-                    ForEach(providers, id: \.id) { provider in
-                        RailRow(title: VeilLabels.instance(provider), caption: railCaption(for: provider),
-                                selected: !globalSearch && browse == .agent(provider.id), active: current.instanceID == provider.id,
-                                namespace: railSelection) {
-                            AgentLogo(provider.driver, size: 16)
-                                .foregroundStyle(.primary)
-                                .opacity(provider.isReady ? 1 : 0.45)
-                                .overlay(alignment: .bottomTrailing) {
-                                    if !provider.isReady { Circle().fill(provider.statusTint).frame(width: 6, height: 6).offset(x: 2, y: 2) }
-                                }
-                        } action: { show(.agent(provider.id)) }
+        let members = chooseMember == nil ? [] : host.team.members.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 2) {
+                RailRow(title: String(localized: "picker.favorites"), caption: nil, selected: !searching && browse == .favorites && selectedMemberID == nil, active: false,
+                        namespace: railSelection) {
+                    Image(systemName: "star.fill").font(.system(size: 12)).foregroundStyle(.yellow)
+                } action: { show(.favorites) }
+                if !members.isEmpty, let chooseMember {
+                    DisclosureGroup(isExpanded: $membersExpanded) {
+                        ForEach(members, id: \.id) { member in
+                            RailRow(title: member.name, caption: member.duty.isEmpty ? nil : member.duty,
+                                    selected: selectedMemberID == member.id, active: selectedMemberID == member.id,
+                                    namespace: railSelection) {
+                                MemberAvatarView(member.author, size: 16, animate: false)
+                            } action: {
+                                chooseMember(member)
+                                finish()
+                            }
+                        }
+                    } label: {
+                        Label("picker.members", systemImage: "person.2")
+                            .font(.system(size: 13))
+                            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture { membersExpanded.toggle() }
                     }
+                    .padding(.leading, 6)
+                }
+                Divider().padding(.horizontal, 8).padding(.vertical, 5)
+                ForEach(providers, id: \.id) { provider in
+                    RailRow(title: VeilLabels.instance(provider), caption: railCaption(for: provider),
+                            selected: !globalSearch && browse == .agent(provider.id) && selectedMemberID == nil, active: selectedMemberID == nil && current.instanceID == provider.id,
+                            namespace: railSelection) {
+                        AgentLogo(provider.driver, size: 16)
+                            .foregroundStyle(.primary)
+                            .opacity(provider.isReady ? 1 : 0.45)
+                            .overlay(alignment: .bottomTrailing) {
+                                if !provider.isReady { Circle().fill(provider.statusTint).frame(width: 6, height: 6).offset(x: 2, y: 2) }
+                            }
+                    } action: { show(.agent(provider.id)) }
                 }
             }
-            .scrollIndicators(.never)
         }
         .padding(6)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -220,6 +265,9 @@ struct ModelPickerPanel: View {
                         .foregroundStyle(.tertiary)
                         .accessibilityLabel(Text("picker.search.clear"))
                 }
+                if !inThread, let provider = browsedProvider, provider.isReady, modelProviders.isEmpty, !globalSearch {
+                    refreshButton(provider)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
@@ -227,7 +275,7 @@ struct ModelPickerPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 10)
             .padding(.bottom, 8)
-            if let provider = browsedProvider, provider.isReady || !modelProviders.isEmpty {
+            if let provider = browsedProvider, (inThread && provider.isReady) || !modelProviders.isEmpty {
                 providerFilter(provider)
             }
             Divider().padding(.horizontal, 10)
@@ -271,28 +319,32 @@ struct ModelPickerPanel: View {
                 Text(verbatim: only.name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 0)
-            Button {
-                refreshingCatalog = true
-                Task {
-                    defer { refreshingCatalog = false }
-                    await host.refreshModelCatalog(instance: provider.id)
-                }
-            } label: {
-                Group {
-                    if refreshingCatalog { ProgressView().controlSize(.mini) }
-                    else { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium)) }
-                }
-                .frame(width: 22, height: 22)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .disabled(refreshingCatalog || host.connection != .connected)
-            .help(Text("picker.catalog.refresh"))
-            .accessibilityLabel(Text("picker.catalog.refresh"))
-            .accessibilityIdentifier("picker.catalog.refresh")
+            refreshButton(provider)
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 7)
+    }
+
+    private func refreshButton(_ provider: VPProviderInstance) -> some View {
+        Button {
+            refreshingCatalog = true
+            Task {
+                defer { refreshingCatalog = false }
+                await host.refreshModelCatalog(instance: provider.id)
+            }
+        } label: {
+            Group {
+                if refreshingCatalog { ProgressView().controlSize(.mini) }
+                else { Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium)) }
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(refreshingCatalog || host.connection != .connected)
+        .help(Text("picker.catalog.refresh"))
+        .accessibilityLabel(Text("picker.catalog.refresh"))
+        .accessibilityIdentifier("picker.catalog.refresh")
     }
 
     private var providerPicker: some View {
@@ -414,7 +466,7 @@ struct ModelPickerPanel: View {
     }
 
     private func modelRow(_ row: ModelPickerRow, index: Int, providerVisible: Bool) -> some View {
-        let selected = row.isSelected(current)
+        let selected = selectedMemberID == nil && row.isSelected(current)
         let favorite = favorites.contains(row)
         let isHighlighted = highlighted == row.id
         let shortcut = index < Self.shortcutCount ? index + 1 : nil
@@ -591,6 +643,58 @@ struct ModelPickerPanel: View {
         .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 
+    private var creationFooter: some View {
+        HStack(spacing: 12) {
+            if selectedMemberID == nil, let model = selectedModel {
+                Text(verbatim: modelLabel(model, compact: true))
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(Text(verbatim: VeilLabels.model(model)))
+                Spacer(minLength: 0)
+                if !model.efforts.isEmpty {
+                    Menu {
+                        ForEach(model.efforts, id: \.self) { level in
+                            Button {
+                                update(ModelCatalog.setting(VPSelectionOption.effort, to: level, in: current))
+                            } label: {
+                                if ModelCatalog.effort(of: current, model: model) == level {
+                                    Label(VeilLabels.effort(level), systemImage: "checkmark")
+                                } else {
+                                    Text(verbatim: VeilLabels.effort(level))
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("composer.effort")
+                            if let effort = ModelCatalog.effort(of: current, model: model) {
+                                Text(verbatim: VeilLabels.effort(effort))
+                            }
+                        }
+                    }
+                    .fixedSize()
+                }
+                if let tier = ModelCatalog.fastTier(of: model) {
+                    fastToggle(model: model, tier: tier)
+                } else if !model.serviceTiers.isEmpty {
+                    Picker("picker.tier", selection: Binding(get: { ModelCatalog.serviceTier(of: current, model: model) },
+                        set: { update(ModelCatalog.setting(VPSelectionOption.serviceTier, to: $0, in: current)) })) {
+                        Text("picker.tier.standard").tag("")
+                        ForEach(model.serviceTiers, id: \.id) { Text(verbatim: VeilLabels.serviceTier($0)).tag($0.id) }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 110)
+                }
+            } else {
+                Spacer()
+            }
+            Button("action.done", action: finish).buttonStyle(.borderedProminent)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
             if let selectedModel, let fastTier = ModelCatalog.fastTier(of: selectedModel) {
@@ -660,6 +764,7 @@ struct ModelPickerPanel: View {
 
     private func prepare() {
         current = selection
+        membersExpanded = selectedMemberID != nil
         if providers.contains(where: { $0.id == selection.instanceID }) {
             browse = .agent(selection.instanceID)
         } else if let first = providers.first {
@@ -694,7 +799,7 @@ struct ModelPickerPanel: View {
     }
 
     private func update(_ next: VPModelSelection) {
-        guard next != current else { return }
+        guard next != current || selectedMemberID != nil else { return }
         current = next
         change(next)
     }

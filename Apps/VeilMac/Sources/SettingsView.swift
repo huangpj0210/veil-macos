@@ -87,6 +87,30 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     }
 }
 
+/// Keep a pending destination until the Settings scene can consume it, even on first open.
+@MainActor @Observable
+final class SettingsNavigation {
+    var requestedCategory: SettingsCategory?
+}
+
+extension HostStore.Connection {
+    var statusColor: Color {
+        switch self {
+        case .connected: VeilTheme.added
+        case .connecting: VeilTheme.warning
+        case .unreachable: VeilTheme.danger
+        }
+    }
+
+    var statusKey: LocalizedStringKey {
+        switch self {
+        case .connected: "settings.host.connected"
+        case .connecting: "settings.host.connecting"
+        case .unreachable: "settings.host.unreachable"
+        }
+    }
+}
+
 enum SettingsScope {
     case device
     case host
@@ -113,6 +137,7 @@ enum SettingsScope {
 /// device-local options from host-owned settings (never cached locally when the host is away).
 struct SettingsView: View {
     @Environment(HostStore.self) private var host
+    @Environment(SettingsNavigation.self) private var navigation
     @State private var selectedCategory: SettingsCategory = .appearance
     @State private var searchQuery = ""
     @State private var hostSettings: VPHostSettings?
@@ -123,6 +148,14 @@ struct SettingsView: View {
 
     private var hostConnected: Bool { host.connection == .connected }
     private var topBarHeight: CGFloat { max(chrome.barHeight, chrome.titlebarHeight) }
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredCategories: [SettingsCategory] {
+        guard !trimmedSearchQuery.isEmpty else { return SettingsCategory.allCases }
+        return SettingsCategory.allCases.filter { $0.matches(trimmedSearchQuery) }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -152,10 +185,11 @@ struct SettingsView: View {
                   let firstMatch = SettingsCategory.allCases.first(where: { $0.matches(trimmed) }) else { return }
             selectedCategory = firstMatch
         }
-        .onReceive(NotificationCenter.default.publisher(for: .veilSelectSettingsCategory)) { note in
-            if let raw = note.object as? String, let category = SettingsCategory(rawValue: raw) {
-                selectedCategory = category
-            }
+        .onChange(of: navigation.requestedCategory, initial: true) {
+            guard let category = navigation.requestedCategory else { return }
+            searchQuery = ""
+            selectedCategory = category
+            navigation.requestedCategory = nil
         }
     }
 
@@ -186,6 +220,8 @@ struct SettingsView: View {
                                 .foregroundStyle(VeilTheme.tertiaryText)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(Text("picker.search.clear"))
+                        .help("picker.search.clear")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -195,11 +231,10 @@ struct SettingsView: View {
 
                 ScrollView {
                     VStack(spacing: 3) {
-                        ForEach(SettingsCategory.allCases) { category in
+                        ForEach(filteredCategories) { category in
                             SettingsSidebarRow(
                                 category: category,
-                                selected: selectedCategory == category,
-                                matches: category.matches(searchQuery)
+                                selected: selectedCategory == category
                             ) {
                                 selectedCategory = category
                             }
@@ -213,9 +248,9 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(hostStatusColor)
+                            .fill(host.connection.statusColor)
                             .frame(width: 7, height: 7)
-                        Text(hostStatusKey)
+                        Text(host.connection.statusKey)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(VeilTheme.primaryText)
                         Spacer(minLength: 0)
@@ -256,99 +291,123 @@ struct SettingsView: View {
             WindowDragArea()
                 .frame(height: topBarHeight)
 
-            HStack(alignment: .center, spacing: 14) {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(VeilTheme.link.opacity(0.12))
-                    .frame(width: 36, height: 36)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(VeilTheme.link.opacity(0.24))
-                    )
-                    .overlay(
-                        Image(systemName: selectedCategory.icon)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(VeilTheme.link)
-                    )
+            if filteredCategories.isEmpty {
+                emptySearchState
+            } else {
+                HStack(alignment: .center, spacing: 14) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(VeilTheme.link.opacity(0.12))
+                        .frame(width: 36, height: 36)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(VeilTheme.link.opacity(0.24))
+                        )
+                        .overlay(
+                            Image(systemName: selectedCategory.icon)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(VeilTheme.link)
+                        )
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(LocalizedStringKey(selectedCategory.titleKey))
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(VeilTheme.primaryText)
-                    Text(LocalizedStringKey(selectedCategory.subtitleKey))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(VeilTheme.secondaryText)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 28)
-            .padding(.top, 4)
-            .padding(.bottom, 16)
-            .background(WindowDragArea())
-
-            Rectangle().fill(VeilTheme.separator.opacity(0.75)).frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if !hostConnected {
-                        hostOfflineBanner
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(LocalizedStringKey(selectedCategory.titleKey))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(VeilTheme.primaryText)
+                        Text(LocalizedStringKey(selectedCategory.subtitleKey))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(VeilTheme.secondaryText)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    switch selectedCategory {
-                    case .appearance:
-                        SettingsAppearanceSection()
-                    case .workflow:
-                        SettingsWorkflowSection(
-                            settings: $hostSettings,
-                            hostConnected: hostConnected,
-                            loading: loadingHostSettings,
-                            save: saveHostSettings,
-                            retry: { host.retryNow() }
-                        )
-                    case .browser:
-                        SettingsBrowserSection(
-                            settings: $hostSettings,
-                            hostConnected: hostConnected,
-                            loading: loadingHostSettings,
-                            save: saveHostSettings,
-                            revokeGrant: revokeSurfaceGrant,
-                            retry: { host.retryNow() }
-                        )
-                    case .surfaces:
-                        SettingsSurfacesSection(
-                            settings: $hostSettings,
-                            hostConnected: hostConnected,
-                            loading: loadingHostSettings,
-                            save: saveHostSettings,
-                            revokeGrant: revokeSurfaceGrant,
-                            retry: { host.retryNow() }
-                        )
-                    case .notifications:
-                        SettingsNotificationsSection()
-                    case .shortcuts:
-                        SettingsShortcutsSection()
-                    case .projects:
-                        SettingsProjectsSection(
-                            settings: hostSettings, save: saveHostSettings,
-                            hostConnected: hostConnected,
-                            loading: loadingHostSettings,
-                            retry: { host.retryNow() }
-                        )
-                    case .host:
-                        SettingsHostSection(settings: hostSettings, save: saveHostSettings)
-                    }
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 28)
-                .padding(.top, 18)
-                .padding(.bottom, 28)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
+                .background(WindowDragArea())
+
+                Rectangle().fill(VeilTheme.separator.opacity(0.75)).frame(height: 1)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !hostConnected {
+                            hostOfflineBanner
+                        }
+
+                        switch selectedCategory {
+                        case .appearance:
+                            SettingsAppearanceSection()
+                        case .workflow:
+                            SettingsWorkflowSection(
+                                settings: $hostSettings,
+                                hostConnected: hostConnected,
+                                loading: loadingHostSettings,
+                                save: saveHostSettings,
+                                retry: { host.retryNow() }
+                            )
+                        case .browser:
+                            SettingsBrowserSection(
+                                settings: $hostSettings,
+                                hostConnected: hostConnected,
+                                loading: loadingHostSettings,
+                                save: saveHostSettings,
+                                revokeGrant: revokeSurfaceGrant,
+                                retry: { host.retryNow() }
+                            )
+                        case .surfaces:
+                            SettingsSurfacesSection(
+                                settings: $hostSettings,
+                                hostConnected: hostConnected,
+                                loading: loadingHostSettings,
+                                save: saveHostSettings,
+                                revokeGrant: revokeSurfaceGrant,
+                                retry: { host.retryNow() }
+                            )
+                        case .notifications:
+                            SettingsNotificationsSection()
+                        case .shortcuts:
+                            SettingsShortcutsSection()
+                        case .projects:
+                            SettingsProjectsSection(
+                                settings: hostSettings, save: saveHostSettings,
+                                hostConnected: hostConnected,
+                                loading: loadingHostSettings,
+                                retry: { host.retryNow() }
+                            )
+                        case .host:
+                            SettingsHostSection(settings: hostSettings, save: saveHostSettings)
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.top, 18)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .id(selectedCategory)
+                .modifier(SettingsScrollEdgeCleanup())
             }
-            .modifier(SettingsScrollEdgeCleanup())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VeilTheme.background)
+    }
+
+    private var emptySearchState: some View {
+        VStack(spacing: 14) {
+            ContentUnavailableView.search(text: trimmedSearchQuery)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button("picker.search.clear") {
+                searchQuery = ""
+            }
+            .buttonStyle(SecondaryCapsuleStyle())
+        }
+        .padding(.horizontal, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onExitCommand {
+            if !searchQuery.isEmpty {
+                searchQuery = ""
+            }
+        }
     }
 
     private var hostOfflineBanner: some View {
@@ -372,22 +431,6 @@ struct SettingsView: View {
         .padding(12)
         .background(VeilTheme.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.warning.opacity(0.35)))
-    }
-
-    private var hostStatusColor: Color {
-        switch host.connection {
-        case .connected: VeilTheme.added
-        case .connecting: VeilTheme.warning
-        case .unreachable: VeilTheme.danger
-        }
-    }
-
-    private var hostStatusKey: LocalizedStringKey {
-        switch host.connection {
-        case .connected: "settings.host.connected"
-        case .connecting: "settings.host.connecting"
-        case .unreachable: "settings.host.unreachable"
-        }
     }
 
     private func reloadHostSettings() async {
@@ -450,7 +493,6 @@ struct SettingsView: View {
 private struct SettingsSidebarRow: View {
     let category: SettingsCategory
     let selected: Bool
-    let matches: Bool
     let action: () -> Void
 
     @State private var hovering = false
@@ -480,10 +522,10 @@ private struct SettingsSidebarRow: View {
                         .strokeBorder(VeilTheme.border.opacity(0.6))
                 }
             }
-            .opacity(matches ? 1 : 0.35)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 }
     }
 }

@@ -60,7 +60,7 @@ struct Preview: View {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                             let group = groups[row.id] ?? ChatGrouping()
                             ChatMessageFrame(author: row.sent ? nil : member, ms: start + Int64(index) * 30_000,
-                                             grouping: group, wide: row.wide) {
+                                             grouping: group, wide: row.wide, actionsVisible: interactive && hover == row.id) {
                                 if row.sent {
                                     Text(verbatim: row.text).font(.system(size: ChatLayout.bodySize)).lineSpacing(3)
                                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -73,7 +73,7 @@ struct Preview: View {
                                 Button {
                                     draft = "> " + row.text + "\n\n"
                                 } label: { Image(systemName: "arrowshape.turn.up.left").frame(width: 28, height: 28) }
-                                    .buttonStyle(.plain).opacity(interactive && hover == row.id ? 1 : 0)
+                                    .buttonStyle(.plain)
                             }
                             .contentShape(Rectangle()).onHover { hover = $0 ? row.id : nil }
                             .id(row.id)

@@ -108,6 +108,7 @@ public final class TimelinePresentation {
     public private(set) var sources: [VPItem]
     public private(set) var runningTurns: Set<String>
     public let streamingReplyTurns: Set<String>
+    public let foldedActivityRows: [String: [Row]]
     public let turnFoldsByAnchor: [String: TurnFold]
     public let workingAnchorRowID: String?
     public private(set) var liveTrailingActivityRowID: String?
@@ -167,6 +168,7 @@ public final class TimelinePresentation {
         terminalAssistantItemIDs = suffix.terminalAssistantItemIDs.union(prefix.terminalAssistantItemIDs)
         sessionBoundaryTurnIDs = suffix.sessionBoundaryTurnIDs.union(prefix.sessionBoundaryTurnIDs)
         sessionBoundaryTurnOrdinals = suffix.sessionBoundaryTurnOrdinals.union(prefix.sessionBoundaryTurnOrdinals)
+        foldedActivityRows = suffix.foldedActivityRows.merging(prefix.foldedActivityRows) { old, _ in old }
         turnFoldsByAnchor = suffix.turnFoldsByAnchor.merging(prefix.turnFoldsByAnchor) { old, _ in old }
         foldTurnByHiddenRowID = suffix.foldTurnByHiddenRowID.merging(prefix.foldTurnByHiddenRowID) { old, _ in old }
         workingAnchorRowID = suffix.workingAnchorRowID
@@ -295,6 +297,7 @@ public final class TimelinePresentation {
         }
 
         let latestTurnID = turnOrder.last ?? turns.values.max { $0.ordinal < $1.ordinal }?.id
+        var foldedRows: [String: [Row]] = [:]
         var folds: [String: TurnFold] = [:]
         var hiddenToTurn: [String: String] = [:]
         for turnID in turnOrder where turnID != activeTurnID {
@@ -338,6 +341,7 @@ public final class TimelinePresentation {
                 if !isCompactionNotice { hidesNonCompaction = true }
             }
             guard hidesNonCompaction, let anchor = turnRows.first(where: { hidden.contains($0.id) }) else { continue }
+            foldedRows[anchor.id] = turnRows.filter { $0.isActivity && hidden.contains($0.id) }
             folds[anchor.id] = TurnFold(
                 turnID: turnID,
                 anchorRowID: anchor.id,
@@ -378,6 +382,7 @@ public final class TimelinePresentation {
         runningCounts = counts
         runningTurns = Set(counts.keys)
         streamingReplyTurns = streamingReplies
+        foldedActivityRows = foldedRows
         turnFoldsByAnchor = folds
         workingAnchorRowID = workingAnchor
         liveTrailingActivityRowID = liveTrailingID

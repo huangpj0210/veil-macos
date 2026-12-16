@@ -58,8 +58,9 @@ struct TriggerSheet: View {
     }
 
     private var sortedProjects: [VPProject] {
-        host.shell.projects.values.sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        let projects = host.shell.projects
+        return projects.values.sorted {
+            $0.displayName(in: projects).localizedStandardCompare($1.displayName(in: projects)) == .orderedAscending
         }
     }
 
@@ -137,7 +138,7 @@ struct TriggerSheet: View {
                             Picker("trigger.field.project", selection: $selectedProjectID) {
                                 Text("trigger.project.none").tag("")
                                 ForEach(sortedProjects, id: \.id) { project in
-                                    Text(verbatim: project.name).tag(project.id)
+                                    Text(verbatim: project.displayName(in: host.shell.projects)).tag(project.id)
                                 }
                             }
                             .labelsHidden()

@@ -53,7 +53,7 @@ struct SettingsProjectsSection: View {
     @ViewBuilder
     private func projectCard(_ overview: VPProjectConfigOverview, hostBrowser: VPSurfaceAccess) -> some View {
         let project = host.shell.projects[overview.projectID]
-        let name = project?.name ?? overview.projectID
+        let name = project?.displayName(in: host.shell.projects) ?? overview.projectID
         let rootPath = project?.rootPath ?? ""
         let effectiveBrowser = narrowedBrowserAccess(host: hostBrowser, project: overview.browserOverride)
 

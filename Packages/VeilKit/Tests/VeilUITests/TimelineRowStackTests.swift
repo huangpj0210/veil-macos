@@ -45,6 +45,19 @@ import VeilProtocol
         return TimelinePresentation(items, turns: turns, activeTurnID: finished ? nil : turn.id)
     }
 
+    @Test func foldedResultsIncludeOnlyActivityInTurnOrder() throws {
+        let view = timeline(finished: true, earlierTurns: 2)
+        let fold = try #require(view.turnFoldsByAnchor.values.first { $0.turnID == "turn" })
+        let rows = try #require(view.foldedActivityRows[fold.anchorRowID])
+        #expect(rows.allSatisfy { $0.isActivity && fold.hiddenRowIDs.contains($0.id) })
+        let commands = rows.flatMap { row -> [String] in
+            guard case let .activity(group) = row.unobservedValue else { return [] }
+            return group.items.map(\.id)
+        }
+        #expect(commands == (0..<16).map { "tool-\($0)" } + ["trailing"])
+        #expect(timeline(finished: false).foldedActivityRows.isEmpty)
+    }
+
     // A layout can report the right document height while leaving the entire
     // history blank. Check that the first prompt really has a mounted view.
     private struct PromptMarker: NSViewRepresentable {

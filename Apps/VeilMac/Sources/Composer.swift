@@ -24,6 +24,7 @@ private struct ModelButtonBounds: PreferenceKey {
 struct ComposerCard<Accessory: View>: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
+    @Environment(\.isEnabled) private var isEnabled
     @Environment(\.isSecondarySplitPane) private var isSecondarySplitPane
     @Binding var draft: String
     @Binding var attachments: [ComposerAttachment]
@@ -59,6 +60,7 @@ struct ComposerCard<Accessory: View>: View {
     let running: Bool
     var canStop: Bool? = nil
     let enabled: Bool
+    var submissionEnabled: Bool = true
     @Binding var delivery: VPDelivery
     let focusRequest: Int
     let changeMode: (VPRuntimeMode) -> Void
@@ -66,6 +68,13 @@ struct ComposerCard<Accessory: View>: View {
     let send: () -> Void
     var sendBackground: (() -> Void)? = nil
     let stop: () -> Void
+    /// Creation-context member assignee & `@member` picker support (MAC-16).
+    var selectedMember: VPTeamMember? = nil
+    var assignMember: ((VPTeamMember) -> Void)? = nil
+    /// Optional pill label on the primary send button (e.g. "Dispatch" in task intent, MAC-18).
+    var sendLabel: String? = nil
+    /// When embedded, the launch container draws the focus ring around the editor and its controls.
+    var embeddedFocus: Binding<Bool>? = nil
     @ViewBuilder let accessory: Accessory
     @State private var emojiTarget = ComposerEmojiTarget()
     @State private var showingEmoji = false
@@ -96,7 +105,7 @@ struct ComposerCard<Accessory: View>: View {
     }
 
     private var canSend: Bool {
-        enabled && attachments.allSatisfy(\.isReady)
+        isEnabled && enabled && submissionEnabled && attachments.allSatisfy(\.isReady)
             && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !reviewComments.isEmpty || !browserPageRefs.isEmpty || !browserAnnotations.isEmpty)
     }
 
@@ -285,7 +294,9 @@ struct ComposerCard<Accessory: View>: View {
             // Clicking the empty margins focuses the editor, without taking
             // clicks or text selection away from the controls above it.
             Group {
-                if chat == nil {
+                if embeddedFocus != nil {
+                    Color.clear.contentShape(Rectangle())
+                } else if chat == nil {
                     ComposerSurface(focused: editorFocused)
                 } else {
                     ChatComposerSurface(focused: editorFocused)
@@ -311,21 +322,27 @@ struct ComposerCard<Accessory: View>: View {
         }
         .veilQuickLookPreview($quickLookURL)
         .onAppear { consumeQueuedDropsIfNeeded() }
+        .onChange(of: editorFocused) { embeddedFocus?.wrappedValue = editorFocused }
         .onChange(of: host.droppedURLsByThread[fileThreadID ?? ""]) { consumeQueuedDropsIfNeeded() }
         // Keep one panel alive when ViewThatFits moves the button to another row.
         .backgroundPreferenceValue(ModelButtonBounds.self) { bounds in
             GeometryReader { geometry in
                 if let bounds {
                     let button = geometry[bounds]
-                    FloatingPanel(presentation: picker, size: ModelPickerPanel.size, placement: .centeredAbove(minHeight: ModelPickerPanel.minHeight)) {
+                    let anchor = inThread ? button : CGRect(origin: .zero, size: geometry.size)
+                    FloatingPanel(presentation: picker, size: ModelPickerPanel.size(inThread: inThread),
+                                  placement: inThread ? .centeredAbove(minHeight: ModelPickerPanel.minHeight)
+                                                      : .outsideComposer(minHeight: ModelPickerPanel.minHeight)) {
                         ModelPickerPanel(selection: selection, mode: mode, inThread: inThread, change: changeSelection, changeMode: changeMode,
                                          delivery: showsDelivery ? $delivery : nil,
+                                         selectedMemberID: selectedMember?.id,
+                                         chooseMember: assignMember,
                                          close: { picker.dismiss(returningFocus: $0) })
                             .environment(host)
                             .environment(window)
                     }
-                    .frame(width: button.width, height: button.height)
-                    .position(x: button.midX, y: button.midY)
+                    .frame(width: anchor.width, height: anchor.height)
+                    .position(x: anchor.midX, y: anchor.midY)
                 }
             }
         }
@@ -363,7 +380,7 @@ struct ComposerCard<Accessory: View>: View {
 
     private var editor: some View {
         ComposerTextView(text: $draft, height: $height, focused: $editorFocused, isComposing: $isComposing,
-                         minimumHeight: chat == nil ? ComposerTextView.minHeight : 36, enabled: inThread || enabled,
+                         minimumHeight: chat == nil ? ComposerTextView.minHeight : 36, enabled: isEnabled && (inThread || enabled),
                          emojiTarget: emojiTarget, focusRequest: isSecondarySplitPane ? 0 : focusRequest, clickAcceptNonce: clickAcceptNonce, submit: { if canSend { send() } },
                          submitBackground: sendBackground.map { bg in { if canSend { bg() } } },
                          pasteFiles: { urls in add(urls) },
@@ -390,7 +407,7 @@ struct ComposerCard<Accessory: View>: View {
     }
 
     private var modelButton: some View {
-        ModelPickerButton(provider: provider, selection: selection, presentation: picker, multipleAccounts: multipleAccounts)
+        ModelPickerButton(provider: provider, selection: selection, presentation: picker, multipleAccounts: multipleAccounts, selectedMember: selectedMember)
             .disabled(inThread && host.connection != .connected)
             .anchorPreference(key: ModelButtonBounds.self, value: .bounds) { $0 }
     }
@@ -453,26 +470,43 @@ struct ComposerCard<Accessory: View>: View {
 
     private var showsStop: Bool { canStop ?? running }
     private var isStopButton: Bool { showsStop && !canSend && attachments.isEmpty && draft.isEmpty }
+    private var customSendLabel: String? {
+        guard let sendLabel, !sendLabel.isEmpty else { return nil }
+        return sendLabel
+    }
 
     @ViewBuilder private var sendButton: some View {
         Button(action: isStopButton ? stop : send) {
-            Image(systemName: isStopButton ? "stop.fill" : "arrow.up")
-                .font(.system(size: isStopButton ? 10 : 13, weight: .bold))
-                .foregroundStyle(isStopButton ? VeilTheme.background : (chat != nil && !canSend ? VeilTheme.chatInk : .white))
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: chat == nil ? 28 : 32, height: chat == nil ? 28 : 32)
-                .background(
-                    isStopButton
-                        ? VeilTheme.primaryText
-                        : (chat == nil ? (canSend ? VeilTheme.accent : VeilTheme.tertiaryText) : (canSend ? VeilTheme.chatSent : VeilTheme.surface)),
-                    in: Circle()
-                )
+            if !isStopButton, let customSendLabel {
+                HStack(spacing: 5) {
+                    Text(verbatim: customSendLabel)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(canSend ? VeilTheme.accent : VeilTheme.tertiaryText, in: Capsule())
+            } else {
+                Image(systemName: isStopButton ? "stop.fill" : "arrow.up")
+                    .font(.system(size: isStopButton ? 10 : 13, weight: .bold))
+                    .foregroundStyle(isStopButton ? VeilTheme.background : (chat != nil && !canSend ? VeilTheme.chatInk : .white))
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: chat == nil ? 28 : 32, height: chat == nil ? 28 : 32)
+                    .background(
+                        isStopButton
+                            ? VeilTheme.primaryText
+                            : (chat == nil ? (canSend ? VeilTheme.accent : VeilTheme.tertiaryText) : (canSend ? VeilTheme.chatSent : VeilTheme.surface)),
+                        in: Circle()
+                    )
+            }
         }
         .buttonStyle(.plain)
         .disabled(!isStopButton && !canSend)
         .keyboardShortcut(isStopButton ? KeyboardShortcut(".", modifiers: .command) : nil)
-        .accessibilityLabel(isStopButton ? Text("composer.stop") : Text("composer.send"))
-        .help(isStopButton ? Text("composer.stop.help") : Text("composer.send.help"))
+        .accessibilityLabel(isStopButton ? Text("composer.stop") : (customSendLabel.map { Text(verbatim: $0) } ?? Text("composer.send")))
+        .help(isStopButton ? Text("composer.stop.help") : (customSendLabel.map { Text(verbatim: "\($0) (↩)") } ?? Text("composer.send.help")))
         .background {
             if showsStop && !isStopButton {
                 Button("composer.stop", action: stop)
@@ -571,7 +605,8 @@ struct ComposerCard<Accessory: View>: View {
         completion.projectSkills = []
         completion.addedSkills = []
         completion.commands = []
-        completion.members = (chat?.members ?? []).filter {
+        let memberPool = chat?.members ?? (assignMember == nil ? [] : host.team.members.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        completion.members = memberPool.filter {
             lowered.isEmpty || $0.name.lowercased().contains(lowered) || $0.duty.lowercased().contains(lowered)
         }.prefix(8).map(CompletionItem.member)
         completion.roles = roles.filter {
@@ -649,9 +684,10 @@ struct ComposerCard<Accessory: View>: View {
     private func acceptReplacementText() -> String {
         guard completion.isOpen, !completion.items.isEmpty else { return "" }
         let item = completion.items[completion.selection]
-        // A member is named in the text itself, as `@Name`: the host reads the
-        // name from the message when the turn is routed (MA-50).
-        if case let .member(member) = item { return "@\(member.name) " }
+        // In creation inputs, picking a member via `@` assigns the executor without keeping `@Name` in text (MAC-16).
+        if case let .member(member) = item {
+            return assignMember != nil ? "" : "@\(member.name) "
+        }
         guard case let .command(name, _, _, appendSpace, _) = item else { return "" }
         if completion.trigger == .dollar {
             return "$\(name) "
@@ -676,8 +712,8 @@ struct ComposerCard<Accessory: View>: View {
             roleID = role.id
             route = nil
             delivery = .queue
-        case .member:
-            break
+        case let .member(member):
+            assignMember?(member)
         case let .model(row):
             roleID = ""
             route = ModelCatalog.choose(row.model, of: row.provider, from: selection)
@@ -896,5 +932,49 @@ private struct ChatEmojiPicker: View {
         .buttonStyle(HoverHighlightStyle(cornerRadius: 7))
         .fixedSize()
         .padding(10)
+    }
+}
+
+/// Shared by task launchers. Home embeds the field in the composer's focus ring.
+struct ComposerCriteriaField: View {
+    @Binding var text: String
+    @Binding var expanded: Bool
+    let focus: FocusState<Bool>.Binding
+    let embedded: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("launch.criteria.label")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(VeilTheme.secondaryText)
+                Spacer()
+                Button {
+                    text = ""
+                    expanded = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(VeilTheme.tertiaryText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(text.isEmpty ? "action.close" : "launch.criteria.clear"))
+                .help(Text(text.isEmpty ? "action.close" : "launch.criteria.clear"))
+            }
+            TextField("launch.criteria.placeholder", text: $text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .lineLimit(1...4)
+                .focused(focus)
+                .onAppear { if expanded { focus.wrappedValue = true } }
+                .accessibilityLabel(Text("task.section.criteria"))
+        }
+        .padding(.horizontal, embedded ? 16 : 12)
+        .padding(.vertical, embedded ? 12 : 8)
+        .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: embedded ? 0 : 10, style: .continuous))
+        .overlay {
+            if !embedded { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VeilTheme.border) }
+        }
+        .padding(.horizontal, embedded ? 2 : 0)
     }
 }

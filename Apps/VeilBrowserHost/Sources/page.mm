@@ -648,7 +648,16 @@ void Page::CheckLayerFallback(uint64_t generation) {
 }
 
 void Page::OnContextChanged(uint32_t context_id) {
-  if (!presenting_ || context_id == 0) return;
+  if (!presenting_) return;
+  if (context_id == 0) {
+    // A navigation can briefly detach Chromium's layer. The first valid
+    // context cancelled the startup timeout, so arm a new one on loss.
+    const auto generation = ++present_generation_;
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Page::CheckLayerFallback,
+                                            CefRefPtr<Page>(this), generation),
+                       250);
+    return;
+  }
   ++present_generation_;
   double eff = window_host_ ? window_host_->effective_scale() : options_.scale;
   if (eff <= 0) eff = 1.0;

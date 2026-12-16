@@ -95,11 +95,13 @@ extension ThreadPageContent {
     func chatPresentation(for row: TimelinePresentation.Row, prompts: [String: String], grouping: ChatGrouping) -> ChatPresentation? {
         guard let chat else { return nil }
         switch row.unobservedValue {
-        case .user: return ChatPresentation(grouping: grouping)
+        case .user: return ChatPresentation(grouping: grouping, chatID: chat.chatID)
         case .assistant:
-            let author = chat.author(memberID: store.turns[row.turnID]?.memberID ?? "")
+            let memberID = store.turns[row.turnID]?.memberID ?? ""
+            let author = chat.author(memberID: memberID)
             let prompt = store.timeline.terminalAssistantItemIDs.contains(row.id) ? prompts[row.turnID] : nil
-            return ChatPresentation(author: author, prompt: prompt, group: chat.isGroup, grouping: grouping)
+            return ChatPresentation(author: author, prompt: prompt, group: chat.isGroup, grouping: grouping,
+                                    chatID: chat.chatID, authorMemberID: memberID.isEmpty ? nil : memberID)
         default: return nil
         }
     }
@@ -122,6 +124,10 @@ struct ReturnedTask: Equatable {
         case proposal
         /// The chat's rules were paused because nobody was reading.
         case rulesPaused
+        /// A task was created from this chat (MA-90).
+        case taskCreated
+        /// A chat-sourced task delivered a result (MA-91).
+        case taskDelivered
     }
 
     var kind: Kind
@@ -129,6 +135,8 @@ struct ReturnedTask: Equatable {
     /// The member the task came back to, the one asked, or the one who wrote.
     var member: String
     var memberID = ""
+    var taskID = ""
+    var deliveryID = ""
     var memoryRevision: Int64?
     var atMs: Int64 = 0
     var rulePrompt = ""
@@ -153,6 +161,19 @@ extension ThreadPageContent {
                                 atMs: item.createdAtMs, rulePrompt: item.text, text: event?.name ?? host.schedules.tasksByID[source]?.name ?? "")
         }
         guard case let .notice(item) = candidate else { return nil }
+        if item.notice.code == ["task", "created"].joined(separator: ".") {
+            return ReturnedTask(kind: .taskCreated, threadID: item.notice.args["thread"] ?? "",
+                                member: item.notice.args["member"] ?? "",
+                                taskID: item.notice.args["task"] ?? "",
+                                atMs: item.createdAtMs, text: item.notice.args["title"] ?? "")
+        }
+        if item.notice.code == ["task", "delivered"].joined(separator: ".") {
+            return ReturnedTask(kind: .taskDelivered, threadID: item.notice.args["thread"] ?? "",
+                                member: item.notice.args["member"] ?? "",
+                                taskID: item.notice.args["task"] ?? "",
+                                deliveryID: item.notice.args["delivery"] ?? "",
+                                atMs: item.createdAtMs, text: item.notice.args["title"] ?? "")
+        }
         switch item.notice.code {
         case "rule.proposed":
             return ReturnedTask(kind: .proposal, threadID: "", member: item.notice.args["member_name"] ?? "",
@@ -182,6 +203,20 @@ extension ThreadPageContent {
     @ViewBuilder
     func chatLinkRow(_ task: ReturnedTask, open: ((String) -> Void)?) -> some View {
         switch task.kind {
+        case .taskCreated:
+            ChatTimelineTaskCard(taskID: task.taskID, threadID: task.threadID, fallbackTitle: task.text, openSplit: open)
+        case .taskDelivered:
+            ChatTaskDeliveredRow(taskID: task.taskID, threadID: task.threadID, memberName: task.member,
+                                 fallbackTitle: task.text, atMs: task.atMs, openSplit: open)
+        case .returned:
+            // MA-92: A delegated subtask's return renders as the same live TaskCardView, never a duplicate card.
+            let boundTaskID = host.shell.task(forThread: task.threadID)?.id ?? host.shell.threads[task.threadID]?.taskID ?? ""
+            if !boundTaskID.isEmpty {
+                ChatTimelineTaskCard(taskID: boundTaskID, threadID: task.threadID,
+                                     fallbackTitle: host.shell.threads[task.threadID]?.title ?? "", openSplit: open)
+            } else {
+                ChatLinkRow(task: task, memoryScope: chat?.memoryScope ?? "", open: open)
+            }
         case .exchange, .answered:
             ChatExchangeRow(task: task, open: open)
         case .proposal:
@@ -340,14 +375,14 @@ struct ChatLinkRow: View {
         case .exchange, .answered: "team.exchange.asked \(task.member) \(title)"
         case .note: noteState == .undone || verifiedUndo ? "team.memory.undone_line \(task.member)" : "team.memory.written \(task.member) \(task.text)"
         case .ruleFired: task.text.isEmpty ? "team.rule.fired_unnamed \(task.member)" : "team.rule.fired \(task.text) \(task.member)"
-        case .proposal, .rulesPaused: "team.rule.fired_unnamed \(task.member)"
+        case .proposal, .rulesPaused, .taskCreated, .taskDelivered: "team.rule.fired_unnamed \(task.member)"
         }
         let symbol = switch task.kind {
         case .returned: "arrow.uturn.left"
         case .failed: "exclamationmark.triangle"
         case .exchange, .answered: "questionmark.bubble"
         case .note: "note.text"
-        case .ruleFired, .proposal, .rulesPaused: "clock.arrow.circlepath"
+        case .ruleFired, .proposal, .rulesPaused, .taskCreated, .taskDelivered: "clock.arrow.circlepath"
         }
         let warning = task.kind == .failed || failing
         return VStack(alignment: .center, spacing: 6) {

@@ -202,6 +202,12 @@ message ThreadSummary {
   uint64 reset_ordinal = 39;
   // The thread exists only to answer a member's question (MA-53); not a task.
   bool is_question = 40;
+  // Bound engineering task ID, if this thread is the main thread of a task.
+  string task_id = 41;
+  // True once the user explicitly renamed the thread (blocks auto-title overwrite).
+  bool user_renamed = 42;
+  // Bounded first user prompt text for hover tooltips (THR-17).
+  string initial_prompt = 43;
 }
 
 message WorkspaceOverlap {

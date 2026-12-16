@@ -1,18 +1,36 @@
 import Foundation
 import GRDB
 
+/// Thrown when an existing host database uses a different format version (HOST-08).
+/// Opening stops immediately without modifying any files on disk.
+public struct DatabaseFormatError: Error, Sendable, Equatable {
+    public let path: String
+    public let found: Int32
+    public let expected: Int32
+
+    public init(path: String, found: Int32, expected: Int32) {
+        self.path = path
+        self.found = found
+        self.expected = expected
+    }
+}
+
 /// SQLite persistence (WAL, single writer aligned with the command processor).
 /// Projection rows are written from the committed events themselves, so there
 /// is exactly one implementation of "how a change updates the projections".
 public final class EngineStore: Sendable {
+    /// Data format version stamped into `PRAGMA user_version` (doc 06 §6.6, HOST-08).
+    public static let formatVersion: Int32 = 2
+
     let pool: DatabasePool
 
-    /// The host database. Host services that keep their own tables (tasks,
+    /// The host database. Host services that keep their own tables (work items,
     /// shares, schedules, the team) migrate them here under their own
     /// migration identifiers, so all host state is one file with one writer.
     public var database: DatabasePool { pool }
 
     public init(path: String) throws {
+        try Self.verifyFormatCompatibility(at: path)
         var configuration = Configuration()
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA synchronous = NORMAL")
@@ -21,6 +39,58 @@ public final class EngineStore: Sendable {
         try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         pool = try DatabasePool(path: path, configuration: configuration)
         try Self.migrator.migrate(pool)
+        try pool.write { db in
+            let current = try Int32.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            if current == 0 {
+                try db.execute(sql: "PRAGMA user_version = \(Self.formatVersion)")
+            }
+        }
+    }
+
+    /// Inspects an existing database file without modifying it (HOST-08).
+    public static func verifyFormatCompatibility(at path: String) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { return }
+        let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { return }
+        var roConfig = Configuration()
+        roConfig.readonly = true
+        let queue = try DatabaseQueue(path: path, configuration: roConfig)
+        let (found, tables) = try queue.read { db -> (Int32, Int) in
+            let version = try Int32.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+            let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'") ?? 0
+            return (version, count)
+        }
+        if tables > 0 && found != Self.formatVersion {
+            throw DatabaseFormatError(path: path, found: found, expected: Self.formatVersion)
+        }
+    }
+
+    /// Renames an incompatible database (and its WAL/SHM sidecars if present)
+    /// aside so a fresh database can be created without losing old data (HOST-08).
+    public static func archiveIncompatibleDatabase(at path: String, now: Date = Date()) throws -> String {
+        let fm = FileManager.default
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: now)
+        var candidate = "\(path).backup-\(stamp)"
+        var suffix = 1
+        while fm.fileExists(atPath: candidate) {
+            candidate = "\(path).backup-\(stamp)-\(suffix)"
+            suffix += 1
+        }
+        if fm.fileExists(atPath: path) {
+            try fm.moveItem(atPath: path, toPath: candidate)
+        }
+        for sidecar in ["-wal", "-shm"] {
+            let src = path + sidecar
+            if fm.fileExists(atPath: src) {
+                try? fm.moveItem(atPath: src, toPath: candidate + sidecar)
+            }
+        }
+        return candidate
     }
 
     static let childCandidate = "json_type(CAST(data AS TEXT), '$.toolCall.subagent') = 'object'"
@@ -95,8 +165,46 @@ public final class EngineStore: Sendable {
                 CREATE INDEX request_delivery_owned ON request(thread_id, \(Self.receiptTime) DESC, id DESC)
                     WHERE \(Self.receiptPredicate) AND present_thread_id <> thread_id;
                 CREATE TABLE audit_entry (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
+                CREATE TABLE task (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    thread_id TEXT,
+                    parent_task_id TEXT,
+                    stage TEXT NOT NULL,
+                    archived INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX task_stage_updated ON task(stage, archived, updated_at);
+                CREATE INDEX task_thread ON task(thread_id);
+                CREATE INDEX task_project_updated ON task(project_id, updated_at);
+                CREATE INDEX task_parent ON task(parent_task_id);
+                CREATE TABLE task_round (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    number INTEGER NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX task_round_task ON task_round(task_id, number);
+                CREATE TABLE task_delivery (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    round_number INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX task_delivery_task ON task_delivery(task_id, created_at);
+                CREATE TABLE task_review (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    delivery_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE INDEX task_review_task ON task_review(task_id, created_at);
                 """)
             try installThreadSearch(in: db)
+            try db.execute(sql: "PRAGMA user_version = \(Self.formatVersion)")
         }
         return migrator
     }
@@ -261,6 +369,24 @@ public final class EngineStore: Sendable {
                            arguments: [record.id.rawValue, record.threadID?.rawValue, record.status.rawValue, try encode(record)])
         case .mobileControl:
             break
+        case let .task(record):
+            try db.execute(sql: """
+                INSERT OR REPLACE INTO task (id, project_id, thread_id, parent_task_id, stage, archived, updated_at, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, arguments: [record.id.rawValue, record.projectID?.rawValue, record.threadID?.rawValue,
+                                 record.parentTaskID?.rawValue, record.stage.rawValue, record.archived ? 1 : 0,
+                                 record.updatedAt.timeIntervalSince1970, try encode(record)])
+        case let .taskRound(record):
+            try db.execute(sql: "INSERT OR REPLACE INTO task_round (id, task_id, number, data) VALUES (?, ?, ?, ?)",
+                           arguments: [record.id.rawValue, record.taskID.rawValue, record.number, try encode(record)])
+        case let .taskDelivery(record):
+            try db.execute(sql: "INSERT OR REPLACE INTO task_delivery (id, task_id, round_number, created_at, data) VALUES (?, ?, ?, ?, ?)",
+                           arguments: [record.id.rawValue, record.taskID.rawValue, record.roundNumber,
+                                       record.createdAt.timeIntervalSince1970, try encode(record)])
+        case let .taskReview(record):
+            try db.execute(sql: "INSERT OR REPLACE INTO task_review (id, task_id, delivery_id, created_at, data) VALUES (?, ?, ?, ?, ?)",
+                           arguments: [record.id.rawValue, record.taskID.rawValue, record.deliveryID.rawValue,
+                                       record.createdAt.timeIntervalSince1970, try encode(record)])
         }
     }
 
@@ -355,6 +481,10 @@ public final class EngineStore: Sendable {
                 let record = try Self.decode(RequestRecord.self, data)
                 state.requests[record.id] = record
             }
+            for data in try Data.fetchAll(db, sql: "SELECT data FROM task WHERE archived = 0 AND stage NOT IN ('done', 'cancelled')") {
+                let record = try Self.decode(TaskRecord.self, data)
+                state.tasks[record.id] = record
+            }
             let outbox = try Data.fetchAll(db, sql: "SELECT data FROM outbox ORDER BY rowid").map { try Self.decode(OutboxEntry.self, $0) }
             return Loaded(state: state, outbox: outbox)
         }
@@ -392,14 +522,22 @@ public final class EngineStore: Sendable {
 
     /// Loads cold records a command refers to before `decide` runs.
     func hydrate(_ state: inout EngineState, turns: [TurnID], requests: [RequestID],
-                 items: [ItemID] = [], threadTurnsFrom: [(threadID: ThreadID, fromTurnID: TurnID)] = []) throws {
+                 items: [ItemID] = [], tasks: [TaskID] = [], tasksByThread: [ThreadID] = [],
+                 threadTurnsFrom: [(threadID: ThreadID, fromTurnID: TurnID)] = []) throws {
         var missingTurns = Array(Set(turns.filter { state.turns[$0] == nil }))
         let missingRequests = Array(Set(requests.filter { state.requests[$0] == nil }))
         let missingItems = Array(Set(items.filter { state.items[$0] == nil }))
-        guard !missingTurns.isEmpty || !missingRequests.isEmpty || !missingItems.isEmpty || !threadTurnsFrom.isEmpty else { return }
+        let missingTasks = Array(Set(tasks.filter { state.tasks[$0] == nil }))
+        let missingTaskThreads = Array(Set(tasksByThread.filter { tid in
+            if let taskID = state.threads[tid]?.taskID { return state.tasks[taskID] == nil }
+            return false
+        }))
+        guard !missingTurns.isEmpty || !missingRequests.isEmpty || !missingItems.isEmpty
+                || !missingTasks.isEmpty || !missingTaskThreads.isEmpty || !threadTurnsFrom.isEmpty else { return }
         var loadedTurns: [TurnRecord] = []
         var loadedItems: [ItemRecord] = []
         var loadedRequests: [RequestRecord] = []
+        var loadedTasks: [TaskRecord] = []
         var rangeTurnIDs: [TurnID] = []
         try pool.read { db in
             if !threadTurnsFrom.isEmpty {
@@ -444,10 +582,19 @@ public final class EngineStore: Sendable {
                 loadedItems += try Data.fetchAll(db, sql: "SELECT data FROM item WHERE id IN (\(Self.placeholders(chunk.count)))",
                                                  arguments: StatementArguments(chunk.map(\.rawValue))).map { try Self.decode(ItemRecord.self, $0) }
             }
+            for chunk in missingTasks.chunked(500) {
+                loadedTasks += try Data.fetchAll(db, sql: "SELECT data FROM task WHERE id IN (\(Self.placeholders(chunk.count)))",
+                                                 arguments: StatementArguments(chunk.map(\.rawValue))).map { try Self.decode(TaskRecord.self, $0) }
+            }
+            for chunk in missingTaskThreads.chunked(500) {
+                loadedTasks += try Data.fetchAll(db, sql: "SELECT data FROM task WHERE thread_id IN (\(Self.placeholders(chunk.count)))",
+                                                 arguments: StatementArguments(chunk.map(\.rawValue))).map { try Self.decode(TaskRecord.self, $0) }
+            }
         }
         for turn in loadedTurns where state.turns[turn.id] == nil { state.turns[turn.id] = turn }
         for item in loadedItems where state.items[item.id] == nil { state.put(item: item) }
         for request in loadedRequests where state.requests[request.id] == nil { state.requests[request.id] = request }
+        for task in loadedTasks where state.tasks[task.id] == nil { state.tasks[task.id] = task }
     }
 
     static func placeholders(_ count: Int) -> String {

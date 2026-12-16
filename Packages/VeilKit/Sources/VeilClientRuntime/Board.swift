@@ -20,12 +20,49 @@ public struct BoardReceipts {
     }
 }
 
-/// The task board's columns (MA-02), from the host-derived status only (§5.11).
+/// The optional activity list never contributes to the task lane counts.
+public enum BoardActivity: Equatable, Sendable {
+    case all
+    /// Home's "All" covers every project and includes actionable chats.
+    case needsYou
+
+    public static func untrackedNeedsYou(in shell: ShellModel, projectID: String) -> Int {
+        shell.threads.values.count { thread in
+            (projectID.isEmpty || thread.projectID == projectID)
+                && thread.taskID.isEmpty && shell.tasksByThreadID[thread.id] == nil
+                && !TeamPlan.isChat(thread) && AttentionRules.needsYou(thread)
+        }
+    }
+
+    public func rows(in shell: ShellModel, projectID: String) -> [VPThreadSummary] {
+        var waiting: [(thread: VPThreadSummary, since: Int64)] = []
+        var working: [VPThreadSummary] = []
+        var idle: [VPThreadSummary] = []
+        for thread in shell.threads.values where thread.lifecycle == .active {
+            if self == .all {
+                guard !TeamPlan.isChat(thread), projectID.isEmpty || thread.projectID == projectID else { continue }
+            }
+            if AttentionRules.needsYou(thread) {
+                let since = AttentionRules.waitingSince(thread, task: shell.task(forThread: thread.id))
+                waiting.append((thread, since))
+            } else if self == .all {
+                if thread.status == .idle {
+                    idle.append(thread)
+                } else {
+                    working.append(thread)
+                }
+            }
+        }
+        waiting.sort { ($0.since, $0.thread.id) < ($1.since, $1.thread.id) }
+        working.sort { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
+        idle.sort { ($0.updatedAtMs, $0.id) > ($1.updatedAtMs, $1.id) }
+        return waiting.map(\.thread) + working + idle
+    }
+}
+
+/// Status buckets used for thread activity and paginated history.
 public enum BoardColumn: String, CaseIterable, Identifiable, Sendable {
     case needsYou, inProgress, idle, done
-
-    // Idle threads share the middle lane, but never its running count.
-    public static let lanes: [Self] = [.needsYou, .inProgress, .done]
 
     public var id: String { rawValue }
 
@@ -38,12 +75,8 @@ public enum BoardColumn: String, CaseIterable, Identifiable, Sendable {
         case .later, .archived: return nil
         default: break
         }
-        if thread.pendingRequests > 0 { return .needsYou }
-        switch thread.status {
-        case .idle: return .idle
-        case .waitingApproval, .waitingAnswer, .waitingGate, .failed, .limited, .cannotRun, .interrupted, .waitingHandback: return .needsYou
-        default: return .inProgress
-        }
+        if AttentionRules.needsYou(thread) { return .needsYou }
+        return thread.status == .idle ? .idle : .inProgress
     }
 
     /// The shell reports counts, not individual request owners. Only offer
@@ -95,6 +128,12 @@ public enum BoardColumn: String, CaseIterable, Identifiable, Sendable {
 }
 
 extension VPThreadSummary {
+    /// Tracking preserves a single ordinary, top-level work session.
+    public var canTrackAsTask: Bool {
+        lifecycle == .active && taskID.isEmpty && parentThreadID.isEmpty
+            && pipelineTemplate.isEmpty && !TeamPlan.isChat(self)
+    }
+
     /// How long the current or latest turn ran; nil before any turn started.
     public func turnDuration(now: Date) -> Duration? {
         guard turnStartedAtMs > 0 else { return nil }

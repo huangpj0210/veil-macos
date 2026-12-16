@@ -60,7 +60,7 @@ final class HostContext: Sendable {
     let mcp: HostMCPServer?
     let inboundMCP: InboundMCPService?
     let mcpBridgeExecutable: String?
-    let taskBoard: TaskBoard
+    let workBoard: WorkBoard
     let shareInbox: ShareInbox
     let mobiles: MobileDevices
     let power: HostPower
@@ -118,7 +118,7 @@ final class HostContext: Sendable {
          dataDirectory: String, observer: any ProcessObserver, library: AgentLibrary, manifest: [ManifestEntry] = ProviderManifest.builtIn,
          loginPollInterval: Duration = .seconds(3), loginTimeout: Duration = .seconds(600), browser: BrowserService? = nil, mcp: HostMCPServer? = nil,
          inboundMCP: InboundMCPService? = nil, mcpBridgeExecutable: String? = nil,
-         taskBoard: TaskBoard, shareInbox: ShareInbox, executionWindows: ExecutionWindowCoordinator,
+         workBoard: WorkBoard, shareInbox: ShareInbox, executionWindows: ExecutionWindowCoordinator,
          waitManager: WaitManager, secretService: OneShotSecretService, scheduledTasks: ScheduledTaskService, team: TeamService,
          eventRules: EventRuleWatcher, keepAwake: KeepAwakeController, mobiles: MobileDevices) {
         self.library = library
@@ -128,7 +128,7 @@ final class HostContext: Sendable {
         self.mcp = mcp
         self.inboundMCP = inboundMCP
         self.mcpBridgeExecutable = mcpBridgeExecutable
-        self.taskBoard = taskBoard
+        self.workBoard = workBoard
         self.shareInbox = shareInbox
         self.executionWindows = executionWindows
         self.waitManager = waitManager
@@ -607,13 +607,13 @@ public final class VeilHost: Sendable {
         }
 
         let ledger = ProcessLedger(store: store, bootID: bootID)
-        let taskBoard = try TaskBoard(database: store.database)
+        let workBoard = try WorkBoard(database: store.database)
         let shareInbox = try ShareInbox(database: store.database)
         let executionWindows = ExecutionWindowCoordinator(diskPath: configuration.dataDirectory)
         let wakeThread: @Sendable (ThreadID, String) async -> Void = { threadID, text in
             _ = try? await processor.submit(.sendMessage(threadID: threadID, message: MessageInput(text: text), delivery: .queue, route: nil), origin: .system)
         }
-        let waitManager = WaitManager(processor: processor, taskBoard: taskBoard, observer: ledger,
+        let waitManager = WaitManager(processor: processor, workBoard: workBoard, observer: ledger,
                                       armingWindow: configuration.waitArmingWindow,
                                       persistencePath: data.path(DataDirectory.waitJobs)) {
             threadID, text, commandID in
@@ -675,7 +675,7 @@ public final class VeilHost: Sendable {
         let mcpPortBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
         let mobiles = MobileDevices { MobileTools(environment: environment.current, observer: ledger) }
         var hostTools = HostToolDispatcher(
-            processor: processor, store: store, taskBoard: taskBoard, shareInbox: shareInbox,
+            processor: processor, store: store, workBoard: workBoard, shareInbox: shareInbox,
             waitManager: waitManager, executionWindows: executionWindows,
             secretService: secretService, scheduledTasks: scheduledTasks,
             environment: { threadID in
@@ -708,7 +708,7 @@ public final class VeilHost: Sendable {
                                   appVersion: configuration.appVersion, dataDirectory: configuration.dataDirectory, observer: ledger, library: library,
                                   manifest: activeManifest, loginPollInterval: configuration.loginPollInterval, loginTimeout: configuration.loginTimeout, browser: browser, mcp: mcp,
                                   inboundMCP: inboundMCP, mcpBridgeExecutable: bridgePath,
-                                  taskBoard: taskBoard, shareInbox: shareInbox, executionWindows: executionWindows,
+                                  workBoard: workBoard, shareInbox: shareInbox, executionWindows: executionWindows,
                                   waitManager: waitManager, secretService: secretService, scheduledTasks: scheduledTasks, team: team,
                                   eventRules: eventRules,
                                   keepAwake: keepAwake, mobiles: mobiles)
@@ -780,15 +780,11 @@ public final class VeilHost: Sendable {
                                                           _ = try? await processor.submit(.chat(.briefHeard(session: session, digest: digest)), origin: .system)
                                                       }),
                                                   summarize: { id, turn in await context.summarize(id, turn: turn) },
-                                                  verifyPipeline: { id, attempt in
-                                                      await context.verifyPipeline(id, attempt: attempt)
-                                                  },
-                                                  setupWorktree: { root, path, threadID in
-                                                      try await context.runTrustedSetup(root: root, path: path, threadID: threadID)
-                                                  },
-                                                  onTurnBaseline: { threadID, path in
-                                                      await liveStats.seedBaseline(threadID: threadID, workspacePath: path)
-                                                  },
+                                                  generateTitle: { tid, taskID, prompt in await context.generateImmediateTitle(threadID: tid, taskID: taskID, prompt: prompt) },
+                                                  taskDelivered: { taskID, delID in await context.handleTaskDelivered(taskID: taskID, deliveryID: delID) },
+                                                  verifyPipeline: { id, attempt in await context.verifyPipeline(id, attempt: attempt) },
+                                                  setupWorktree: { root, path, threadID in try await context.runTrustedSetup(root: root, path: path, threadID: threadID) },
+                                                  onTurnBaseline: { threadID, path in await liveStats.seedBaseline(threadID: threadID, workspacePath: path) },
                                                   resolveAttributedPaths: { threadID, turnID in
                                                       await liveStats.flushAttribution(threadID: threadID, turnID: turnID)
                                                       return await processor.read { state in

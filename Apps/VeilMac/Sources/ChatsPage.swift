@@ -42,75 +42,24 @@ struct ChatsPage: View {
     @State private var choosing = false
 
     private func openTask(_ threadID: String) {
-        guard let task = host.shell.threads[threadID], !task.parentThreadID.isEmpty else { return }
-        window.chatTasks[task.parentThreadID] = threadID
+        guard let thread = host.shell.threads[threadID] else { return }
+        if !thread.parentThreadID.isEmpty {
+            window.chatTasks[thread.parentThreadID] = threadID
+        } else if let task = host.shell.task(forThread: threadID), task.hasSource, !task.source.chatID.isEmpty {
+            window.chatTasks[task.source.chatID] = threadID
+        } else if let chatID = host.team.model.selectedChat(id: chatID)?.id {
+            window.chatTasks[chatID] = threadID
+        }
     }
 
     var body: some View {
         let chat = host.team.model.selectedChat(id: chatID)
-        let thread = chat.flatMap { host.shell.threads[$0.id] }
         VStack(spacing: 0) {
-            TopBar {
-                EmptyView()
-            } trailing: {
-                if let thread {
-                    Menu { ThreadActions(thread: thread) } label: {
-                        Image(systemName: "ellipsis").frame(width: 26, height: 26)
-                    }
-                    .menuStyle(.button)
-                    .menuIndicator(.hidden)
-                    .buttonStyle(HoverHighlightStyle())
-                    .fixedSize()
-                    .help(Text("topbar.actions"))
-                    .accessibilityLabel(Text("topbar.actions"))
-                    .accessibilityIdentifier("thread.actions")
-                }
-            }
-            .background(VeilTheme.chatSidebar)
-            GeometryReader { geometry in
-                let width = geometry.size.width
-                let taskID = chat.flatMap { TeamPlan.visibleTask(window.chatTasks[$0.id], chatID: $0.id, threads: host.shell.threads) }
-                let split = taskID != nil
-                let preferredListWidth = min(280, max(226, width * 0.226))
-                let panelVisible = chat.map { chat in
-                    window.chatPanels[chat.id] ?? defaultPanelVisible(chat, width: width)
-                } ?? false
-                let detailsWidth = !split && panelVisible && chat != nil ? min(360, max(300, width * 0.288)) : 0
-                // Keep the conversation readable when the inspector opens in a compact window.
-                let hideList = split ? width < 1050 : detailsWidth > 0 && width - detailsWidth - preferredListWidth < 365
-                let listWidth = hideList ? 0 : preferredListWidth
-                let available = width - listWidth - detailsWidth
-                let columns = WorkspaceColumns(width: split ? available / 2 : available, sidebar: nil, inspector: .hidden)
-                HStack(spacing: 0) {
-                    if listWidth > 0 {
-                        TeamSidebar(selectedChatID: chat?.id, startChat: { choosing = true }, showSheet: { sheet = $0 },
-                                    resetChat: { resetting = $0 }, deleteChat: { deletingChat = $0 })
-                            .frame(width: listWidth)
-                    }
-                    if let chat {
-                        if split, let taskID {
-                            HSplitView {
-                                conversation(chat, columns: columns, panelVisible: panelVisible)
-                                    .frame(minWidth: 365)
-                                TeamTaskPane(threadID: taskID, columns: columns, selectTask: openTask, close: { window.chatTasks[chat.id] = nil })
-                                    .frame(minWidth: 360, idealWidth: 490, maxWidth: 720)
-                            }
-                        } else {
-                            conversation(chat, columns: columns, panelVisible: panelVisible)
-                            if detailsWidth > 0 {
-                                TeamRightPanel(chat: chat, notes: notes, editMember: { memberEditor = .edit($0) },
-                                               showSettings: { sheet = .groupSettings(chat) },
-                                               editRule: { sheet = .rule(chat: chat, target: $0) }, openTask: openTask,
-                                               closePanel: { window.chatPanels[chat.id] = false })
-                                    .frame(width: detailsWidth)
-                                    .overlay(alignment: .leading) { Divider() }
-                            }
-                        }
-                    } else if host.team.members.isEmpty {
-                        EmptyMembers(startingChat: true) { window.go(.members) }
-                    } else {
-                        ChatWelcome(startDirect: { choosing = true }, startGroup: { sheet = .newGroup })
-                    }
+            if let chat {
+                workspace(chat)
+            } else {
+                TeamWelcomePage(title: "team.chats", symbol: NavigationSymbol.chats) {
+                    ChatWelcome(startDirect: { choosing = true }, startGroup: { sheet = .newGroup })
                 }
             }
         }
@@ -143,17 +92,81 @@ struct ChatsPage: View {
         }
     }
 
+    private func workspace(_ chat: VPTeamChat) -> some View {
+        let thread = host.shell.threads[chat.id]
+        return VStack(spacing: 0) {
+            TopBar {
+                EmptyView()
+            } trailing: {
+                if let thread {
+                    Menu { ThreadActions(thread: thread) } label: {
+                        Image(systemName: "ellipsis").frame(width: 26, height: 26)
+                    }
+                    .menuStyle(.button)
+                    .menuIndicator(.hidden)
+                    .buttonStyle(HoverHighlightStyle())
+                    .fixedSize()
+                    .help(Text("topbar.actions"))
+                    .accessibilityLabel(Text("topbar.actions"))
+                    .accessibilityIdentifier("thread.actions")
+                }
+            }
+            .background(VeilTheme.chatSidebar)
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                let taskID = TeamPlan.visibleTask(window.chatTasks[chat.id], chatID: chat.id, threads: host.shell.threads, tasks: host.shell.tasks)
+                let split = taskID != nil
+                let preferredListWidth = min(280, max(226, width * 0.226))
+                let panelVisible = window.chatPanels[chat.id] ?? defaultPanelVisible(chat, width: width)
+                let detailsWidth = !split && panelVisible ? min(360, max(300, width * 0.288)) : 0
+                // Keep the conversation readable when the inspector opens in a compact window.
+                let hideList = split ? width < 1050 : detailsWidth > 0 && width - detailsWidth - preferredListWidth < 365
+                let listWidth = hideList ? 0 : preferredListWidth
+                let available = width - listWidth - detailsWidth
+                let columns = WorkspaceColumns(width: split ? available / 2 : available, sidebar: nil, inspector: .hidden)
+                HStack(spacing: 0) {
+                    if listWidth > 0 {
+                        TeamSidebar(selectedChatID: chat.id, startChat: { choosing = true }, showSheet: { sheet = $0 },
+                                    resetChat: { resetting = $0 }, deleteChat: { deletingChat = $0 })
+                            .frame(width: listWidth)
+                    }
+                    if let taskID {
+                        HSplitView {
+                            conversation(chat, columns: columns, panelVisible: panelVisible)
+                                .frame(minWidth: 365)
+                            TeamTaskPane(threadID: taskID, columns: columns, selectTask: openTask, close: { window.chatTasks[chat.id] = nil })
+                                .frame(minWidth: 360, idealWidth: 490, maxWidth: 720)
+                        }
+                    } else {
+                        conversation(chat, columns: columns, panelVisible: panelVisible)
+                        if detailsWidth > 0 {
+                            TeamRightPanel(chat: chat, notes: notes, editMember: { memberEditor = .edit($0) },
+                                           showSettings: { sheet = .groupSettings(chat) },
+                                           editRule: { sheet = .rule(chat: chat, target: $0) }, openTask: openTask,
+                                           closePanel: { window.chatPanels[chat.id] = false })
+                                .frame(width: detailsWidth)
+                                .overlay(alignment: .leading) { Divider() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func defaultPanelVisible(_ chat: VPTeamChat, width: CGFloat) -> Bool {
         #if DEBUG
         if UserDefaults.standard.string(forKey: "VeilTeamTab") != nil { return true }
         #endif
-        return width >= 1050 && host.shell.threads.values.contains {
-            $0.parentThreadID == chat.id && !$0.isQuestion && TeamPlan.taskColumn(of: $0) != nil
-        }
+        return width >= 1050 && (
+            !host.shell.tasks(forChat: chat.id).isEmpty ||
+            host.shell.threads.values.contains {
+                $0.parentThreadID == chat.id && !$0.isQuestion && TeamPlan.taskColumn(of: $0) != nil
+            }
+        )
     }
 
     private func conversation(_ chat: VPTeamChat, columns: WorkspaceColumns, panelVisible: Bool) -> some View {
-        let taskID = TeamPlan.visibleTask(window.chatTasks[chat.id], chatID: chat.id, threads: host.shell.threads)
+        let taskID = TeamPlan.visibleTask(window.chatTasks[chat.id], chatID: chat.id, threads: host.shell.threads, tasks: host.shell.tasks)
         return VStack(spacing: 0) {
             ChatHeader(chat: chat, showsDetails: panelVisible && taskID == nil) {
                 if taskID != nil {
@@ -181,78 +194,6 @@ extension WindowModel {
         } else if let result = await host.openDirectChat(memberID: member.id) {
             go(.chats(chatID: result.threadID))
         }
-    }
-}
-
-private struct ChatWelcome: View {
-    @Environment(HostStore.self) private var host
-    let startDirect: () -> Void
-    let startGroup: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            let members = Array(host.team.members.prefix(3))
-            HStack(spacing: -8) {
-                ForEach(members, id: \.id) { member in
-                    let featured = members.count == 3 && member.id == members[1].id
-                    MemberAvatarView(member.author, size: featured || members.count == 1 ? 68 : 56)
-                        .padding(4)
-                        .background(VeilTheme.background, in: Circle())
-                        .offset(y: featured ? -7 : 0)
-                        .zIndex(featured ? 1 : 0)
-                }
-            }
-            .accessibilityHidden(true)
-            .padding(.bottom, 18)
-
-            Text("team.chats.start")
-                .font(.system(size: 26, weight: .semibold))
-                .foregroundStyle(VeilTheme.primaryText)
-            Text("team.chats.pick")
-                .font(.system(size: 14))
-                .foregroundStyle(VeilTheme.chatInk)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.top, 9)
-                .padding(.bottom, 26)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) { actions }
-                VStack(spacing: 10) { actions }
-            }
-        }
-        .frame(maxWidth: 430)
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder private var actions: some View {
-        Button(action: startDirect) {
-            Label("team.section.direct", systemImage: "bubble.left.fill")
-        }
-        .buttonStyle(ChatActionStyle(primary: true))
-        Button(action: startGroup) {
-            Label("team.action.new_group", systemImage: "person.2.fill")
-        }
-        .buttonStyle(ChatActionStyle(primary: false))
-    }
-}
-
-private struct ChatActionStyle: ButtonStyle {
-    let primary: Bool
-    @State private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 14, weight: .medium))
-            .padding(.horizontal, 18)
-            .frame(minWidth: 132, minHeight: 42)
-            .foregroundStyle(primary ? Color.white : VeilTheme.primaryText)
-            .background(primary ? VeilTheme.chatSent : VeilTheme.chatReceived,
-                        in: RoundedRectangle(cornerRadius: 11))
-            .brightness(configuration.isPressed ? -0.08 : hovered ? 0.06 : 0)
-            .contentShape(Rectangle())
-            .onHover { hovered = $0 }
     }
 }
 

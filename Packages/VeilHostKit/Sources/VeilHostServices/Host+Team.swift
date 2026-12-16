@@ -66,6 +66,8 @@ struct TeamRoutes: Sendable {
         // The member's rules go with it: a rule is always someone's turn.
         let removedTasks = try await team.delete(request, receipt: receipt)
         await scheduledTasks.notifyRemoved(removedTasks)
+        // MA-68: todo tasks assigned to a deleted member become unassigned.
+        _ = try? await processor.submit(.task(.clearDeletedMember(memberID: request.memberID)), origin: .system)
         return VPEmpty()
     }
 

@@ -291,9 +291,8 @@ private struct AddAccountSelection: Identifiable {
     let driver: String?
 }
 
-/// One agent's card (requirements §5.4): the same size for every agent, a
-/// single primary button, and the facts its state calls for. Long output,
-/// details and diagnostics open in sheets so the card never grows.
+/// First-run setup keeps a single primary action and only the details relevant
+/// to the current provider state. Long output and diagnostics open in sheets.
 struct AgentCard: View {
     @Environment(HostStore.self) private var host
     @Environment(WindowModel.self) private var window
@@ -305,8 +304,6 @@ struct AgentCard: View {
     @State private var plan: VPSetupPlan?
     @State private var sheet: AgentSheet?
     @State private var confirmDelete = false
-
-    static let height: CGFloat = 178
 
     private var next: SetupNextStep? { SetupNextStep.of(provider, running: setup.isRunning) }
     private var name: String { VeilLabels.instance(provider) }
@@ -323,12 +320,13 @@ struct AgentCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            details.padding(.top, 12)
-            Spacer(minLength: 6)
-            footer
+            details.padding(.top, 9)
+            if installed || showsOutput || showsDiagnostics || setup.setupStage != nil || browserLink != nil {
+                footer.padding(.top, 9)
+            }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .topLeading)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(VeilTheme.surface, in: RoundedRectangle(cornerRadius: VeilTheme.Metrics.cardRadius, style: .continuous))
         .sheet(item: Binding(get: { plan.map(PlanBox.init) }, set: { plan = $0?.plan })) { box in
             AccountLoginSheet(provider: provider, target: "", plan: box.plan)
