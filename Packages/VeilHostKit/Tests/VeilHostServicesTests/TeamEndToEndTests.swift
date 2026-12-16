@@ -421,7 +421,9 @@ final class TeamRecordingSession: ProviderSession, @unchecked Sendable {
         let calls = model.order.compactMap { model.items[$0] }.filter { $0.toolCall.tool == "veil_member_ask" }
         #expect(calls.map(\.status) == [.completed, .completed, .completed, .failed])
         #expect(calls.last?.toolCall.resultSummary.contains("too_many_questions") == true)
-        #expect(model.order.compactMap { model.items[$0]?.notice }.filter { $0.code == "member.exchange" }.count == 3)
+        let notices = model.order.compactMap { model.items[$0]?.notice }
+        let exchanges = notices.filter { $0.code == "member.exchange" }
+        #expect(exchanges.count == 3)
     }
 
     /// MA-54. A member writes to its notes: the chat shows the write, the next
