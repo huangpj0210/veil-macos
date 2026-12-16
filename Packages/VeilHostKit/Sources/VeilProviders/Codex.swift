@@ -743,8 +743,10 @@ final class CodexSession: ProviderSession {
                     state.retryID = id
                     return id
                 }
-                emit(.itemUpdated(AgentItem(nativeID: retryItemID, kind: .toolCall, status: .inProgress,
-                                            toolCall: ToolCallDetails(tool: "retry", resultSummary: message))), turn: turn)
+                let retry = DomainError.upstreamRetry(detail: message, attempt: params["attempt"]?.int,
+                                                      maximum: params["maxRetries"]?.int,
+                                                      delayMs: params["retryAfterMs"]?.int ?? params["error"]?["retryAfterMs"]?.int)
+                emit(.itemUpdated(AgentItem(nativeID: retryItemID, kind: .error, status: .inProgress, error: retry)), turn: turn)
             } else if let message, !message.isEmpty {
                 state.withLock { $0.cachedErrorMessage = message }
             }
@@ -784,7 +786,7 @@ final class CodexSession: ProviderSession {
             defer { state.retryID = nil }
             return state.retryID
         }) else { return }
-        emit(.itemCompleted(AgentItem(nativeID: retryItemID, kind: .toolCall, status: .completed)), turn: turn)
+        emit(.itemCompleted(AgentItem(nativeID: retryItemID, kind: .error, status: .completed, error: .upstreamRetry())), turn: turn)
     }
 
     private func appendReasoningDelta(key: String, index: Int64, raw: String, turn: String?) {

@@ -355,6 +355,14 @@ struct SidebarList: View {
                 window.beginNewThread(projectID: nil)
             }
             .accessibilityIdentifier("sidebar.newThread")
+            Button { window.showingHistoryImport = true } label: {
+                SessionImportIcon(size: 21).frame(width: 28, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(HoverHighlightStyle())
+            .help(Text("history.import.menu"))
+            .accessibilityLabel(Text("history.import.menu"))
+            .disabled(!host.isConnected)
+            .accessibilityIdentifier("sidebar.importHistory")
             Menu {
                 Picker(selection: $filterRaw) {
                     Text("sidebar.filter.all").tag(SidebarFilter.all.rawValue)

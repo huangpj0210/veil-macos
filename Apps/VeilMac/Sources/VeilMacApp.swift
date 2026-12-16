@@ -92,6 +92,9 @@ struct VeilMacApp: App {
                 // MAC-01: another main window; the same thread may be open in two.
                 Button("menu.new_window") { host.openMainWindow?() }
                     .keyboardShortcut(MacShortcut.value("new_window", encoded: shortcutOverrides))
+                Divider()
+                Button("history.import.menu") { WindowRegistry.preferredOwner?.showingHistoryImport = true }
+                    .disabled(!host.isConnected)
             }
             CommandGroup(after: .textEditing) {
                 Button("quick.title") { QuickEntry.shared.toggle() }

@@ -54,6 +54,8 @@ final class FakeCodexServer: Sendable {
         case "turn/start":
             send(["id": id, "result": ["turn": ["id": "tu-1", "status": "inProgress", "items": []]]])
             notify("turn/started", ["threadId": "th-1", "turn": ["id": "tu-1", "status": "inProgress", "items": []]])
+            notify("error", ["threadId": "th-1", "turnId": "tu-1", "willRetry": true,
+                             "error": ["message": "request timed out", "retryAfterMs": 5000]])
             notify("item/started", ["threadId": "th-1", "turnId": "tu-1", "startedAtMs": 1, "item": ["id": "m1", "type": "agentMessage", "text": ""]])
             notify("item/agentMessage/delta", ["threadId": "th-1", "turnId": "tu-1", "itemId": "m1", "delta": "Running "])
             notify("item/agentMessage/delta", ["threadId": "th-1", "turnId": "tu-1", "itemId": "m1", "delta": "tests"])
@@ -116,6 +118,17 @@ final class FakeCodexServer: Sendable {
             if case .turnCompleted = event.event { break }
         }
         let kinds = collected.map(\.event)
+        let retries = kinds.compactMap { event -> AgentItem? in
+            if case let .itemUpdated(item) = event, item.error?.code == "provider.upstream_retrying" { return item }
+            return nil
+        }
+        let retry = try #require(retries.first)
+        #expect(retry.kind == .error && retry.status == .inProgress)
+        #expect(retry.error?.args["retryAtMs"] != nil)
+        #expect(kinds.contains { event in
+            guard case let .itemCompleted(item) = event else { return false }
+            return item.nativeID == retry.nativeID && item.kind == .error && item.status == .completed
+        })
         #expect(kinds.filter { $0 == .decisionConfirmed(RequestID("req_1")) }.count == 1)
         #expect(kinds.contains(.textDelta(nativeItemID: "m1", kind: .assistantMessage, text: "Running ")))
         // The completed message repeats streamed text, so it is not re-sent.

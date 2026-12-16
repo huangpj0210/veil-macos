@@ -786,13 +786,8 @@ final class ACPSession: ProviderSession {
     /// prompt is silent; without an item the turn looks stuck for minutes.
     /// The error carries only codes and arguments; wording is the client's.
     private func retrying(_ update: JSONValue, turn: String?) {
-        let attempt = update["attempt"]?.int ?? 0
-        let maxRetries = update["max_retries"]?.int ?? 0
-        var detail = update["reason"]?.string ?? ""
-        if detail.count > 240 { detail = String(detail.prefix(240)) }
-        let error = DomainError("provider.upstream_retrying", [
-            "attempt": String(attempt), "max": String(maxRetries), "detail": detail,
-        ])
+        let error = DomainError.upstreamRetry(detail: update["reason"]?.string, attempt: update["attempt"]?.int,
+                                              maximum: update["max_retries"]?.int, delayMs: update["retry_after_ms"]?.int)
         let item = AgentItem(nativeID: "upstream-retry", kind: .error, status: .inProgress, error: error)
         let wasOpen = state.withLock { state -> Bool in
             let open = state.retryOpen
@@ -806,7 +801,7 @@ final class ACPSession: ProviderSession {
     private func settleRetry(turn: String?) {
         guard state.withLock({ $0.retryOpen }) else { return }
         state.withLock { $0.retryOpen = false }
-        emit(.itemCompleted(AgentItem(nativeID: "upstream-retry", kind: .error, status: .completed)), turn: turn)
+        emit(.itemCompleted(AgentItem(nativeID: "upstream-retry", kind: .error, status: .completed, error: .upstreamRetry())), turn: turn)
     }
 
     private static func isEmptyMergeValue(_ value: JSONValue) -> Bool {

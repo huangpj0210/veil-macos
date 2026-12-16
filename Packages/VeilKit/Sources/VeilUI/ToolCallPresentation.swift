@@ -37,6 +37,17 @@ public enum ToolCallPresentation {
         case click, fill, press, scroll, hover, select, upload, dialog, wait, download, pointer
     }
 
+    /// Codex reports either the saved image path or a failure in the result summary.
+    public static func generatedImageURL(for item: VPItem) -> URL? {
+        guard item.kind == .toolCall, item.status == .completed,
+              builtinTool(for: item.toolCall) == .imageGeneration else { return nil }
+        let path = item.toolCall.resultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains(where: \.isNewline) else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: false)
+        guard ["png", "jpg", "jpeg", "webp", "heic", "gif"].contains(url.pathExtension.lowercased()) else { return nil }
+        return url
+    }
+
     public static func icon(for tool: VPToolCallInfo) -> String {
         switch category(for: tool) {
         case .browser, .webFetch, .webSearch:

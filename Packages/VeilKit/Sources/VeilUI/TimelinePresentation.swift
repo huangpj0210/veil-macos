@@ -112,6 +112,7 @@ public final class TimelinePresentation {
     public let turnFoldsByAnchor: [String: TurnFold]
     public let workingAnchorRowID: String?
     public private(set) var liveTrailingActivityRowID: String?
+    public let retryingTurnID: String?
     public let activeCompactionTurns: Set<String>
     public let latestPlan: VPItem?
     public let terminalAssistantItemIDs: Set<String>
@@ -173,6 +174,7 @@ public final class TimelinePresentation {
         foldTurnByHiddenRowID = suffix.foldTurnByHiddenRowID.merging(prefix.foldTurnByHiddenRowID) { old, _ in old }
         workingAnchorRowID = suffix.workingAnchorRowID
         liveTrailingActivityRowID = suffix.liveTrailingActivityRowID
+        retryingTurnID = suffix.retryingTurnID
         activeCompactionTurns = suffix.activeCompactionTurns
         hiddenActiveCompactionRowIDs = suffix.hiddenActiveCompactionRowIDs
         activeTailID = suffix.activeTailID
@@ -195,10 +197,21 @@ public final class TimelinePresentation {
         chat rules: ChatTimelineRules? = nil
     ) {
         chatRules = rules
-        let visible = items.filter { item in
-            if item.toolCall.hasSubagent { return false }
-            guard let rules else { return true }
-            return !ChatTimelineRules.hides(item, resetOrdinal: rules.resetOrdinal)
+        let visible = items.compactMap { raw -> VPItem? in
+            if raw.toolCall.hasSubagent { return nil }
+            if let rules, ChatTimelineRules.hides(raw, resetOrdinal: rules.resetOrdinal) { return nil }
+            var item = raw
+            // Older hosts emitted upstream retries as synthetic, serverless tool calls.
+            if item.kind == .toolCall, item.toolCall.server.isEmpty, item.toolCall.tool == "retry",
+               item.toolCall.argumentsSummary.isEmpty {
+                item.kind = .error
+                item.error = VPVeilError(code: "provider.upstream_retrying", args: ["detail": item.toolCall.resultSummary])
+                item.clearToolCall()
+            }
+            if item.kind == .error, item.error.code == "provider.upstream_retrying", item.status != .failed {
+                guard item.status == .inProgress, item.turnID == activeTurnID else { return nil }
+            }
+            return item
         }
         layoutActiveTurnID = activeTurnID
         layoutTurnIDs = Set(visible.map(\.turnID))
@@ -248,6 +261,7 @@ public final class TimelinePresentation {
         var initialSteps: [String: (turn: String, row: String, ordinal: UInt64, kind: VPItemKind)] = [:]
         var counts: [String: Int] = [:]
         var streamingReplies = Set<String>()
+        var retryingTurn: String?
         var compactionTurns = Set<String>()
         var hiddenCompactions = Set<String>()
         var positions: [String: (row: Row, offset: Int?)] = [:]
@@ -271,6 +285,10 @@ public final class TimelinePresentation {
                     positions[item.id] = (row, index)
                 }
             case let .notice(item):
+                if item.error.code == "provider.upstream_retrying", item.status == .inProgress {
+                    retryingTurn = item.turnID
+                    counts[item.turnID, default: 0] += 1
+                }
                 if item.notice.code == "compaction", item.status == .inProgress {
                     counts[item.turnID, default: 0] += 1
                     if item.turnID == activeTurnID {
@@ -386,6 +404,7 @@ public final class TimelinePresentation {
         turnFoldsByAnchor = folds
         workingAnchorRowID = workingAnchor
         liveTrailingActivityRowID = liveTrailingID
+        retryingTurnID = retryingTurn
         activeCompactionTurns = compactionTurns
         terminalAssistantItemIDs = terminalAssistants
         sessionBoundaryTurnOrdinals = boundaryOrdinals

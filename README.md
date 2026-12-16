@@ -4,7 +4,7 @@
 
 **A native macOS, local-first, open-source multi-agent coding console.**
 
-**0.1.1** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/Veil-0.1.1-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/Veil-0.1.1-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/SHA256SUMS)
+**0.1.2** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/Veil-0.1.2-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/Veil-0.1.2-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/SHA256SUMS)
 
 Run multiple AI coding agents in parallel from one native Mac workspace backed by a local daemon (`veild`). Built in pure Swift (`SwiftUI` + `AppKit`), with zero cloud relays, zero telemetry, and no account or subscription lock-in.
 
@@ -128,7 +128,7 @@ Built on CEF (Chromium Embedded Framework) Alloy with zero-copy `CALayerHost` su
 
 Choose `arm64` for Apple Silicon or `x86_64` for Intel on [GitHub Releases](https://github.com/veildawn/veil-macos/releases). Open the DMG and drag Veil into Applications.
 
-After installing 0.1.1, choose **Veil → Check for Updates**. Veil checks GitHub Releases on demand. Sparkle verifies the signed feed and offers a delta when available, falling back to the full DMG if needed. Finish active tasks before installing. Veil and its enabled background service will restart.
+After installing 0.1.2, choose **Veil → Check for Updates**. Veil checks GitHub Releases on demand. Sparkle verifies the signed feed and offers a delta when available, falling back to the full DMG if needed. Finish active tasks before installing. Veil and its enabled background service will restart.
 
 ## Building from Source
 
@@ -188,11 +188,11 @@ Run `veil --help` for the full command list (`approve`, `deny`, `git`, `workspac
 
 ### Packaging and releases
 
-Run `Scripts/package-dmg.sh arm64 0.1.1` or `Scripts/package-dmg.sh x86_64 0.1.1` in separate checkouts or one at a time. Both use the same generated project and browser staging directory. Output goes to `dist/`.
+Run `Scripts/package-dmg.sh arm64 0.1.2` or `Scripts/package-dmg.sh x86_64 0.1.2` in separate checkouts or one at a time. Both use the same generated project and browser staging directory. Output goes to `dist/`.
 
-CI produces ad-hoc test artifacts only. For public distribution, use a Mac signed in to Xcode with cloud-managed Developer ID access. Set `VEIL_TEAM_ID` to your Apple team and run `Scripts/distribute.sh arm64 0.1.1` and `Scripts/distribute.sh x86_64 0.1.1` after building. If notarization is still pending, repeat the command with `export` as the third argument.
+CI produces ad-hoc test artifacts only. For public distribution, use a Mac signed in to Xcode with cloud-managed Developer ID access. Set `VEIL_TEAM_ID` to your Apple team and run `Scripts/distribute.sh arm64 0.1.2` and `Scripts/distribute.sh x86_64 0.1.2` after building. If notarization is still pending, repeat the command with `export` as the third argument.
 
-Run `Scripts/prepare-release.sh 0.1.1` to verify both notarized apps, generate signed Sparkle feeds and build deltas from the previous stable release when available. Attach every file from the printed directory to the same GitHub Release tagged `v0.1.1`. Publish it as latest only after all assets have uploaded. Keep the matching Ed25519 key in `~/.config/veil-release/ed25519` outside Git and back it up securely. Forks must set their own `SUPublicEDKey` in `project.yml` and build with `GITHUB_REPOSITORY=owner/repo`.
+Run `Scripts/prepare-release.sh 0.1.2` to verify both notarized apps, generate signed Sparkle feeds and build deltas from the previous stable release when available. Attach every file from the printed directory to the same GitHub Release tagged `v0.1.2`. Publish it as latest only after all assets have uploaded. Keep the matching Ed25519 key in `~/.config/veil-release/ed25519` outside Git and back it up securely. Forks must set their own `SUPublicEDKey` in `project.yml` and build with `GITHUB_REPOSITORY=owner/repo`.
 
 ## Design Principles & Compliance
 

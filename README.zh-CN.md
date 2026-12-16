@@ -4,7 +4,7 @@
 
 **面向 macOS 的开源单机原生多智能体开发控制台。**
 
-**0.1.1** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/Veil-0.1.1-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/Veil-0.1.1-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.1/SHA256SUMS)
+**0.1.2** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/Veil-0.1.2-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/Veil-0.1.2-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.2/SHA256SUMS)
 
 在 Mac 上通过本地守护进程（`veild`）并行驱动多个编码智能体。全栈原生 Swift（`SwiftUI` + `AppKit`）构建，纯本地运行、零云端中继、零遥测、无商业订阅与账号体系绑定。
 
@@ -128,7 +128,7 @@ Veil 直接运行**未经修改的官方 CLI**（自带订阅或密钥）：支�
 
 从 [GitHub Releases](https://github.com/veildawn/veil-macos/releases) 下载对应的 DMG。Apple Silicon 选 `arm64`，Intel 选 `x86_64`。打开镜像，把 Veil 拖入「应用程序」。
 
-安装 0.1.1 后，通过 **Veil → 检查更新** 查找新版本。应用只在手动检查时访问 GitHub Releases。确认安装后，Sparkle 验证签名并优先下载差分包。没有适用的差分包或差分更新失败时，会下载完整 DMG。安装会重启 Veil 和已启用的后台服务，请先完成运行中的任务。
+安装 0.1.2 后，通过 **Veil → 检查更新** 查找新版本。应用只在手动检查时访问 GitHub Releases。确认安装后，Sparkle 验证签名并优先下载差分包。没有适用的差分包或差分更新失败时，会下载完整 DMG。安装会重启 Veil 和已启用的后台服务，请先完成运行中的任务。
 
 ## 从源码构建
 
@@ -188,11 +188,11 @@ veil doctor                                   # 运行宿主与本机环境诊�
 
 ### 打包与发布
 
-本地运行 `Scripts/package-dmg.sh arm64 0.1.1` 或 `Scripts/package-dmg.sh x86_64 0.1.1`，镜像输出到 `dist/`。两个架构共用生成的工程和浏览器目录，在同一工作区中请依次执行。
+本地运行 `Scripts/package-dmg.sh arm64 0.1.2` 或 `Scripts/package-dmg.sh x86_64 0.1.2`，镜像输出到 `dist/`。两个架构共用生成的工程和浏览器目录，在同一工作区中请依次执行。
 
-CI 只生成临时签名测试包。正式分发时，在已登录 Xcode 且有云端 Developer ID 权限的 Mac 上设置团队变量 `VEIL_TEAM_ID`。完成构建后依次执行 `Scripts/distribute.sh arm64 0.1.1` 和 `Scripts/distribute.sh x86_64 0.1.1`。如果公证仍在处理中，稍后在原命令末尾加上第三个参数 `export` 重新导出。
+CI 只生成临时签名测试包。正式分发时，在已登录 Xcode 且有云端 Developer ID 权限的 Mac 上设置团队变量 `VEIL_TEAM_ID`。完成构建后依次执行 `Scripts/distribute.sh arm64 0.1.2` 和 `Scripts/distribute.sh x86_64 0.1.2`。如果公证仍在处理中，稍后在原命令末尾加上第三个参数 `export` 重新导出。
 
-运行 `Scripts/prepare-release.sh 0.1.1` 校验两个架构的公证结果，生成 Sparkle 签名清单，并在有上一正式版时尝试生成差分包。把输出目录里的全部文件上传到同一个 `v0.1.1` GitHub Release，上传完成后再发布为最新版。妥善备份保存在仓库外的 `~/.config/veil-release/ed25519` 更新私钥。派生版本需要在 `project.yml` 配置自己的 `SUPublicEDKey`，并在构建时设置 `GITHUB_REPOSITORY=owner/repo`。
+运行 `Scripts/prepare-release.sh 0.1.2` 校验两个架构的公证结果，生成 Sparkle 签名清单，并在有上一正式版时尝试生成差分包。把输出目录里的全部文件上传到同一个 `v0.1.2` GitHub Release，上传完成后再发布为最新版。妥善备份保存在仓库外的 `~/.config/veil-release/ed25519` 更新私钥。派生版本需要在 `project.yml` 配置自己的 `SUPublicEDKey`，并在构建时设置 `GITHUB_REPOSITORY=owner/repo`。
 
 ## 设计原则与合规边界
 

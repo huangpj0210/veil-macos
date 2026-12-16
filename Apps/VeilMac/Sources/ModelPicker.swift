@@ -204,7 +204,16 @@ struct ModelPickerPanel: View {
                     Image(systemName: "star.fill").font(.system(size: 12)).foregroundStyle(.yellow)
                 } action: { show(.favorites) }
                 if !members.isEmpty, let chooseMember {
-                    DisclosureGroup(isExpanded: $membersExpanded) {
+                    RailRow(title: String(localized: "picker.members"), caption: nil, selected: false, active: false,
+                            namespace: railSelection, expanded: membersExpanded) {
+                        Image("PickerMembers").resizable().frame(width: 16, height: 16)
+                    } action: {
+                        withAnimation(.easeInOut(duration: 0.15)) { membersExpanded.toggle() }
+                    }
+                    .accessibilityRepresentation {
+                        DisclosureGroup("picker.members", isExpanded: $membersExpanded) { EmptyView() }
+                    }
+                    if membersExpanded {
                         ForEach(members, id: \.id) { member in
                             RailRow(title: member.name, caption: member.duty.isEmpty ? nil : member.duty,
                                     selected: selectedMemberID == member.id, active: selectedMemberID == member.id,
@@ -215,14 +224,8 @@ struct ModelPickerPanel: View {
                                 finish()
                             }
                         }
-                    } label: {
-                        Label("picker.members", systemImage: "person.2")
-                            .font(.system(size: 13))
-                            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .onTapGesture { membersExpanded.toggle() }
+                        .padding(.leading, 16)
                     }
-                    .padding(.leading, 6)
                 }
                 Divider().padding(.horizontal, 8).padding(.vertical, 5)
                 ForEach(providers, id: \.id) { provider in

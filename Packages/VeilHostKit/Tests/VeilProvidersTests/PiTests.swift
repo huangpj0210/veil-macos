@@ -320,6 +320,13 @@ private final class FakePiRPCServer: Sendable {
         server.finish()
     }
 
+    @Test func retryDeadlineUsesEventTime() {
+        let now = Date(timeIntervalSince1970: 100)
+        #expect(DomainError.upstreamRetry(delayMs: 4500, now: now).args["retryAtMs"] == "104500")
+        #expect(DomainError.upstreamRetry(delayMs: 0, now: now).args["retryAtMs"] == nil)
+        #expect(DomainError.upstreamRetry(delayMs: .max, now: now).args["retryAtMs"] == nil)
+    }
+
     @Test func steerInterruptCompactRetryHandledAndExtensionUI() async throws {
         let server = FakePiRPCServer()
         let session = try await openTestSession(server: server)
@@ -360,11 +367,12 @@ private final class FakePiRPCServer: Sendable {
         try await runTask.value
         #expect(await iterator.next()?.event == .turnStarted(nativeTurnID: "pi-turn-2"))
 
-        server.send(["type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "529 overloaded"])
+        server.send(["type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 5000, "errorMessage": "529 overloaded"])
         guard case let .itemStarted(retryItem)? = await iterator.next()?.event else {
             Issue.record("expected retry itemStarted")
             return
         }
+        #expect(retryItem.error?.args["retryAtMs"] != nil)
         #expect(retryItem.kind == .error && retryItem.error?.code == "provider.upstream_retrying")
 
         server.send(["type": "auto_retry_end", "success": true, "attempt": 2])

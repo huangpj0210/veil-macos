@@ -236,6 +236,7 @@ final class WindowModel {
     @ObservationIgnored var threadViewStates: [String: ThreadViewMemory] = [:]
     var showingCommands = false
     var showingWhatsNew = false
+    var showingHistoryImport = false
     /// Return to the same conversation and profile when switching rail destinations.
     var lastChatID: String?
     // Navigation state belongs to this window; never persist message contents here.

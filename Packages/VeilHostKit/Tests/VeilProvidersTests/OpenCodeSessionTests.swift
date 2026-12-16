@@ -525,7 +525,7 @@ private func makeOpenCodeSessionRequest(
                             "type": "session.status",
                             "properties": [
                                 "sessionID": "ses_native_retry",
-                                "status": ["type": "retry", "attempt": 1, "message": "Temporary hiccup. For more information, pass `verbose: true` in the second argument to fetch()"],
+                                "status": ["type": "retry", "attempt": 1, "next": 1900000000123, "message": "Temporary hiccup. For more information, pass `verbose: true` in the second argument to fetch()"],
                             ],
                         ])
                         s?.sendSSE([
@@ -611,6 +611,7 @@ private func makeOpenCodeSessionRequest(
         }
         #expect(retryStarts.count == 2)
         #expect(retryStarts[0].error?.args["attempt"] == "1")
+        #expect(retryStarts[0].error?.args["retryAtMs"] == "1900000000123")
         #expect(retryStarts[0].error?.args["detail"] == "Temporary hiccup.")
 
         let retryUpdates = events.compactMap { ev -> AgentItem? in
@@ -618,6 +619,7 @@ private func makeOpenCodeSessionRequest(
             return nil
         }
         #expect(retryUpdates.count == 1)
+        #expect(retryUpdates[0].error?.args["retryAtMs"] == nil)
         #expect(retryUpdates[0].error?.args["attempt"] == "2")
 
         let retryCompletions = events.compactMap { ev -> AgentItem? in

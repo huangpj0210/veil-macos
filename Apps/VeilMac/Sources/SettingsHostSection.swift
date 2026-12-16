@@ -22,7 +22,6 @@ struct SettingsHostSection: View {
     @State private var doctorError: VPVeilError?
     @State private var refreshingManifest = false
     @State private var manifestStatus: VPProviderManifestRefreshResponse?
-    @State private var showHistoryImport = false
 
     private static let doctorCommand = "veil doctor"
 
@@ -191,29 +190,6 @@ struct SettingsHostSection: View {
                     .buttonStyle(SecondaryCapsuleStyle())
                     .disabled(refreshingManifest || host.connection != .connected)
                 }
-
-                Divider().overlay(VeilTheme.separator)
-
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("settings.history_import.title")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(VeilTheme.primaryText)
-                        Text("settings.history_import.desc")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(VeilTheme.secondaryText)
-                    }
-                    Spacer(minLength: 8)
-                    Button("settings.history_import.open") {
-                        showHistoryImport = true
-                    }
-                    .buttonStyle(SecondaryCapsuleStyle())
-                    .disabled(host.connection != .connected)
-                }
-            }
-            .sheet(isPresented: $showHistoryImport) {
-                HistoryImportSheet()
-                    .environment(host)
             }
 
             SettingsCard(

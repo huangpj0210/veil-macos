@@ -97,7 +97,8 @@ struct ThreadPageContent: View, Equatable {
     private var bottomLiveStatus: BottomLiveStatus? {
         guard !awaitingUser, let thread else { return nil }
         if let activeTurn = store.activeTurn {
-            if store.timeline.activeCompactionTurns.contains(activeTurn.id)
+            if store.timeline.retryingTurnID == activeTurn.id
+                || store.timeline.activeCompactionTurns.contains(activeTurn.id)
                 || (chat == nil && (store.timeline.runningTurns.contains(activeTurn.id)
                     || store.timeline.liveTrailingActivityRowID != nil))
                 || store.timeline.streamingReplyTurns.contains(activeTurn.id) {

@@ -1,15 +1,18 @@
 import Foundation
 import VeilProtocol
+import VeilUI
 
 // MARK: - Models
 
 enum WorkResultCard: Identifiable, Sendable {
+    case generatedImage(itemID: String, url: URL)
     case fileChange(FileChangeCardModel)
     case testRun(TestRunCardModel)
     case localService(LocalServiceCardModel)
 
     var id: String {
         switch self {
+        case .generatedImage(let itemID, _): return "image-\(itemID)"
         case .fileChange(let model): return "fc-\(model.id)"
         case .testRun(let model): return "tr-\(model.id)"
         case .localService(let model): return "ls-\(model.id)"
@@ -18,6 +21,7 @@ enum WorkResultCard: Identifiable, Sendable {
 
     var hasFailure: Bool {
         switch self {
+        case .generatedImage: return false
         case .fileChange(let model): return model.hasFailure
         case .testRun(let model): return model.hasFailure
         case .localService(let model): return model.hasFailure
@@ -207,6 +211,9 @@ enum WorkResultCardBuilder {
                 flushFiles()
                 flushTests()
                 flushServices()
+                if let url = ToolCallPresentation.generatedImageURL(for: item) {
+                    rawCards.append(.generatedImage(itemID: item.id, url: url))
+                }
             }
         }
 

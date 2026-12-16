@@ -25,6 +25,59 @@ import VeilProtocol
         }
     }
 
+    @Test @MainActor func generatedImageUsesOnlyCompletedBuiltinLocalResults() {
+        let path = "/Users/test/Library/Application Support/Veil/.codex/generated_images/桃花.png"
+        let image = toolItem("img", "imageGeneration", server: "", args: "桃花", result: path)
+        #expect(ToolCallPresentation.generatedImageURL(for: image)?.path == path)
+        let group = ActivityGroup(items: [image])
+        #expect(group.summaryIcon == "wand.and.stars")
+        #expect(ActivityGroupView.summary(group) == VeilLabels.string("tool.image.generate"))
+        #expect(ActivityGroup(items: [image, toolItem("other", "tool")]).singleGeneratedImage == nil)
+        for status in [VPItemStatus.inProgress, .failed, .interrupted] {
+            var pending = image
+            pending.status = status
+            #expect(ToolCallPresentation.generatedImageURL(for: pending) == nil)
+        }
+        for result in ["", "generation failed", "https://example.com/a.png", "/tmp/a.txt", "/tmp/a.png\n/tmp/b.png"] {
+            var invalid = image
+            invalid.toolCall.resultSummary = result
+            #expect(ToolCallPresentation.generatedImageURL(for: invalid) == nil)
+        }
+        #expect(ToolCallPresentation.generatedImageURL(for: toolItem("a", "imageGeneration", server: "external", result: path)) == nil)
+        #expect(ToolCallPresentation.generatedImageURL(for: toolItem("b", "imageView", server: "", result: path)) == nil)
+    }
+
+    @Test @MainActor func retryStatusReplacesToolAndClearsOnRecovery() throws {
+        var retry = toolItem("r", "retry", server: "", status: .inProgress, result: "request timed out")
+        let live = TimelinePresentation([retry], activeTurnID: "t1")
+        #expect(live.rows.count == 1)
+        #expect(live.sources.isEmpty)
+        #expect(live.runningTurns.contains("t1"))
+        #expect(live.retryingTurnID == "t1")
+        guard case let .notice(item) = try #require(live.rows.first).value else {
+            Issue.record("Expected one retry notice")
+            return
+        }
+        #expect(item.error.args["detail"] == "request timed out")
+        #expect(TimelinePresentation([item]).rows.isEmpty)
+        retry.status = .completed
+        #expect(TimelinePresentation([retry], activeTurnID: "t1").rows.isEmpty)
+        var failed = item
+        failed.status = .failed
+        #expect(TimelinePresentation([failed]).rows.count == 1)
+        let external = toolItem("external", "retry", server: "another-server")
+        #expect(TimelinePresentation([external]).sources == [external])
+    }
+
+    @Test @MainActor func retryCountdownRoundsUpAndStopsAtDeadline() {
+        let now = Date(timeIntervalSince1970: 100)
+        let running = VeilLabels.string("tool.retry.running")
+        #expect(RetryStatusView.status(deadline: now.addingTimeInterval(4.2), now: now).contains("5"))
+        #expect(RetryStatusView.status(deadline: now.addingTimeInterval(0.1), now: now).contains("1"))
+        #expect(RetryStatusView.status(deadline: now, now: now) == running)
+        #expect(RetryStatusView.status(deadline: nil, now: now) == running)
+    }
+
     @Test func recognizesBuiltInToolsAcrossProviderPrefixes() {
         #expect(ToolCallPresentation.category(for: tool("veil_browser_snapshot", server: "veil")) == .browser)
         #expect(ToolCallPresentation.category(for: tool("mcp__veil__veil_browser_act", server: "")) == .browser)

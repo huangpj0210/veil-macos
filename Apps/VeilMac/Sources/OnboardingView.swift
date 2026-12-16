@@ -224,7 +224,7 @@ struct OnboardingView: View {
             HStack(spacing: 12) {
                 projectPicker
                 Button { showingHistoryImport = true } label: {
-                    Label("onboarding.project.import_history", systemImage: "clock.arrow.circlepath")
+                    Label { Text("onboarding.project.import_history") } icon: { SessionImportIcon(size: 19) }
                 }
                 .buttonStyle(.link)
                 .disabled(!host.isConnected)

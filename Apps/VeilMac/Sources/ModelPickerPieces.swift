@@ -15,6 +15,7 @@ struct RailRow<Icon: View>: View {
     /// The current selection runs on it.
     let active: Bool
     let namespace: Namespace.ID
+    var expanded: Bool? = nil
     @ViewBuilder let icon: Icon
     let action: () -> Void
     @State private var hovering = false
@@ -32,7 +33,12 @@ struct RailRow<Icon: View>: View {
                     if let caption { Text(verbatim: caption).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 4)
-                if active { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.accentColor) }
+                if let expanded {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                } else if active { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Color.accentColor) }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)

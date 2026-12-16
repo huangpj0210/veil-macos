@@ -433,13 +433,13 @@ public struct InlineText: View, Equatable {
         let links = openFileLink != nil
         Group {
             if text.utf8.count < 1024 {
-                Text(Self.attributed(text, size: size, enableFileLinks: links))
+                content(Self.attributed(text, size: size, enableFileLinks: links))
             } else {
                 DeferredMarkdown(source: text, render: { [size] source in
                     await MarkdownRenderWorker.renderInline(source, size: size, links: links)
                 }) { rendered in
                     if let value = MarkdownRenderingCache.shared.inline(text, size: size, enableFileLinks: links) ?? rendered {
-                        Text(value)
+                        content(value)
                     } else {
                         ProgressView().controlSize(.small)
                     }
@@ -455,6 +455,15 @@ public struct InlineText: View, Equatable {
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func content(_ value: AttributedString) -> some View {
+        if value.runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true }) {
+            SelectableMarkdown(value: value, size: size, weight: weight, muted: muted)
+        } else {
+            Text(value)
+        }
     }
 
     private struct InlineStyle: Hashable {

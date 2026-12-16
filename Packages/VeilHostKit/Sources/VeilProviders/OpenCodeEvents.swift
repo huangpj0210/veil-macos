@@ -677,12 +677,8 @@ extension OpenCodeSession {
     }
 
     private func handleSessionRetry(sessionID: String, status: JSONValue?) {
-        let attempt = status?["attempt"]?.int ?? 0
-        var detail = OpenCodeMapping.readableErrorMessage(message: status?["message"]?.string, status: nil, body: nil) ?? ""
-        if detail.count > 240 { detail = String(detail.prefix(240)) }
-        var args: [String: String] = [:]
-        if !detail.isEmpty { args["detail"] = detail }
-        if attempt > 0 { args["attempt"] = String(attempt) }
+        let detail = OpenCodeMapping.readableErrorMessage(message: status?["message"]?.string, status: nil, body: nil)
+        let retry = DomainError.upstreamRetry(detail: detail, attempt: status?["attempt"]?.int, nextAtMs: status?["next"]?.int)
 
         let update = state.withLock { state -> (turnID: String, wasOpen: Bool)? in
             guard sessionID == state.nativeSessionID, var turn = state.activeTurn, !turn.isCompaction else {
@@ -699,7 +695,7 @@ extension OpenCodeSession {
             nativeID: "upstream-retry",
             kind: .error,
             status: .inProgress,
-            error: DomainError("provider.upstream_retrying", args)
+            error: retry
         )
         emit(update.wasOpen ? .itemUpdated(item) : .itemStarted(item), turn: update.turnID)
     }

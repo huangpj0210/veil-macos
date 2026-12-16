@@ -6,7 +6,7 @@ import VeilProtocol
 import VeilProviders
 @testable import VeilHostServices
 
-@Suite("Local CLI history import (ONB-18)")
+@Suite("Local agent history import (ONB-18)")
 struct HistoryImportTests {
     @Test func scansJsonlTranscriptsAndNeverTouchesAuthFiles() throws {
         let fm = FileManager.default
@@ -48,6 +48,150 @@ struct HistoryImportTests {
         }
     }
 
+    @Test func separatesAgentsAndClientsAndSkipsMirroredOrInternalMessages() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func write(_ path: String, _ content: String) throws {
+            let url = home.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(content.utf8).write(to: url)
+        }
+        try write(".codex/sessions/main.jsonl", """
+        {"type":"session_meta","payload":{"id":"shared","originator":"Codex Desktop","source":"vscode"}}
+        {"type":"response_item","payload":{"role":"user","content":[{"text":"<environment_context>cwd</environment_context>"}]}}
+        {"type":"response_item","payload":{"role":"user","content":[{"text":"# AGENTS.md instructions for demo"}]}}
+        {"type":"response_item","payload":{"role":"user","content":[{"text":"# Files mentioned by the user: a.png\\n## My request:\\nFix layout"}]}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"Fix layout"}}
+        {"type":"event_msg","payload":{"type":"agent_message","message":"Done"}}
+        {"type":"response_item","payload":{"role":"assistant","content":[{"text":"Done"}]}}
+        """)
+        try write(".codex/sessions/child.jsonl", """
+        {"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}}}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"Subtask"}}
+        """)
+        try write(".claude/projects/demo/main.jsonl", """
+        {"type":"user","entrypoint":"claude-desktop-3p","sessionId":"shared","message":{"content":"Review changes"}}
+        {"type":"custom-title","customTitle":"Review"}
+        """)
+        try write(".claude/projects/demo/cli.jsonl", """
+        {"type":"user","entrypoint":"cli","sessionId":"cli","message":{"content":"Hello"}}
+        """)
+        try write(".codex/sessions/large.jsonl", """
+        {"type":"session_meta","payload":{"source":"cli"}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"Before"}}
+        \(String(repeating: "x", count: 2_200_000))
+        {"type":"event_msg","payload":{"type":"agent_message","message":"After"}}
+        """)
+        let found = HistoryImporter.scan(homeDirectory: home.path)
+        #expect(found.count == 4)
+        #expect(found.filter { $0.sessionID == "shared" }.count == 2)
+        let desktop = try #require(found.first { $0.source == .codexDesktop })
+        #expect(desktop.title == "Fix layout")
+        #expect(desktop.messageCount == 2)
+        #expect(!desktop.transcriptPreview.contains("AGENTS"))
+        #expect(found.first { $0.source == .claudeDesktop }?.title == "Review")
+        #expect(found.first { $0.source == .claudeCLI }?.title == "Hello")
+        #expect(found.first { $0.source == .codexCLI }?.transcriptPreview.contains("After") == true)
+    }
+
+    @Test func sameIDInFourClientsKeepsSeparateImportTargets() async throws {
+        let fixture = Fixture()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(atPath: fixture.directory)
+            try? FileManager.default.removeItem(atPath: fixture.socket)
+        }
+        let sources: [HistorySource] = [.codexDesktop, .codexCLI, .claudeDesktop, .claudeCLI]
+        for source in sources {
+            let codex = source.driver == "codex"
+            let base = home.appendingPathComponent(codex ? ".codex/sessions" : ".claude/projects/demo")
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            let record: String
+            if codex {
+                let origin = source.client == .cli ? "codex_cli_rs" : "Codex Desktop"
+                let client = source.client == .cli ? "cli" : "vscode"
+                record = """
+                {"type":"session_meta","payload":{"id":"shared","source":"\(client)","originator":"\(origin)"}}
+                {"type":"event_msg","payload":{"type":"user_message","message":"\(source.rawValue)"}}
+                """
+            } else {
+                let entry = source.client == .cli ? "cli" : "claude-desktop"
+                record = """
+                {"type":"user","sessionId":"shared","entrypoint":"\(entry)","message":{"content":"\(source.rawValue)"}}
+                """
+            }
+            try Data(record.utf8).write(to: base.appendingPathComponent(source.rawValue + ".jsonl"))
+        }
+        #expect(HistoryImporter.scan(homeDirectory: home.path, limit: 1).count == 4)
+        let host = try await fixture.start(others: [ReplayDriver(kind: "claude"), ReplayDriver(kind: "codex")])
+        defer { Task { await host.shutdown() } }
+        let sessions = host.context.scanHistoryImport(homeDirectory: home.path).sessions
+        let ids = sources.map { $0.rawValue + ":shared" }
+        #expect(Set(sessions.map(\.sessionID)) == Set(ids))
+        let result = try await host.context.runHistoryImport(
+            .with { $0.sessionIds = ids }, commandID: CommandID.make().rawValue,
+            origin: .local, homeDirectory: home.path
+        )
+        #expect(result.importedThreadIds.count == 4)
+        #expect(!result.hasFailure)
+        for (id, source) in zip(result.importedThreadIds, sources) {
+            let threadID = try #require(ThreadID(validating: id))
+            let target = await host.context.processor.read { state -> (String?, String?) in
+                guard let thread = state.threads[threadID] else { return (nil, nil) }
+                return (thread.title, state.instances[thread.selection.instance]?.driver)
+            }
+            #expect(target.0 == source.rawValue)
+            #expect(target.1 == source.driver)
+        }
+    }
+
+    @Test func mixedBatchRequiresMatchingAgentsBeforeCreatingThreads() async throws {
+        let fixture = Fixture()
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(atPath: fixture.directory)
+            try? FileManager.default.removeItem(atPath: fixture.socket)
+        }
+        for folder in [".claude/projects", ".codex/sessions"] {
+            try FileManager.default.createDirectory(at: home.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try Data("""
+        {"type":"user","entrypoint":"cli","message":{"content":"First"}}
+        """.utf8).write(to: home.appendingPathComponent(".claude/projects/shared.jsonl"))
+        try Data("""
+        {"type":"event_msg","payload":{"type":"user_message","message":"Second"}}
+        """.utf8).write(to: home.appendingPathComponent(".codex/sessions/shared.jsonl"))
+        let host = try await fixture.start(others: [ReplayDriver(kind: "claude")])
+        defer { Task { await host.shutdown() } }
+        let scan = host.context.scanHistoryImport(homeDirectory: home.path)
+        #expect(scan.sessions.allSatisfy { $0.preview.isEmpty })
+        let ids = scan.sessions.map(\.sessionID)
+        let previews = host.context.scanHistoryImport(homeDirectory: home.path, includePreview: true)
+        #expect(previews.sessions.first { $0.source == "claude_cli" }?.preview.first?.text == "First")
+        #expect(previews.sessions.allSatisfy { $0.preview.first?.fromUser == true })
+        #expect(Set(ids) == ["claude_cli:shared", "codex_sessions:shared"])
+        for (selection, code) in [(ids, VPErrorCode.providerNotFound), (["shared"], VPErrorCode.invalidArgument)] {
+            do {
+                _ = try await host.context.runHistoryImport(
+                    .with { $0.sessionIds = selection }, commandID: CommandID.make().rawValue,
+                    origin: .local, homeDirectory: home.path
+                )
+                Issue.record("Expected batch rejection")
+            } catch let error as DomainError {
+                #expect(error.code == code)
+            }
+        }
+        #expect(await host.context.processor.read { $0.threads.isEmpty })
+        let result = try await host.context.runHistoryImport(
+            .with { $0.sessionIds = ["claude:shared"] }, commandID: CommandID.make().rawValue,
+            origin: .local, homeDirectory: home.path
+        )
+        #expect(result.importedThreadIds.count == 1)
+        #expect(await host.context.processor.read { $0.threads.values.first?.title } == "First")
+    }
+
     @Test func importsSelectedCandidateIntoNewThread() async throws {
         let fm = FileManager.default
         let home = NSTemporaryDirectory() + "veil-history-host-\(UUID().uuidString)"
@@ -69,7 +213,7 @@ struct HistoryImportTests {
         {"type":"event_msg","payload":{"id":"message-2","type":"agent_message","message":"Original response."}}
         """.utf8).write(to: URL(fileURLWithPath: (codexDir as NSString).appendingPathComponent("import-1.jsonl")))
 
-        let host = try await fixture.start(script: ReplayScript(turns: [[.message(id: "m1", text: "Continued imported session.")]]))
+        let host = try await fixture.start(others: [ReplayDriver(kind: "codex")])
         defer { Task { await host.shutdown() } }
 
         let response = try await host.context.runHistoryImport(
@@ -96,7 +240,7 @@ struct HistoryImportTests {
         guard case let .sent(turnID, _, _) = receipt.result else { throw CancellationError() }
         let turn = try #require(try host.context.store.turns(in: importedID).first)
         let marker = try #require(turn.handoffItemID)
-        let spec = HandoffSpec(itemID: marker, afterOrdinal: 0, beforeOrdinal: 100, fromDriver: "codex", toDriver: "replay",
+        let spec = HandoffSpec(itemID: marker, afterOrdinal: 0, beforeOrdinal: 100, fromDriver: "codex", toDriver: "codex",
                                resumed: false, afterTurnOrdinal: 0)
         let handedOff = try host.context.store.handoffItems(in: importedID, for: turnID, spec: spec, limit: 10, maxTextBytes: 4096)
         #expect(handedOff.items.map(\.text) == history.map(\.text))

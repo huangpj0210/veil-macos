@@ -42,11 +42,9 @@ extension ClaudeSession {
                     state.retryID = id
                     return id
                 }
-                let summary = [frame["error"]?.string, frame["attempt"]?.int.map { "attempt \($0)" }]
-                    .compactMap { $0 }
-                    .joined(separator: " · ")
-                emit(.itemUpdated(AgentItem(nativeID: retryID, kind: .toolCall, status: .inProgress,
-                                            toolCall: ToolCallDetails(tool: "retry", resultSummary: summary.isEmpty ? nil : summary))), turn: turn)
+                let retry = DomainError.upstreamRetry(detail: frame["error"]?.string, attempt: frame["attempt"]?.int,
+                                                      maximum: frame["max_retries"]?.int, delayMs: frame["retry_delay_ms"]?.int)
+                emit(.itemUpdated(AgentItem(nativeID: retryID, kind: .error, status: .inProgress, error: retry)), turn: turn)
             } else if subtype == "status" {
                 if frame["status"]?.string == "compacting" {
                     state.withLock { $0.isCompacting = true }
@@ -96,7 +94,7 @@ extension ClaudeSession {
             defer { state.retryID = nil }
             return state.retryID
         }) else { return }
-        emit(.itemCompleted(AgentItem(nativeID: retryID, kind: .toolCall, status: .completed)), turn: turn)
+        emit(.itemCompleted(AgentItem(nativeID: retryID, kind: .error, status: .completed, error: .upstreamRetry())), turn: turn)
     }
 
     private func commandLifecycle(_ frame: JSONValue) {
@@ -453,6 +451,7 @@ extension ClaudeSession {
            !uuids.contains(where: { $0.string == activeTurn }) {
             return
         }
+        settleRetry(turn: activeTurn)
         let (turn, staleApprovals, model, rateLimitResetAt, blockedError, wasCompacting, hadText) = state.withLock { state -> (String?, [String], String?, Date?, String?, Bool, Bool) in
             let currentTurn = state.turn
             let stale = Array(state.approvals.keys)

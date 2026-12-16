@@ -4058,6 +4058,23 @@ public nonisolated struct VPImportedSessionCandidate: Sendable {
 
   public var messageCount: UInt32 = 0
 
+  /// Short, plain-text excerpts for the local Mac picker only.
+  public var preview: [VPHistoryImportExcerpt] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct VPHistoryImportExcerpt: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var fromUser: Bool = false
+
+  public var text: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4094,11 +4111,23 @@ public nonisolated struct VPHistoryImportRunResponse: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// In request order. A partially completed batch reports its committed prefix.
   public var importedThreadIds: [String] = []
+
+  public var failure: VPVeilError {
+    get {_failure ?? VPVeilError()}
+    set {_failure = newValue}
+  }
+  /// Returns true if `failure` has been explicitly set.
+  public var hasFailure: Bool {self._failure != nil}
+  /// Clears the value of `failure`. Subsequent reads from it will return its default value.
+  public mutating func clearFailure() {self._failure = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _failure: VPVeilError? = nil
 }
 
 /// pipeline.custom.list (MA-45)
@@ -11433,7 +11462,7 @@ nonisolated extension VPThreadResumeOnResetRequest: SwiftProtobuf.Message, Swift
 
 nonisolated extension VPImportedSessionCandidate: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ImportedSessionCandidate"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{3}session_id\0\u{3}project_path\0\u{1}title\0\u{3}updated_at_ms\0\u{3}message_count\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}source\0\u{3}session_id\0\u{3}project_path\0\u{1}title\0\u{3}updated_at_ms\0\u{3}message_count\0\u{1}preview\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -11447,6 +11476,7 @@ nonisolated extension VPImportedSessionCandidate: SwiftProtobuf.Message, SwiftPr
       case 4: try { try decoder.decodeSingularStringField(value: &self.title) }()
       case 5: try { try decoder.decodeSingularInt64Field(value: &self.updatedAtMs) }()
       case 6: try { try decoder.decodeSingularUInt32Field(value: &self.messageCount) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.preview) }()
       default: break
       }
     }
@@ -11471,6 +11501,9 @@ nonisolated extension VPImportedSessionCandidate: SwiftProtobuf.Message, SwiftPr
     if self.messageCount != 0 {
       try visitor.visitSingularUInt32Field(value: self.messageCount, fieldNumber: 6)
     }
+    if !self.preview.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.preview, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -11481,6 +11514,42 @@ nonisolated extension VPImportedSessionCandidate: SwiftProtobuf.Message, SwiftPr
     if lhs.title != rhs.title {return false}
     if lhs.updatedAtMs != rhs.updatedAtMs {return false}
     if lhs.messageCount != rhs.messageCount {return false}
+    if lhs.preview != rhs.preview {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension VPHistoryImportExcerpt: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HistoryImportExcerpt"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}from_user\0\u{1}text\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.fromUser) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.text) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.fromUser != false {
+      try visitor.visitSingularBoolField(value: self.fromUser, fieldNumber: 1)
+    }
+    if !self.text.isEmpty {
+      try visitor.visitSingularStringField(value: self.text, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: VPHistoryImportExcerpt, rhs: VPHistoryImportExcerpt) -> Bool {
+    if lhs.fromUser != rhs.fromUser {return false}
+    if lhs.text != rhs.text {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -11553,7 +11622,7 @@ nonisolated extension VPHistoryImportRunRequest: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension VPHistoryImportRunResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HistoryImportRunResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}imported_thread_ids\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}imported_thread_ids\0\u{1}failure\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -11562,20 +11631,29 @@ nonisolated extension VPHistoryImportRunResponse: SwiftProtobuf.Message, SwiftPr
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeRepeatedStringField(value: &self.importedThreadIds) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._failure) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.importedThreadIds.isEmpty {
       try visitor.visitRepeatedStringField(value: self.importedThreadIds, fieldNumber: 1)
     }
+    try { if let v = self._failure {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: VPHistoryImportRunResponse, rhs: VPHistoryImportRunResponse) -> Bool {
     if lhs.importedThreadIds != rhs.importedThreadIds {return false}
+    if lhs._failure != rhs._failure {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

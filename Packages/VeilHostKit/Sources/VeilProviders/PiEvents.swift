@@ -354,15 +354,8 @@ extension PiSession {
     }
 
     private func handleRetryStart(_ frame: JSONValue) {
-        let attempt = frame["attempt"]?.int ?? 1
-        let maxAttempts = frame["maxAttempts"]?.int ?? 0
-        var detail = frame["errorMessage"]?.string ?? ""
-        if detail.count > 240 { detail = String(detail.prefix(240)) }
-        let error = DomainError("provider.upstream_retrying", [
-            "attempt": String(attempt),
-            "max": String(maxAttempts),
-            "detail": detail,
-        ])
+        let error = DomainError.upstreamRetry(detail: frame["errorMessage"]?.string, attempt: frame["attempt"]?.int,
+                                              maximum: frame["maxAttempts"]?.int, delayMs: frame["delayMs"]?.int)
         let item = AgentItem(nativeID: "upstream-retry", kind: .error, status: .inProgress, error: error)
         let (wasOpen, turn) = state.withLock { state -> (Bool, String?) in
             let open = state.retryOpen

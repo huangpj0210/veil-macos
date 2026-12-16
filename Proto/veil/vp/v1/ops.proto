@@ -1309,6 +1309,13 @@ message ImportedSessionCandidate {
   string title = 4;
   int64 updated_at_ms = 5;
   uint32 message_count = 6;
+  // Short, plain-text excerpts for the local Mac picker only.
+  repeated HistoryImportExcerpt preview = 7;
+}
+
+message HistoryImportExcerpt {
+  bool from_user = 1;
+  string text = 2;
 }
 
 message HistoryImportScanResponse {
@@ -1321,7 +1328,9 @@ message HistoryImportRunRequest {
 }
 
 message HistoryImportRunResponse {
+  // In request order. A partially completed batch reports its committed prefix.
   repeated string imported_thread_ids = 1;
+  VeilError failure = 2;
 }
 
 // pipeline.custom.list (MA-45)

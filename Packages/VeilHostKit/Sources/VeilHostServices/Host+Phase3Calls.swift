@@ -14,7 +14,7 @@ extension HostContext {
     }
 
     func handleHistoryImportScan(_ _: VPEmpty, _ call: CallContext) async throws -> VPHistoryImportScanResponse {
-        return scanHistoryImport()
+        return scanHistoryImport(includePreview: call.peer == .macApp)
     }
 
     func handleHistoryImportRun(_ request: VPHistoryImportRunRequest, _ call: CallContext) async throws -> VPHistoryImportRunResponse {

@@ -263,7 +263,15 @@ public struct ActivityGroup: Identifiable, Equatable, Sendable {
     public var searchCount: Int { digest.searchCount }
     var webActionCount: Int { digest.webActionCount }
     var omittedWebCount: Int { digest.omittedWebCount }
-    var summaryIcon: String { digest.summaryIcon }
+    var singleGeneratedImage: VPToolCallInfo? {
+        guard items.count == 1, let item = items.first,
+              ToolCallPresentation.generatedImageURL(for: item) != nil else { return nil }
+        return item.toolCall
+    }
+
+    var summaryIcon: String {
+        singleGeneratedImage.map { ToolCallPresentation.icon(for: $0) } ?? digest.summaryIcon
+    }
     var hasDetails: Bool { digest.hasDetails }
     var detailItems: [VPItem] { items.filter(\.hasActivityDetail) }
     public var latestThoughtLine: String? {
