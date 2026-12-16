@@ -208,7 +208,7 @@ struct MainView: View {
                 }
             }
             .sheet(isPresented: $window.showingWhatsNew) { WhatsNewSheet().environment(window) }
-            .sheet(isPresented: $window.showingHistoryImport) { HistoryImportSheet().environment(host) }
+            .sheet(isPresented: $window.showingHistoryImport) { HistoryImportSheet { window.go(.thread($0)) }.environment(host) }
             .sheet(isPresented: $window.showingCommands, onDismiss: {
                 window.handleCommandsDismissed()
             }) {

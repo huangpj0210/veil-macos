@@ -23,6 +23,19 @@ public struct HistoryImportSelection: Sendable {
         }
     }
 
+    public enum Status: Hashable, CaseIterable, Sendable {
+        case all, fresh, updates, linked, review
+
+        public init(_ item: VPImportedSessionCandidate) {
+            switch item.state {
+            case .fresh: self = .fresh
+            case .update: self = .updates
+            case .current, .local, .paused, .busy: self = .linked
+            default: self = .review
+            }
+        }
+    }
+
     public struct Project: Identifiable, Sendable {
         public var id: String { path }
         public let path: String
@@ -35,13 +48,13 @@ public struct HistoryImportSelection: Sendable {
     public var filter: Filter = .all
     public var query = ""
     public var newestFirst = true
-    private var imported: Set<String> = []
+    public var status: Status = .all
 
     public init() {}
 
     public mutating func load(_ items: [VPImportedSessionCandidate]) {
-        sessions = items.filter { !imported.contains($0.sessionID) }
-        selected.formIntersection(sessions.map(\.sessionID))
+        sessions = items
+        selected.formIntersection(items.filter { $0.isBatchCandidate }.map(\.sessionID))
         if case let .project(path) = scope, !sessions.contains(where: { $0.projectPath == path }) {
             browse(.all)
         } else if scope == .selected && selected.isEmpty {
@@ -53,6 +66,7 @@ public struct HistoryImportSelection: Sendable {
         self.scope = scope
         query = ""
         filter = .all
+        status = .all
     }
 
     /// Keep like-named repositories in different directories separate.
@@ -87,8 +101,12 @@ public struct HistoryImportSelection: Sendable {
         }
     }
 
+    public var filtered: [VPImportedSessionCandidate] {
+        matching.filter { filter == .all || Filter($0) == filter }
+    }
+
     public var visible: [VPImportedSessionCandidate] {
-        let items = matching.filter { filter == .all || Filter($0) == filter }
+        let items = filtered.filter { status == .all || Status($0) == status }
         return newestFirst ? items : items.reversed()
     }
 
@@ -96,22 +114,25 @@ public struct HistoryImportSelection: Sendable {
         if ids.isSubset(of: selected) {
             selected.subtract(ids)
         } else {
-            selected.formUnion(ids)
+            selected.formUnion(sessions.lazy.filter { $0.isBatchCandidate && ids.contains($0.sessionID) }.map(\.sessionID))
         }
         if selected.isEmpty && scope == .selected { browse(.all) }
     }
 
     public mutating func didImport(_ ids: [String]) {
-        imported.formUnion(ids)
-        load(sessions)
+        selected.subtract(ids)
+        if selected.isEmpty && scope == .selected { browse(.all) }
     }
 }
 
 extension VPImportedSessionCandidate {
     public var historySource: HistorySource? { HistorySource(rawValue: source) }
 
+    public var isBatchCandidate: Bool { state == .fresh || state == .update }
+
     public func canImport(using drivers: Set<String>) -> Bool {
-        guard let driver = historySource?.driver else { return false }
+        if state == .update { return true }
+        guard state == .fresh, let driver = historySource?.driver else { return false }
         return drivers.contains(driver)
     }
 }

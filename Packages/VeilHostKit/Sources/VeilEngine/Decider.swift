@@ -140,6 +140,8 @@ struct DecisionContext {
             try updateProject(id: id, name: name)
         case let .deleteProject(id):
             try deleteProject(id: id)
+        case let .syncHistory(change):
+            try syncHistory(change)
         case let .createThread(spec):
             guard spec.delegation == nil else { throw DomainError(VPErrorCode.notAuthorized) }
             try createThread(spec)

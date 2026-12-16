@@ -334,7 +334,7 @@ extension DecisionContext {
         var handoff: HandoffSpec?
         let seen = thread.seenTurns(session)
         let forkContextSynced = state.sessions.values.contains { $0.threadID == threadID && $0.lastSyncedTurnOrdinal > 0 }
-        if let sourceID = thread.forkedFromThreadID, !forkContextSynced {
+        if let sourceID = thread.forkedFromThreadID, !forkContextSynced, thread.importedThroughOrdinal == nil {
             if turn.compaction || Self.isSlashCommand(input.first?.text ?? "") {
                 turn.handoffDeferred = true
             } else {

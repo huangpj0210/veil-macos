@@ -126,7 +126,7 @@ struct HistoryImportTests {
         #expect(HistoryImporter.scan(homeDirectory: home.path, limit: 1).count == 4)
         let host = try await fixture.start(others: [ReplayDriver(kind: "claude"), ReplayDriver(kind: "codex")])
         defer { Task { await host.shutdown() } }
-        let sessions = host.context.scanHistoryImport(homeDirectory: home.path).sessions
+        let sessions = await host.context.scanHistoryImport(homeDirectory: home.path).sessions
         let ids = sources.map { $0.rawValue + ":shared" }
         #expect(Set(sessions.map(\.sessionID)) == Set(ids))
         let result = try await host.context.runHistoryImport(
@@ -165,10 +165,10 @@ struct HistoryImportTests {
         """.utf8).write(to: home.appendingPathComponent(".codex/sessions/shared.jsonl"))
         let host = try await fixture.start(others: [ReplayDriver(kind: "claude")])
         defer { Task { await host.shutdown() } }
-        let scan = host.context.scanHistoryImport(homeDirectory: home.path)
+        let scan = await host.context.scanHistoryImport(homeDirectory: home.path)
         #expect(scan.sessions.allSatisfy { $0.preview.isEmpty })
         let ids = scan.sessions.map(\.sessionID)
-        let previews = host.context.scanHistoryImport(homeDirectory: home.path, includePreview: true)
+        let previews = await host.context.scanHistoryImport(homeDirectory: home.path, includePreview: true)
         #expect(previews.sessions.first { $0.source == "claude_cli" }?.preview.first?.text == "First")
         #expect(previews.sessions.allSatisfy { $0.preview.first?.fromUser == true })
         #expect(Set(ids) == ["claude_cli:shared", "codex_sessions:shared"])

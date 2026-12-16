@@ -74,6 +74,8 @@ final class HostContext: Sendable {
     let commandOutput = CommandOutputHub()
     let terminals = TerminalService()
     let inFlightCalls = InFlightCalls()
+    let historyCatalog = HistoryCatalog()
+    let historyGate = KeyedLock<String>()
     let proposalGate = KeyedLock<ItemID>()
     let instanceCloser = OSAllocatedUnfairLock<(@Sendable (InstanceID) async -> Void)?>(initialState: nil)
     let sessionRollback = OSAllocatedUnfairLock<(@Sendable (SessionID, ThreadID, InstanceID, String, String, ModelSelection, RuntimeMode, String?, Int) async throws -> Void)?>(initialState: nil)
@@ -802,6 +804,7 @@ public final class VeilHost: Sendable {
         await eventRules.start()
         let liveStatsTask = Task.detached { await liveStats.run() }
         host.backgroundTasks.withLock { $0.append(liveStatsTask) }
+        host.backgroundTasks.withLock { $0.append(Task.detached { await context.runHistorySync() }) }
         serving = true
         if let listener {
             let acceptTask = Task.detached {

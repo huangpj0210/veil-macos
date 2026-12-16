@@ -6,6 +6,10 @@ extension HostContext {
     /// Routes for historyImportRun, historyImportScan, pipelineCustomList, triggerFire, triggerWebhookConfigure, triggerWebhookStatus.
     static func registerPhase3(_ routes: inout HostRouter.Builder) {
         routes.on(.historyImportScan) { host, request, call in try await host.handleHistoryImportScan(request, call) }
+        routes.on(.historyImportConfigure) { host, request, _ in
+            try await host.configureHistory(request)
+            return VPEmpty()
+        }
         routes.on(.historyImportRun) { host, request, call in try await host.handleHistoryImportRun(request, call) }
         routes.on(.pipelineCustomList) { host, request, call in try await host.handlePipelineCustomList(request, call) }
         routes.on(.triggerFire) { host, request, call in try await host.handleTriggerFire(request, call) }
@@ -14,7 +18,7 @@ extension HostContext {
     }
 
     func handleHistoryImportScan(_ _: VPEmpty, _ call: CallContext) async throws -> VPHistoryImportScanResponse {
-        return scanHistoryImport(includePreview: call.peer == .macApp)
+        return await scanHistoryImport(includePreview: call.peer == .macApp)
     }
 
     func handleHistoryImportRun(_ request: VPHistoryImportRunRequest, _ call: CallContext) async throws -> VPHistoryImportRunResponse {

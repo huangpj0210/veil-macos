@@ -101,7 +101,7 @@ struct OnboardingView: View {
             SetupAllSheet(providers: setupAllCandidates)
         }
         .sheet(isPresented: $showingHistoryImport) {
-            HistoryImportSheet()
+            HistoryImportSheet { window.go(.thread($0)); close() }
                 .environment(host)
         }
     }

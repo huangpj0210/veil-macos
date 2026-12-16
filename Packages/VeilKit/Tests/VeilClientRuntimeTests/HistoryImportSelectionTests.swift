@@ -56,9 +56,31 @@ struct HistoryImportSelectionTests {
         picker.load(Array(items.dropLast()))
         #expect(picker.queued == Array(items[23..<44]))
         picker.didImport(picker.queued.map(\.sessionID))
-        #expect(picker.scope == .all)
+        #expect(picker.scope == .project("/project"))
         #expect(picker.selected.isEmpty)
         picker.load(items)
-        #expect(picker.sessions == [items[44]])
+        #expect(picker.sessions == items)
+        #expect(picker.selected.isEmpty)
+    }
+
+    @Test func onlyFreshAndSafeUpdatesEnterTheQueue() {
+        var picker = HistoryImportSelection()
+        let states: [VPHistoryImportState] = [.fresh, .update, .current, .local, .conflict, .rewritten, .missing,
+                                              .ambiguous, .incomplete, .paused, .busy, .legacy]
+        var items = states.enumerated().map { index, state in
+            var row = item(.codexDesktop, index, "/project")
+            row.state = state
+            return row
+        }
+        picker.load(items)
+        picker.toggle(Set(items.map(\.sessionID)))
+        #expect(picker.queued == Array(items.prefix(2)))
+        #expect(!items[0].canImport(using: []))
+        #expect(items[1].canImport(using: []))
+        picker.status = .review
+        #expect(picker.visible.count == 6)
+        items[1].state = .conflict
+        picker.load(items)
+        #expect(picker.queued == [items[0]])
     }
 }

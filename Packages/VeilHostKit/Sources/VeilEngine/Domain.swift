@@ -432,6 +432,7 @@ public struct ThreadRecord: Codable, Sendable, Equatable {
     public var forkedUpToOrdinal: UInt64? = nil
     /// Leading transcript rows imported without running a turn (ONB-18).
     public var importedThroughOrdinal: UInt64?
+    package var historyLink: HistoryLink? = nil
     public var createdAt: Date
     public var updatedAt: Date
 

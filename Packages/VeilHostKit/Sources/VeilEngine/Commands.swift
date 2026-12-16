@@ -123,6 +123,7 @@ public enum Command: Sendable {
     case updateProject(id: ProjectID, name: String?)
     case deleteProject(id: ProjectID)
     case createThread(NewThread)
+    indirect case syncHistory(HistoryMutation)
     case renameThread(threadID: ThreadID, title: String)
     /// Engineering tasks (doc 06 §6.1).
     case task(TaskCommand)

@@ -1302,6 +1302,21 @@ message ThreadResumeOnResetRequest {
 }
 
 // history.import.* (ONB-18)
+enum HistoryImportState {
+  HISTORY_IMPORT_STATE_FRESH = 0;
+  HISTORY_IMPORT_STATE_CURRENT = 1;
+  HISTORY_IMPORT_STATE_UPDATE = 2;
+  HISTORY_IMPORT_STATE_LOCAL = 3;
+  HISTORY_IMPORT_STATE_CONFLICT = 4;
+  HISTORY_IMPORT_STATE_REWRITTEN = 5;
+  HISTORY_IMPORT_STATE_BUSY = 6;
+  HISTORY_IMPORT_STATE_PAUSED = 7;
+  HISTORY_IMPORT_STATE_MISSING = 8;
+  HISTORY_IMPORT_STATE_LEGACY = 9;
+  HISTORY_IMPORT_STATE_AMBIGUOUS = 10;
+  HISTORY_IMPORT_STATE_INCOMPLETE = 11;
+}
+
 message ImportedSessionCandidate {
   string source = 1;
   string session_id = 2;
@@ -1311,6 +1326,12 @@ message ImportedSessionCandidate {
   uint32 message_count = 6;
   // Short, plain-text excerpts for the local Mac picker only.
   repeated HistoryImportExcerpt preview = 7;
+  HistoryImportState state = 8;
+  string thread_id = 9;
+  uint32 added_count = 10;
+  // Opaque snapshot token. Never act on an obsolete conflict decision.
+  string revision = 11;
+  repeated HistoryImportExcerpt local_preview = 12;
 }
 
 message HistoryImportExcerpt {
@@ -1320,17 +1341,30 @@ message HistoryImportExcerpt {
 
 message HistoryImportScanResponse {
   repeated ImportedSessionCandidate sessions = 1;
+  repeated string auto_update_projects = 2;
+}
+
+message HistoryImportConfigureRequest {
+  string project_path = 1;
+  bool enabled = 2;
 }
 
 message HistoryImportRunRequest {
   string source = 1;
   repeated string session_ids = 2;
+  map<string, string> expected_revisions = 3;
+  // Single-session decisions require an expected revision.
+  bool keep_both = 4;
+  bool link_legacy = 5;
 }
 
 message HistoryImportRunResponse {
-  // In request order. A partially completed batch reports its committed prefix.
+  // Only changed threads, in request order. Processed includes safe skips.
   repeated string imported_thread_ids = 1;
   VeilError failure = 2;
+  uint32 processed_count = 3;
+  uint32 updated_count = 4;
+  uint32 skipped_count = 5;
 }
 
 // pipeline.custom.list (MA-45)

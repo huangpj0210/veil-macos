@@ -229,6 +229,8 @@ service Host {
   rpc ProviderManifestRefresh(ProviderManifestRefreshRequest) returns (ProviderManifestRefreshResponse);
   // @op history.import.scan
   rpc HistoryImportScan(Empty) returns (HistoryImportScanResponse);
+  // @op history.import.configure mutating
+  rpc HistoryImportConfigure(HistoryImportConfigureRequest) returns (Empty);
   // @op history.import.run mutating
   rpc HistoryImportRun(HistoryImportRunRequest) returns (HistoryImportRunResponse);
   // @op pipeline.custom.list

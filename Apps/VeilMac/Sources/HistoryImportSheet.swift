@@ -6,7 +6,47 @@ import VeilUI
 
 private typealias Candidate = VPImportedSessionCandidate
 private typealias Scope = HistoryImportSelection.Scope
+private typealias Status = HistoryImportSelection.Status
 private typealias SourceFilter = HistoryImportSelection.Filter
+
+private extension Status {
+    var label: LocalizedStringKey {
+        switch self {
+        case .all: "history.import.status"
+        case .fresh: "history.import.fresh"
+        case .updates: "history.import.updates"
+        case .linked: "history.import.linked"
+        case .review: "history.import.review"
+        }
+    }
+}
+
+private extension Candidate {
+    var statusLabel: Text {
+        switch state {
+        case .fresh: Text("history.import.fresh")
+        case .current: Text("history.import.linked")
+        case .update: addedCount > 0 ? Text("history.import.added \(String(addedCount))") : Text("history.import.retitle")
+        case .local: Text("history.import.local")
+        case .conflict: Text("history.import.conflict")
+        case .rewritten: Text("history.import.rewritten")
+        case .busy: Text("history.import.busy")
+        case .paused: Text("history.import.paused")
+        case .missing: Text("history.import.missing")
+        case .legacy: Text("history.import.legacy")
+        case .ambiguous: Text("history.import.ambiguous")
+        default: Text("history.import.invalid")
+        }
+    }
+
+    var tint: Color {
+        switch Status(self) {
+        case .review: VeilTheme.warning
+        case .updates: VeilTheme.link
+        default: VeilTheme.secondaryText
+        }
+    }
+}
 
 private extension HistorySource.Client {
     var label: LocalizedStringKey {
@@ -61,13 +101,18 @@ struct HistoryImportSheet: View {
     @State private var expandedID: String?
     @State private var scanning = true
     @State private var importTotal = 0
+    var openThread: (String) -> Void = { _ in }
+    @State private var autoProjects = Set<String>()
+    @State private var configuring = false
+    @State private var updated = 0
+    @State private var skipped = 0
     @State private var imported = 0
     @State private var errorMessage: String?
     @State private var showDetails = false
     @FocusState private var searchFocused: Bool
 
     private var ready: Set<String> { Set(host.shell.providers.values.filter(\.isReady).map(\.driver)) }
-    private var busy: Bool { scanning || importTotal > 0 }
+    private var busy: Bool { scanning || configuring || importTotal > 0 }
 
     var body: some View {
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
@@ -106,6 +151,7 @@ struct HistoryImportSheet: View {
         .accessibilityIdentifier("history.import.browser")
         .interactiveDismissDisabled(importTotal > 0)
         .onChange(of: picker.scope) { expandedID = nil }
+        .onChange(of: picker.status) { expandedID = nil }
         .onChange(of: picker.filter) { expandedID = nil }
         .task { await scan() }
     }
@@ -190,6 +236,7 @@ struct HistoryImportSheet: View {
                         Text("history.import.details").font(.headline)
                         Text("history.import.scanLimit \(String(HistorySource.scanLimit))")
                         Text("history.import.subtitle")
+                        Text("history.import.autoHint")
                     }
                     .lineSpacing(3).padding(18).frame(width: 320)
                 }
@@ -241,6 +288,14 @@ struct HistoryImportSheet: View {
                 .font(.system(size: 12.5)).foregroundStyle(VeilTheme.secondaryText).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if case let .project(path) = picker.scope, path.hasPrefix("/") {
+                Toggle("history.import.auto", isOn: Binding(
+                    get: { autoProjects.contains(path) },
+                    set: { value in Task { await configure(path, enabled: value) } }
+                ))
+                .toggleStyle(.switch).controlSize(.small).fixedSize()
+                .help(Text("history.import.autoHint"))
+            }
             ImportSearch(text: $picker.query, placeholder: "history.import.search")
                 .frame(width: 242)
                 .focused($searchFocused)
@@ -313,6 +368,9 @@ struct HistoryImportSheet: View {
                                 enabled: item.canImport(using: drivers), expanded: expandedID == item.sessionID,
                                 showProject: picker.scope == .all || picker.scope == .selected,
                                 toggle: { toggle([item.sessionID]) },
+                                open: { dismiss(); openThread(item.threadID) },
+                                resolve: { Task { await importSelected(decision: item) } },
+                                canBranch: drivers.contains(item.historySource?.driver ?? ""),
                                 preview: {
                                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                                         expandedID = expandedID == item.sessionID ? nil : item.sessionID
@@ -323,13 +381,14 @@ struct HistoryImportSheet: View {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 6)
                 }
-                .id(TablePosition(scope: picker.scope, filter: picker.filter, query: picker.query, newest: picker.newestFirst))
+                .id(TablePosition(scope: picker.scope, status: picker.status, filter: picker.filter, query: picker.query, newest: picker.newestFirst))
             }
         }
     }
 
     private struct TablePosition: Hashable {
         let scope: Scope
+        let status: Status
         let filter: SourceFilter
         let query: String
         let newest: Bool
@@ -350,6 +409,23 @@ struct HistoryImportSheet: View {
             .disabled(ids.isEmpty)
             .keyboardShortcut("a", modifiers: .command)
             .accessibilityIdentifier("history.import.toggleVisible")
+            Menu {
+                let items = picker.filtered
+                ForEach(Status.allCases, id: \.self) { status in
+                    let count = status == .all ? items.count : items.filter { Status($0) == status }.count
+                    Button { picker.status = status } label: {
+                        HStack {
+                            if picker.status == status { Image(systemName: "checkmark") }
+                            Text(status.label)
+                            Text(verbatim: String(count))
+                        }
+                    }
+                }
+            } label: {
+                Label(picker.status.label, systemImage: "line.3.horizontal.decrease.circle")
+                    .foregroundStyle(picker.status == .all ? VeilTheme.secondaryText : VeilTheme.link)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
             Spacer(minLength: 0)
             Text("history.import.client").frame(width: 136, alignment: .leading)
             Text("history.import.messageColumn").frame(width: 56, alignment: .trailing)
@@ -373,6 +449,7 @@ struct HistoryImportSheet: View {
 
     private func footer(drivers: Set<String>) -> some View {
         let queued = picker.queued
+        let updates = queued.filter { $0.state == .update }.count
         let unavailable = queued.contains { !$0.canImport(using: drivers) }
         return VStack(alignment: .leading, spacing: 0) {
             if let errorMessage, !picker.sessions.isEmpty {
@@ -386,14 +463,20 @@ struct HistoryImportSheet: View {
                     Text("history.import.progress \(String(imported)) \(String(importTotal))")
                 } else if !queued.isEmpty {
                     Button { picker.browse(.selected) } label: {
-                        Text("history.import.selection \(String(queued.count)) \(String(Set(queued.map(\.projectPath)).count))")
-                            .fontWeight(.medium)
+                        if updates > 0 {
+                            Text("history.import.counts \(String(queued.count - updates)) \(String(updates))")
+                                .fontWeight(.medium)
+                        } else {
+                            Text("history.import.selection \(String(queued.count)) \(String(Set(queued.map(\.projectPath)).count))")
+                                .fontWeight(.medium)
+                        }
                     }
                     .buttonStyle(.plain)
                     Button("history.import.clear") { toggle(picker.selected) }.buttonStyle(.plain).foregroundStyle(VeilTheme.link)
                 } else if imported > 0 && !picker.sessions.isEmpty {
-                    Label("history.import.success \(String(imported))", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(VeilTheme.added)
+                    Label("history.import.result \(String(imported - updated - skipped)) \(String(updated)) \(String(skipped))",
+                          systemImage: skipped > 0 ? "info.circle" : "checkmark.circle.fill")
+                        .foregroundStyle(skipped > 0 ? VeilTheme.warning : VeilTheme.added)
                 } else if imported == 0 {
                     Text("history.import.hint").foregroundStyle(VeilTheme.secondaryText)
                 }
@@ -408,11 +491,15 @@ struct HistoryImportSheet: View {
                         Text("history.import.running")
                     } else if queued.isEmpty {
                         Text("history.import.title")
+                    } else if updates == queued.count {
+                        Text("history.import.applyUpdates \(String(updates))")
+                    } else if updates > 0 {
+                        Text("history.import.apply \(String(queued.count))")
                     } else {
                         Text("history.import.action \(String(queued.count))")
                     }
                 }
-                .buttonStyle(ImportActionStyle(primary: true))
+                .buttonStyle(ImportActionStyle(primary: true)).fixedSize()
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("history.import.submit")
                 .disabled(busy || queued.isEmpty || unavailable || !host.isConnected)
@@ -422,44 +509,75 @@ struct HistoryImportSheet: View {
         .padding(.horizontal, 24)
     }
 
+    private func configure(_ path: String, enabled: Bool) async {
+        guard !busy else { return }
+        configuring = true
+        defer { configuring = false }
+        do {
+            let _: VPEmpty = try await host.request(.historyImportConfigure, VPHistoryImportConfigureRequest.with {
+                $0.projectPath = path
+                $0.enabled = enabled
+            })
+            if enabled { autoProjects.insert(path) } else { autoProjects.remove(path) }
+            errorMessage = nil
+        } catch { report(error) }
+    }
+
+    private func reload() async throws {
+        let response: VPHistoryImportScanResponse = try await host.request(.historyImportScan, VPEmpty())
+        picker.load(response.sessions)
+        autoProjects = Set(response.autoUpdateProjects)
+    }
+
     private func scan() async {
         guard importTotal == 0 else { return }
         scanning = true
         errorMessage = nil
         imported = 0
         defer { scanning = false }
-        do {
-            let response: VPHistoryImportScanResponse = try await host.request(.historyImportScan, VPEmpty())
-            picker.load(response.sessions)
-        } catch { report(error) }
+        do { try await reload() } catch { report(error) }
     }
 
-    private func importSelected() async {
-        guard !busy, !picker.selected.isEmpty else { return }
+    private func importSelected(decision: Candidate? = nil) async {
+        guard !busy else { return }
+        var pending = decision.map { [$0] } ?? picker.queued
+        guard !pending.isEmpty else { return }
         errorMessage = nil
         imported = 0
-        importTotal = picker.selected.count
+        updated = 0
+        skipped = 0
+        importTotal = pending.count
         defer { importTotal = 0 }
-        // Acknowledge only completed sessions. A retry leaves finished batches alone.
         do {
-            while !picker.selected.isEmpty {
-                let batch = picker.queued.prefix(HistorySource.batchSize).map(\.sessionID)
+            while !pending.isEmpty {
+                let batch = pending.prefix(HistorySource.batchSize)
                 let response: VPHistoryImportRunResponse = try await host.request(
-                    .historyImportRun, VPHistoryImportRunRequest.with { $0.sessionIds = batch }
+                    .historyImportRun, VPHistoryImportRunRequest.with {
+                        $0.sessionIds = batch.map(\.sessionID)
+                        $0.expectedRevisions = Dictionary(uniqueKeysWithValues: batch.map { ($0.sessionID, $0.revision) })
+                        $0.linkLegacy = decision?.state == .legacy
+                        $0.keepBoth = decision != nil && decision?.state != .legacy
+                    }
                 )
-                let count = response.importedThreadIds.count
-                picker.didImport(Array(batch.prefix(count)))
+                let count = max(Int(response.processedCount), response.importedThreadIds.count)
+                picker.didImport(batch.prefix(count).map(\.sessionID))
                 imported += count
+                skipped += Int(response.skippedCount)
+                updated += Int(response.updatedCount)
                 if response.hasFailure {
                     errorMessage = ErrorText.describe(response.failure)
-                    return
+                    break
                 }
-                guard count == batch.count, count > 0 else {
+                guard count == batch.count else {
                     errorMessage = String(localized: "history.import.incomplete")
-                    return
+                    break
                 }
+                pending.removeFirst(count)
             }
-            picker.browse(.all)
+        } catch { report(error) }
+        do {
+            try await reload()
+            if picker.visible.isEmpty && picker.status != .all { picker.status = .all }
         } catch { report(error) }
     }
 
@@ -651,19 +769,35 @@ private struct ImportSessionRow: View {
     let expanded: Bool
     let showProject: Bool
     let toggle: () -> Void
+    let open: () -> Void
+    let resolve: () -> Void
+    let canBranch: Bool
     let preview: () -> Void
     @State private var hovering = false
 
     private var origin: HistorySource? { item.historySource }
+    private var opensThread: Bool {
+        !item.threadID.isEmpty && [.current, .local, .busy, .paused, .missing].contains(item.state)
+    }
+    private func activate() {
+        if enabled || selected { toggle() }
+        else if opensThread { open() }
+        else { preview() }
+    }
     private var date: Date { Date(timeIntervalSince1970: Double(item.updatedAtMs) / 1000) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                Button(action: toggle) {
+                Button(action: activate) {
                     HStack(spacing: 14) {
                         HStack(spacing: 12) {
-                            ImportCheck(checked: selected)
+                            if enabled || selected {
+                                ImportCheck(checked: selected)
+                            } else {
+                                Image(systemName: Status(item) == .linked ? "checkmark.circle" : "exclamationmark.circle")
+                                    .frame(width: 16).foregroundStyle(item.tint)
+                            }
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(verbatim: item.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
                                 secondary
@@ -700,7 +834,6 @@ private struct ImportSessionRow: View {
                     .frame(height: 61).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!enabled && !selected)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .help(item.title + (item.projectPath.isEmpty ? "" : "\n" + item.projectPath))
                 Button(action: preview) {
@@ -726,31 +859,69 @@ private struct ImportSessionRow: View {
         .onHover { hovering = $0 }
     }
 
-    @ViewBuilder private var secondary: some View {
-        if !enabled {
-            Text("history.import.unavailable").foregroundStyle(VeilTheme.warning)
-        } else if showProject {
-            HStack(spacing: 5) {
+    private var secondary: some View {
+        HStack(spacing: 6) {
+            if item.state == .fresh && !enabled {
+                Text("history.import.unavailable").foregroundStyle(VeilTheme.warning)
+            } else if item.state != .fresh {
+                if opensThread && hovering {
+                    Label("history.import.open", systemImage: "arrow.up.right").foregroundStyle(VeilTheme.link).layoutPriority(1)
+                } else {
+                    item.statusLabel.foregroundStyle(item.tint).fontWeight(.medium).layoutPriority(1)
+                }
+                Text(verbatim: "·")
+            }
+            if showProject {
                 Image(systemName: "folder")
                 projectName(item.projectPath)
+            } else if let text = item.preview.last?.text, text != item.title {
+                Text(verbatim: text.replacingOccurrences(of: "\n", with: " "))
+            } else {
+                Text("history.import.messages \(String(item.messageCount))")
             }
-        } else if let text = item.preview.last?.text, text != item.title {
-            Text(verbatim: text.replacingOccurrences(of: "\n", with: " "))
-        } else {
-            Text("history.import.messages \(String(item.messageCount))")
         }
     }
 
     private var excerpts: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("history.import.recent").fontWeight(.semibold)
+                if !item.threadID.isEmpty {
+                    Button("history.import.open", action: open).buttonStyle(.plain).foregroundStyle(VeilTheme.link)
+                }
                 Spacer()
                 Text(verbatim: shortPath(item.projectPath)).lineLimit(1).truncationMode(.middle)
             }
             .font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
-            ForEach(item.preview.indices, id: \.self) { index in
-                let message = item.preview[index]
+            HStack(alignment: .top, spacing: 16) {
+                if !item.localPreview.isEmpty {
+                    messages(item.localPreview, title: "history.import.inVeil")
+                }
+                if !item.preview.isEmpty {
+                    messages(item.preview, title: item.localPreview.isEmpty ? "history.import.recent" : "history.import.external")
+                }
+            }
+            if [.conflict, .rewritten, .legacy].contains(item.state) {
+                HStack(spacing: 12) {
+                    let legacy = item.state == .legacy
+                    Text(legacy ? "history.import.linkHint" : "history.import.keepHint")
+                        .font(.system(size: 12)).foregroundStyle(VeilTheme.secondaryText)
+                    Spacer()
+                    Button(action: resolve) {
+                        Text(legacy ? "history.import.link" : "history.import.keep")
+                    }
+                    .disabled(!legacy && !canBranch)
+                    .help(Text(legacy || canBranch ? "history.import.details" : "history.import.unavailable"))
+                }
+            }
+        }
+        .padding(.leading, 28).padding(.trailing, 18).padding(.bottom, 18)
+    }
+
+    private func messages(_ list: [VPHistoryImportExcerpt], title: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(VeilTheme.secondaryText)
+            ForEach(list.indices, id: \.self) { index in
+                let message = list[index]
                 HStack(alignment: .top, spacing: 10) {
                     if message.fromUser {
                         Image(systemName: "person.crop.circle.fill")
@@ -764,7 +935,7 @@ private struct ImportSessionRow: View {
                 }
             }
         }
-        .padding(.leading, 28).padding(.trailing, 18).padding(.bottom, 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

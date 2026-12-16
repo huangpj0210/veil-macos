@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import VeilEngine
 import VeilProtocol
@@ -8,13 +9,16 @@ public typealias HistoryImportSource = HistorySource
 public struct HistorySessionCandidate: Sendable, Equatable {
     public var source: HistoryImportSource
     public var sessionID: String
-    fileprivate var selectionID: String { source.rawValue + ":" + sessionID }
+    var selectionID: String { source.rawValue + ":" + sessionID }
     public var filePath: String
     public var projectPath: String?
     public var title: String
     public var updatedAt: Date
     public var messageCount: Int
-    fileprivate var messages: [ImportedMessage]
+    var messages: [ImportedMessage]
+    var nativeID = false
+    var incomplete = false
+    var ambiguous = false
     public var transcriptPreview: String {
         messages.map { "[\($0.speaker)] \($0.text)" }.joined(separator: "\n\n")
     }
@@ -24,17 +28,32 @@ public struct HistorySessionCandidate: Sendable, Equatable {
 /// Strictly complies with C2: only `.jsonl` transcript files are read;
 /// credentials, tokens, and auth configs are never touched.
 public enum HistoryImporter {
-    private static let maxFileBytes = 2_097_152
-    private static let maxTranscriptCharacters = 12_000
+    struct Cache {
+        struct Entry {
+            let modified: Date
+            let size: Int
+            let changed: timespec
+            let inode: ino_t
+            let candidate: HistorySessionCandidate?
+        }
+        var entries: [String: Entry] = [:]
+    }
 
     /// Keep independent source quotas so a busy desktop client cannot bury CLI sessions.
     public static func scan(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         limit: Int = HistorySource.scanLimit
     ) -> [HistorySessionCandidate] {
+        var cache = Cache()
+        return scan(homeDirectory: homeDirectory, limit: limit, cache: &cache)
+    }
+
+    static func scan(homeDirectory: String, limit: Int, cache: inout Cache) -> [HistorySessionCandidate] {
         guard let canonicalHome = PathTools.canonical(homeDirectory) else { return [] }
         let fm = FileManager.default
         var candidates: [HistorySessionCandidate] = []
+        var next = Cache()
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
 
         for (source, directory) in [(HistorySource.claudeProjects, ".claude/projects"), (.codexSessions, ".codex/sessions")] {
             let base = (canonicalHome as NSString).appendingPathComponent(directory)
@@ -44,99 +63,181 @@ public enum HistoryImporter {
             }
             guard let enumerator = fm.enumerator(
                 at: URL(fileURLWithPath: canonicalBase),
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else {
                 continue
             }
 
-            var files: [(path: String, date: Date)] = []
+            var files: [(path: String, date: Date, size: Int)] = []
             for case let url as URL in enumerator {
                 guard url.pathExtension == "jsonl", !url.pathComponents.contains("subagents"),
                       !url.lastPathComponent.hasPrefix("agent-"),
-                      let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                      values.isRegularFile == true, (values.fileSize ?? 0) > 0,
+                      let values = try? url.resourceValues(forKeys: keys),
+                      values.isRegularFile == true, let size = values.fileSize, size > 0,
                       PathTools.canonical(url.path) == url.path else { continue }
-                files.append((url.path, values.contentModificationDate ?? .distantPast))
+                files.append((url.path, values.contentModificationDate ?? .distantPast, size))
             }
-            var seen = Set<String>()
+            var positions: [String: Int] = [:]
             var counts: [HistorySource: Int] = [:]
-            let clients = HistorySource.allCases.filter { $0.driver == source.driver }
             for file in files.sorted(by: { ($0.date, $0.path) > ($1.date, $1.path) }) {
-                if clients.allSatisfy({ counts[$0, default: 0] >= limit }) { break }
-                guard let item = parseTranscriptFile(at: file.path, source: source, modifiedAt: file.date),
-                      counts[item.source, default: 0] < limit, seen.insert(item.selectionID).inserted else { continue }
+                if Task.isCancelled { return [] }
+                var info = stat()
+                guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                let entry: Cache.Entry
+                if let cached = cache.entries[file.path], cached.modified == file.date,
+                   cached.inode == info.st_ino, cached.size == file.size,
+                   cached.changed.tv_sec == info.st_ctimespec.tv_sec, cached.changed.tv_nsec == info.st_ctimespec.tv_nsec {
+                    entry = cached
+                } else {
+                    var parsed = parseTranscriptFile(at: file.path, source: source, modifiedAt: file.date)
+                    var end = stat()
+                    if lstat(file.path, &end) != 0 || end.st_ino != info.st_ino || end.st_size != info.st_size ||
+                        end.st_ctimespec.tv_sec != info.st_ctimespec.tv_sec || end.st_ctimespec.tv_nsec != info.st_ctimespec.tv_nsec {
+                        parsed?.incomplete = true
+                    }
+                    entry = Cache.Entry(modified: file.date, size: file.size, changed: info.st_ctimespec,
+                                        inode: info.st_ino, candidate: parsed)
+                }
+                next.entries[file.path] = entry
+                guard let item = entry.candidate else { continue }
+                // A client can copy or resume a transcript written by its sibling.
+                // Collapse only proven mirrors. Different histories stay independent.
+                if let index = positions[item.selectionID] {
+                    let other = candidates[index]
+                    if !item.nativeID || !other.nativeID {
+                        candidates[index].ambiguous = true
+                    } else if item.messages.starts(with: other.messages), !other.ambiguous {
+                        if item.messageCount > other.messageCount { candidates[index] = item }
+                    } else if !other.messages.starts(with: item.messages) {
+                        candidates[index].ambiguous = true
+                    }
+                    continue
+                }
+                if item.nativeID, let index = candidates.firstIndex(where: {
+                    $0.source.driver == item.source.driver && $0.nativeID && $0.sessionID == item.sessionID &&
+                        ($0.messages.starts(with: item.messages) || item.messages.starts(with: $0.messages))
+                }) {
+                    if item.messageCount > candidates[index].messageCount { candidates[index] = item }
+                    positions[item.selectionID] = index
+                    continue
+                }
+                guard counts[item.source, default: 0] < limit else { continue }
+                positions[item.selectionID] = candidates.count
                 counts[item.source, default: 0] += 1
                 candidates.append(item)
             }
         }
+        cache = next
         return candidates.sorted { ($0.updatedAt, $0.selectionID) > ($1.updatedAt, $1.selectionID) }
     }
 
-    // Keep metadata and the newest turns even for large, image-heavy desktop logs.
-    private static func transcriptLines(_ path: String) throws -> [Data] {
-        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+    // Read bounded blocks. A valid final object need not have a newline. An
+    // unfinished final write is retried on the next scan, never hashed as text.
+    private static func transcriptLines(_ path: String, visit: (Data, Bool) -> Void) throws {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw DomainError(VPErrorCode.invalidArgument) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
-        let size = try file.seekToEnd()
-        try file.seek(toOffset: 0)
-        let half = maxFileBytes / 2
-        let large = size > maxFileBytes
-        let head = try file.read(upToCount: large ? half : maxFileBytes) ?? Data()
-        func lines(_ data: Data) -> [Data] {
-            data.withUnsafeBytes { buffer in
-                guard let start = buffer.baseAddress else { return [] }
-                var result: [Data] = []
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw DomainError(VPErrorCode.invalidArgument) }
+        var carry = Data()
+        while let block = try file.read(upToCount: 1 << 20), !block.isEmpty {
+            try Task.checkCancellation()
+            block.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
                 var offset = 0
-                while offset < buffer.count,
-                      let newline = memchr(start + offset, 10, buffer.count - offset) {
-                    let end = start.distance(to: newline)
-                    result.append(data[offset..<end])
+                while let newline = memchr(base + offset, 10, bytes.count - offset) {
+                    let end = base.distance(to: newline)
+                    let slice = block[offset..<end]
+                    if carry.isEmpty {
+                        if !slice.isEmpty { visit(slice, true) }
+                    } else {
+                        carry.append(slice)
+                        visit(carry, true)
+                        carry = Data()
+                    }
                     offset = end + 1
                 }
-                result.append(data[offset...])
-                return result
+                carry.append(block[offset...])
             }
+            guard carry.count <= 64 << 20 else { throw DomainError(VPErrorCode.invalidArgument) }
         }
-        guard large else { return lines(head) }
-        try file.seek(toOffset: size - UInt64(half))
-        let tail = try file.read(upToCount: half) ?? Data()
-        return Array(lines(head).dropLast() + lines(tail).dropFirst())
+        if !carry.isEmpty { visit(carry, false) }
+    }
+
+    // Large tool results may contain megabytes of images. Only fast-path
+    // known, non-conversation envelopes. Other encodings take the JSON path.
+    private static let typeMarker = Data("\"type\":\"".utf8)
+    private static let nonConversation = [
+        "api-request-blob", "api-request-shape", "prompt_snapshot", "token_usage_record",
+        "compacted", "world_state", "event_msg\",\"payload\":{\"type\":\"item_completed",
+        "event_msg\",\"payload\":{\"type\":\"token_count",
+        "response_item\",\"payload\":{\"type\":\"reasoning",
+        "response_item\",\"payload\":{\"type\":\"function_call_output",
+        "response_item\",\"payload\":{\"type\":\"custom_tool_call_output"
+    ].map { Data(($0 + "\"").utf8) }
+
+    private static func skipLargeEnvelope(_ line: Data) -> Bool {
+        guard line.count > 2048, line.last == 125,
+              let marker = line.prefix(512).range(of: typeMarker) else { return false }
+        let value = line[marker.upperBound...]
+        return nonConversation.contains { value.starts(with: $0) }
     }
 
     private static func parseTranscriptFile(
         at path: String, source: HistorySource, modifiedAt: Date
     ) -> HistorySessionCandidate? {
-        guard let lines = try? transcriptLines(path) else { return nil }
+        var subagent = false
+        var incomplete = false
+        var hasID = false
         var projectPath: String?
         var client = source
         var sessionID = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
         var customTitle: String?
         var messages: [(role: String, text: String)] = []
         var previousKind: String?
-        for line in lines where !line.isEmpty {
+        var claudeOrdinals: [String: Int] = [:]
+        func consume(_ line: Data, _ terminated: Bool) {
+            if subagent || skipLargeEnvelope(line) || line.allSatisfy({ $0 == 32 || $0 == 9 || $0 == 13 }) { return }
             guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  let kind = object["type"] as? String else { continue }
+                  let kind = object["type"] as? String else {
+                if terminated { incomplete = true }
+                return
+            }
             let message: (role: String, text: String)?
+            let claudeID = source == .claudeProjects && object["isSidechain"] as? Bool != true ? object["uuid"] as? String : nil
+            if let claudeID, claudeOrdinals[claudeID] != nil { return }
+            defer {
+                if let claudeID { claudeOrdinals[claudeID] = messages.count }
+            }
             if source == .codexSessions {
                 guard kind == "session_meta" || kind == "event_msg" || kind == "response_item",
-                      let payload = object["payload"] as? [String: Any] else { continue }
+                      let payload = object["payload"] as? [String: Any] else { return }
                 projectPath = projectPath ?? payload["cwd"] as? String
                 if kind == "session_meta" {
                     let origin = (payload["originator"] as? String ?? "").lowercased()
                     let entry = (payload["source"] as? String)?.lowercased()
-                    if (payload["source"] as? [String: Any])?["subagent"] != nil || entry == "subagent" { return nil }
+                    if (payload["source"] as? [String: Any])?["subagent"] != nil || entry == "subagent" { subagent = true; return }
                     if ["codex desktop", "codex_desktop", "codex_app"].contains(origin) || entry == "desktop" {
                         client = .codexDesktop
                     } else if entry == "cli" || (entry == nil && ["codex_cli_rs", "codex_cli"].contains(origin)) {
                         client = .codexCLI
                     }
-                    if let id = payload["id"] as? String, !id.isEmpty { sessionID = id }
+                    if let id = payload["id"] as? String, !id.isEmpty { sessionID = id; hasID = true }
+                }
+                if kind == "event_msg", payload["type"] as? String == "thread_rolled_back" {
+                    guard let turns = payload["num_turns"] as? Int, turns > 0 else { incomplete = true; return }
+                    let starts = messages.indices.filter { messages[$0].role == "user" }
+                    if let start = starts.suffix(turns).first { messages.removeSubrange(start...) }
+                    previousKind = nil
+                    return
                 }
                 message = extractCodexText(payload: payload)
             } else {
-                if object["isSidechain"] as? Bool == true || object["isMeta"] as? Bool == true { continue }
+                if object["isSidechain"] as? Bool == true || object["isMeta"] as? Bool == true { return }
                 projectPath = projectPath ?? object["cwd"] as? String
-                if let id = object["sessionId"] as? String, !id.isEmpty { sessionID = id }
+                if let id = object["sessionId"] as? String, !id.isEmpty { sessionID = id; hasID = true }
                 let entry = (object["entrypoint"] as? String)?.lowercased()
                 if entry?.hasPrefix("claude-desktop") == true || entry == "desktop" {
                     client = .claudeDesktop
@@ -146,32 +247,42 @@ public enum HistoryImporter {
                 if kind == "custom-title" { customTitle = object["customTitle"] as? String }
                 message = extractClaudeText(object: object)
             }
-            guard let message else { continue }
+            guard let message else { return }
             let text = message.role == "user" ? cleanPrompt(message.text) : message.text
-            guard !text.isEmpty else { continue }
+            guard !text.isEmpty else { return }
+            // Claude Code can rewind by writing a new user prompt whose
+            // parent predates a prior user turn, without truncating the file.
+            if source == .claudeProjects, message.role == "user",
+               let parent = object["parentUuid"] as? String, let cutoff = claudeOrdinals[parent],
+               cutoff < messages.count, messages[cutoff...].contains(where: { $0.role == "user" }) {
+                messages.removeSubrange(cutoff...)
+                claudeOrdinals = claudeOrdinals.filter { $0.value <= cutoff }
+            }
             // Codex mirrors each turn as both an event and a response item.
             if source == .codexSessions, previousKind != kind,
                messages.last?.role == message.role, messages.last?.text == text {
                 previousKind = nil
-                continue
+                return
             }
             messages.append((message.role, text))
             previousKind = kind
         }
+        do {
+            try transcriptLines(path) { line, terminated in
+                autoreleasepool { consume(line, terminated) }
+            }
+        } catch { return nil }
+        guard !subagent else { return nil }
         guard let first = messages.first(where: { $0.role == "user" }) else { return nil }
         let name = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = (name.isEmpty ? first.text : name).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        var remaining = maxTranscriptCharacters
-        var rows: [ImportedMessage] = []
-        for message in messages.suffix(24).reversed() where remaining > 0 {
-            let text = String(message.text.prefix(remaining))
-            rows.append(ImportedMessage(speaker: message.role == "user" ? .user : .assistant, text: text))
-            remaining -= text.count
+        let rows = messages.map {
+            ImportedMessage(speaker: $0.role == "user" ? .user : .assistant, text: $0.text)
         }
         return HistorySessionCandidate(
             source: client, sessionID: sessionID, filePath: path, projectPath: projectPath,
             title: String(title.prefix(120)), updatedAt: modifiedAt, messageCount: rows.count,
-            messages: rows.reversed()
+            messages: rows, nativeID: hasID, incomplete: incomplete || rows.count > 60_000
         )
     }
 
@@ -232,141 +343,11 @@ public enum HistoryImporter {
     }
 }
 
-extension HostContext {
-    func scanHistoryImport(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        includePreview: Bool = false
-    ) -> VPHistoryImportScanResponse {
-        let candidates = HistoryImporter.scan(homeDirectory: homeDirectory)
-        return .with {
-            $0.sessions = candidates.map { candidate in
-                .with {
-                    $0.source = candidate.source.rawValue
-                    $0.sessionID = candidate.selectionID
-                    $0.projectPath = candidate.projectPath ?? ""
-                    $0.title = candidate.title
-                    $0.updatedAtMs = VPMap.millis(candidate.updatedAt)
-                    $0.messageCount = UInt32(candidate.messageCount)
-                    if includePreview {
-                        $0.preview = candidate.messages.suffix(3).map { message in
-                            .with {
-                                $0.fromUser = message.speaker == .user
-                                let text = EngineStore.truncateUTF8(message.text, maxBytes: 480)
-                                $0.text = text + (text.utf8.count < message.text.utf8.count ? "…" : "")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// Isolates the cache from engine transactions and UI callers.
+actor HistoryCatalog {
+    private var cache = HistoryImporter.Cache()
 
-    func runHistoryImport(
-        _ request: VPHistoryImportRunRequest,
-        commandID: String,
-        origin: Origin,
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
-    ) async throws -> VPHistoryImportRunResponse {
-
-        let requestedIDs = request.sessionIds
-        guard !requestedIDs.isEmpty, requestedIDs.count <= HistorySource.batchSize else {
-            throw DomainError(VPErrorCode.invalidArgument)
-        }
-        let candidates = HistoryImporter.scan(homeDirectory: homeDirectory)
-        let sourceFilter = request.source.trimmingCharacters(in: .whitespacesAndNewlines)
-        let eligible = candidates.filter { sourceFilter.isEmpty || $0.source.rawValue == sourceFilter }
-        // Preserve request order so the client can reconcile an interrupted batch.
-        // Never guess when a legacy, unqualified ID has more than one match.
-        let selected = try requestedIDs.map { id in
-            let matches = eligible.filter {
-                $0.selectionID == id || $0.sessionID == id || $0.source.driver + ":" + $0.sessionID == id
-            }
-            guard matches.count == 1, let candidate = matches.first else {
-                throw DomainError(VPErrorCode.invalidArgument)
-            }
-            return candidate
-        }
-        guard Set(selected.map(\.selectionID)).count == selected.count else {
-            throw DomainError(VPErrorCode.invalidArgument)
-        }
-        let instances = await processor.read { Array($0.instances.values) }
-        let available = instances.filter { $0.state.isRunnable }.sorted {
-            ($0.isDefault ? 0 : 1, $0.createdAt ?? .distantPast, $0.id)
-                < ($1.isDefault ? 0 : 1, $1.createdAt ?? .distantPast, $1.id)
-        }
-
-        // Resolve the whole batch before creating projects or threads.
-        let targets = try selected.map { candidate in
-            guard let target = available.first(where: { $0.driver == candidate.source.driver }) else {
-                throw DomainError(VPErrorCode.providerNotFound, ["driver": candidate.source.driver])
-            }
-            return target
-        }
-        var importedIDs: [String] = []
-        do {
-            for (candidate, target) in zip(selected, targets) {
-                let linkedProjectID = await resolveOrCreateProject(for: candidate.projectPath, origin: origin)
-                var spec = NewThread(
-                    projectID: linkedProjectID,
-                    title: candidate.title,
-                    workspaceMode: linkedProjectID == nil ? .scratch : .main,
-                    selection: ModelSelection(instance: target.id, model: target.preferences.defaultModel),
-                    runtimeMode: target.preferences.defaultRuntimeMode ?? .supervised
-                )
-                spec.importedHistory = candidate.messages
-                let subCommandID = CommandID.make().rawValue
-                let receipt = try await submit(.createThread(spec), commandID: subCommandID, origin: origin)
-                guard case let .thread(threadID, _) = receipt.result else {
-                    throw DomainError(VPErrorCode.hostInternal)
-                }
-                importedIDs.append(threadID.rawValue)
-            }
-        } catch {
-            guard !importedIDs.isEmpty else { throw error }
-            return .with {
-                $0.importedThreadIds = importedIDs
-                $0.failure = VPMap.error(error as? DomainError ?? DomainError(VPErrorCode.hostInternal))
-            }
-        }
-
-        return .with {
-            $0.importedThreadIds = importedIDs
-        }
-    }
-
-    private func resolveOrCreateProject(for rawPath: String?, origin: Origin) async -> ProjectID? {
-        guard let rawPath = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawPath.isEmpty,
-              let canonical = PathTools.canonical(rawPath) else {
-            return nil
-        }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: canonical, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return nil
-        }
-        if let existing = await processor.read({ state in
-            state.projects.values.first { PathTools.canonical($0.rootPath) == canonical }?.id
-        }) {
-            return existing
-        }
-
-        let info = await workspace().inspect(canonical)
-        let name = (canonical as NSString).lastPathComponent
-        let git = GitInfo(
-            isRepository: info.isRepository,
-            defaultBranch: info.defaultBranch,
-            currentBranch: info.currentBranch,
-            remoteURL: info.remoteURL
-        )
-        let receipt = try? await submit(
-            .addProject(rootPath: canonical, name: name, git: git),
-            commandID: CommandID.make().rawValue,
-            origin: origin
-        )
-        if case let .project(id, _) = receipt?.result {
-            return id
-        }
-        return nil
+    func sessions(home: String) -> [HistorySessionCandidate] {
+        HistoryImporter.scan(homeDirectory: home, limit: .max, cache: &cache)
     }
 }
