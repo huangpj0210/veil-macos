@@ -25,8 +25,8 @@ public struct HistorySessionCandidate: Sendable, Equatable {
 }
 
 /// Scans and imports local conversation transcripts (ONB-18).
-/// Strictly complies with C2: only `.jsonl` transcript files are read;
-/// credentials, tokens, and auth configs are never touched.
+/// Strictly complies with C2: only `.jsonl` transcript files and Devin's
+/// session store are read; credentials, tokens, and auth configs are never touched.
 public enum HistoryImporter {
     struct Cache {
         struct Entry {
@@ -128,6 +128,8 @@ public enum HistoryImporter {
                 candidates.append(item)
             }
         }
+        candidates += scanDevin(home: canonicalHome, limit: limit, cache: cache, next: &next)
+        if Task.isCancelled { return [] }
         cache = next
         return candidates.sorted { ($0.updatedAt, $0.selectionID) > ($1.updatedAt, $1.selectionID) }
     }
@@ -286,7 +288,7 @@ public enum HistoryImporter {
         )
     }
 
-    private static func cleanPrompt(_ raw: String) -> String {
+    static func cleanPrompt(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for tag in ["environment_context", "permissions instructions", "app-context", "system-reminder", "local-command-caveat"] {
             while text.hasPrefix("<" + tag + ">") {

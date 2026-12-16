@@ -11,7 +11,8 @@ public struct HistoryImportSelection: Sendable {
         case all, source(HistorySource), other
 
         public static let primary: [Self] = [
-            .source(.codexDesktop), .source(.codexCLI), .source(.claudeDesktop), .source(.claudeCLI)
+            .source(.codexDesktop), .source(.codexCLI), .source(.claudeDesktop), .source(.claudeCLI),
+            .source(.devinDesktop)
         ]
 
         public init(_ item: VPImportedSessionCandidate) {

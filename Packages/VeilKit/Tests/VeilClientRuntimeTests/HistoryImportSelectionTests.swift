@@ -33,14 +33,14 @@ struct HistoryImportSelectionTests {
         #expect(picker.visible == [other])
         picker.toggle([other.sessionID])
         picker.browse(.selected)
-        #expect(picker.queued.count == 5)
+        #expect(picker.queued.count == 6)
         picker.query = "excerpt 2"
         #expect(picker.visible == [other])
         picker.toggle([other.sessionID])
-        #expect(picker.queued.count == 4)
+        #expect(picker.queued.count == 5)
         #expect(picker.visible.isEmpty)
         picker.browse(.all)
-        #expect(picker.visible.count == 7)
+        #expect(picker.visible.count == 8)
         #expect(!other.canImport(using: ["codex"]))
     }
 
