@@ -39,7 +39,7 @@ jobs:
           PROTOC_GEN_SWIFT: .build/ci-tools/protoc-gen-swift
         run: make check
       - run: make build
-      - run: swift test --skip-build
+      - run: Scripts/test-ci.sh
 
   package:
     runs-on: macos-26

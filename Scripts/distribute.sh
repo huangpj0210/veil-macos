@@ -39,7 +39,16 @@ PY
   xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$work/export.plist" \
     -exportPath "$work/submission" -allowProvisioningUpdates
 fi
-xcodebuild -exportNotarizedApp -archivePath "$archive" -exportPath "$work/notarized"
+# An upload acknowledgement precedes Apple's review. Retry only pending reviews.
+for attempt in {1..60}; do
+  if xcodebuild -exportNotarizedApp -archivePath "$archive" -exportPath "$work/notarized" \
+      > "$work/validation.log" 2>&1; then break; fi
+  cat "$work/validation.log" >&2
+  if ! grep -q "processing and not ready" "$work/validation.log" || [[ $attempt == 60 ]]; then
+    exit 1
+  fi
+  sleep 30
+done
 signed="$work/notarized/Veil.app"
 codesign --verify --deep --strict "$signed"
 codesign -dv --verbose=4 "$signed" 2>&1 | grep -Fx "TeamIdentifier=$team"
