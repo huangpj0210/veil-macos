@@ -182,7 +182,6 @@ NETWORK_ALLOW = {
     "Packages/VeilHostKit/Sources/VeilHostServices/MCPConnectionTest.swift": "tests an MCP server the user configured",
     "Packages/VeilHostKit/Sources/VeilHostServices/MCPStdioBridge.swift": "bridges stdio MCP clients to the host's loopback server",
     "Packages/VeilHostKit/Sources/VeilHostServices/MCPStreamableHTTPProxy.swift": "proxies an MCP server the user configured",
-    "Packages/VeilKit/Sources/VeilClientRuntime/ReleaseCheck.swift": "checks for a newer Veil release",
     "Packages/VeilKit/Sources/VeilUI/MarkdownRemoteImage.swift": "images in rendered Markdown",
 }
 for rule, rx, allowed, home in [("credential handling", CREDENTIAL_RX, CREDENTIAL_ALLOW, CREDENTIAL_HOME),

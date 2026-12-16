@@ -107,7 +107,7 @@ Start protocol tracing in Host settings and reproduce the issue. Tracing default
 
 Export one connection or all captured connections. The local report includes versions, connection status, selected settings, checks and optional relative timing, direction, frame size and a fixed set of message categories. It omits message bodies, paths, native IDs and account names. This action neither enables the developer `--trace` option nor reads existing trace files.
 
-Release builds can pass `VEIL_RELEASE_REPOSITORY=OWNER/REPOSITORY` to `xcodebuild`. Builds with no configured repository make no update requests. Choose Check for Updates in What's New to query the [latest public GitHub release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release). Stable tags must look like `1.2.3` or `v1.2.3`. The app can open that repository's release page. Installation and host restart remain manual.
+Choose Veil → Check for Updates to read the signed feed from the latest stable GitHub Release. Sparkle selects the matching architecture, verifies the delta or full DMG and restarts the app after installation. Finish active tasks first. Development builds without a release source do not check for updates.
 
 ## Validation and remaining work
 

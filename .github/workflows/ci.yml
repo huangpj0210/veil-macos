@@ -96,26 +96,5 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, package]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: dmg-*
-          merge-multiple: true
-          path: dist
-      - name: Publish both builds and SHA-256 checksums
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          base="Veil-${GITHUB_REF_NAME#v}"
-          sha256sum "$base-arm64.dmg" "$base-x86_64.dmg" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Veil $GITHUB_REF_NAME" --generate-notes \
-            --notes "Apple Silicon: arm64 · Intel: x86_64. Drag Veil into Applications. Ad-hoc signed, not notarized by Apple." \
-            "$base-arm64.dmg" "$base-x86_64.dmg" SHA256SUMS
+  # Publication requires the distributor’s Xcode account and Sparkle key.
+  # Never promote ad-hoc CI artifacts to GitHub Releases. See Scripts/prepare-release.sh.

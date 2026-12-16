@@ -32,6 +32,7 @@ browser:
 
 # The generated project embeds the kernel bundle, so it must exist first.
 project: browser
+	Scripts/setup-sparkle.sh
 	xcodegen generate
 
 app: project

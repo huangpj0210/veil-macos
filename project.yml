@@ -105,6 +105,9 @@ targets:
             destination: resources
             subpath: Licenses
     dependencies:
+      - framework: .build/update-tools/Sparkle.framework
+        embed: true
+        codeSign: true
       - package: Veil
         product: VeilClientRuntime
       - package: Veil
@@ -134,6 +137,12 @@ targets:
         CFBundleDisplayName: Veil
         CFBundleName: Veil
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        SUFeedURL: "https://github.com/$(VEIL_RELEASE_REPOSITORY)/releases/latest/download/appcast-$(VEIL_UPDATE_ARCH).xml"
+        SUPublicEDKey: "3M3Q6rdvFs9eWQfolMe15Op2Ja2JTnysAK0PfqArjo0="
+        SUEnableAutomaticChecks: false
+        SUAutomaticallyUpdate: false
+        SURequireSignedFeed: true
+        SUVerifyUpdateBeforeExtraction: true
         VeilReleaseRepository: $(VEIL_RELEASE_REPOSITORY)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.developer-tools

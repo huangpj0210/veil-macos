@@ -13,6 +13,7 @@ if [[ "${BROWSER_CACHE_HIT:-false}" != true ]]; then
 fi
 lipo "$browser/Contents/MacOS/veil-browser" -verify_arch "$arch"
 codesign --verify --deep --strict "$browser"
+Scripts/setup-sparkle.sh
 xcodegen generate
 lock_dir=Veil.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
 mkdir -p "$lock_dir"
@@ -22,13 +23,13 @@ xcodebuild -quiet -project Veil.xcodeproj -scheme VeilMac -configuration Release
   -derivedDataPath "$derived" -destination 'generic/platform=macOS' \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
   ARCHS="$arch" ONLY_ACTIVE_ARCH=NO MARKETING_VERSION="$version" \
-  CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER:-1}" \
+  CURRENT_PROJECT_VERSION="$version" VEIL_UPDATE_ARCH="$arch" \
   VEIL_RELEASE_REPOSITORY="${GITHUB_REPOSITORY:-veildawn/veil-macos}" build
 
 app="$derived/Build/Products/Release/Veil.app"
 # Incremental Xcode builds can update SwiftPM resource plists after sealing
 # the app. Seal only the outer bundle, preserving the helpers' entitlements.
-codesign --force --sign - --options runtime --timestamp=none "$app"
+codesign --force --sign - --options runtime --timestamp=none --entitlements Apps/VeilMac/AdHoc.entitlements "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 contents="$app/Contents"
 for binary in "$contents"/MacOS/{Veil,veild,veil-browser} \

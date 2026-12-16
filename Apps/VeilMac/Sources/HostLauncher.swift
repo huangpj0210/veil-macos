@@ -49,6 +49,13 @@ enum HostLauncher {
 
     @MainActor private static var preparation: Task<Void, Never>?
 
+    private static let pendingUpdate = "VeilPendingHostUpdate"
+
+    static func notePendingUpdate(version: String) {
+        guard isStandardEnvironment, isInstalledInApplications, status == .enabled else { return }
+        UserDefaults.standard.set(version, forKey: pendingUpdate)
+    }
+
     @MainActor static func prepareOnLaunch() {
         guard isStandardEnvironment, preparation == nil else { return }
         let socket = LocalEndpoint.socketPath()
@@ -64,6 +71,15 @@ enum HostLauncher {
             // connection would mask a failed login item until the app quits.
             guard isInstalledInApplications else { return }
             do {
+                // Only refresh an opted-in agent after Sparkle actually replaced the app.
+                if let version = UserDefaults.standard.string(forKey: pendingUpdate),
+                   version == Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                   status == .enabled {
+                    let agent = SMAppService.agent(plistName: plistName)
+                    try await agent.unregister()
+                    try agent.register()
+                    UserDefaults.standard.removeObject(forKey: pendingUpdate)
+                }
                 try await recoverLoginItem(
                     enabled: { status == .enabled },
                     absent: { isHostAbsent(at: socket) },

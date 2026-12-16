@@ -4,6 +4,8 @@
 
 **A native macOS, local-first, open-source multi-agent coding console.**
 
+**0.1.0** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/Veil-0.1.0-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/Veil-0.1.0-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/SHA256SUMS)
+
 Run multiple AI coding agents in parallel from one native Mac workspace backed by a persistent local daemon (`veild`). Built in pure Swift (`SwiftUI` + `AppKit`), with zero cloud relays, zero telemetry, and no account or subscription lock-in.
 
 - **Platform**: macOS 14+ · Apple Silicon (`arm64`) and Intel (`x86_64`)
@@ -26,6 +28,10 @@ Veil solves this with a **local host daemon (`veild`)** as the single source of 
 ---
 
 ## Core Capabilities
+
+### From conversation to review
+
+Start a task from Home or track an existing conversation without losing its history, workspace or edits. Follow progress on the board, resolve blockers, inspect changes and request revisions or accept the result.
 
 ### 10 Built-in Agent Adapters (+ Replay)
 
@@ -120,7 +126,9 @@ Built on CEF (Chromium Embedded Framework) Alloy with zero-copy `CALayerHost` su
 
 ## Installing Veil
 
-Choose `arm64` for Apple Silicon or `x86_64` for Intel on [GitHub Releases](https://github.com/veildawn/veil-macos/releases). Open the DMG and drag Veil into Applications. These builds use ad-hoc signatures and have no Apple notarization. macOS may block the first launch.
+Choose `arm64` for Apple Silicon or `x86_64` for Intel on [GitHub Releases](https://github.com/veildawn/veil-macos/releases). Open the DMG and drag Veil into Applications.
+
+After installing 0.1.0, choose **Veil → Check for Updates**. Veil checks GitHub Releases on demand. Sparkle verifies the signed feed and offers a delta when available, falling back to the full DMG if needed. Finish active tasks before installing. Veil and its enabled background service will restart.
 
 ## Building from Source
 
@@ -182,7 +190,9 @@ Run `veil --help` for the full command list (`approve`, `deny`, `git`, `workspac
 
 Run `Scripts/package-dmg.sh arm64 0.1.0` or `Scripts/package-dmg.sh x86_64 0.1.0` in separate checkouts or one at a time. Both use the same generated project and browser staging directory. Output goes to `dist/`.
 
-CI builds both DMGs in parallel with tests. A manual run produces artifacts only. Pushing a tag such as `v0.1.0` publishes both DMGs and `SHA256SUMS` after all jobs pass.
+CI produces ad-hoc test artifacts only. For public distribution, use a Mac signed in to Xcode with cloud-managed Developer ID access. Set `VEIL_TEAM_ID` to your Apple team and run `Scripts/distribute.sh arm64 0.1.0` and `Scripts/distribute.sh x86_64 0.1.0` after building. If notarization is still pending, repeat the command with `export` as the third argument.
+
+Run `Scripts/prepare-release.sh 0.1.0` to verify both notarized apps, generate signed Sparkle feeds and build deltas from the previous stable release when available. Attach every file from the printed directory to the same GitHub Release tagged `v0.1.0`. Publish it as latest only after all assets have uploaded. Keep the matching Ed25519 key in `~/.config/veil-release/ed25519` outside Git and back it up securely. Forks must set their own `SUPublicEDKey` in `project.yml` and build with `GITHUB_REPOSITORY=owner/repo`.
 
 ## Design Principles & Compliance
 

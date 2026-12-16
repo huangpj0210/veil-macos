@@ -73011,31 +73011,31 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Manually check GitHub releases on demand without background telemetry."
+            "value" : "Check GitHub Releases manually. Finish running tasks before installing. Veil and its background service will restart."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "バックグラウンドのテレメトリなしで、必要時に手動で GitHub リリースを確認します。"
+            "value" : "GitHub Releases を手動で確認します。インストール前に実行中のタスクを完了してください。Veil とバックグラウンドサービスが再起動します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "백그라운드 원격 측정 없이 필요할 때 수동으로 GitHub 릴리스를 확인합니다."
+            "value" : "GitHub Releases를 수동으로 확인합니다. 설치 전에 실행 중인 작업을 완료하세요. Veil과 백그라운드 서비스가 다시 시작됩니다."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅在手动触发时检查 GitHub 发布版本，无后台联网遥测。"
+            "value" : "手动检查 GitHub 发布版本。安装时 Veil 和后台服务会重启，请先完成正在运行的任务。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "僅在手動觸發時檢查 GitHub 發佈版本，無後台聯網遙測。"
+            "value" : "手動檢查 GitHub 發佈版本。安裝時 Veil 和背景服務會重新啟動，請先完成執行中的任務。"
           }
         }
       }

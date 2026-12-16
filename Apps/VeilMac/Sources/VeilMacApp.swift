@@ -40,9 +40,9 @@ final class VeilAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct VeilMacApp: App {
     @NSApplicationDelegateAdaptor(VeilAppDelegate.self) private var appDelegate
+    @ObservedObject private var updates = AppUpdates.shared
     @State private var host = HostStore()
     @State private var settingsNavigation = SettingsNavigation()
-    @Environment(\.openSettings) private var openSettings
     @AppStorage(MacShortcut.key) private var shortcutOverrides = ""
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
     @AppStorage(VeilFontScale.storageKey) private var fontScaleRaw = VeilFontScale.standard.rawValue
@@ -85,9 +85,8 @@ struct VeilMacApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("menu.check_updates") {
-                    settingsNavigation.requestedCategory = .host
-                    openSettings()
-                }
+                    updates.check()
+                }.disabled(!updates.canCheck)
             }
             CommandGroup(replacing: .newItem) {
                 Button("menu.new_thread") { NotificationCenter.default.post(name: .veilNewThread, object: nil) }

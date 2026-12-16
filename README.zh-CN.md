@@ -4,6 +4,8 @@
 
 **面向 macOS 的开源单机原生多智能体开发控制台。**
 
+**0.1.0** · [Apple Silicon](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/Veil-0.1.0-arm64.dmg) · [Intel](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/Veil-0.1.0-x86_64.dmg) · [SHA256SUMS](https://github.com/veildawn/veil-macos/releases/download/v0.1.0/SHA256SUMS)
+
 在 Mac 上通过常驻后台的本地守护进程（`veild`）并行驱动多个编码智能体。全栈原生 Swift（`SwiftUI` + `AppKit`）构建，纯本地运行、零云端中继、零遥测、无商业订阅与账号体系绑定。
 
 - **运行环境**：macOS 14+ · Apple Silicon（`arm64`）和 Intel（`x86_64`）
@@ -26,6 +28,10 @@ Veil 以本地守护进程 `veild` 作为唯一事实来源，通过原生桌面
 ---
 
 ## 核心特性
+
+### 从对话到交付
+
+从首页创建任务，或把已有对话转为任务，保留历史、工作区和代码改动。在看板上查看进度、处理阻塞，交付时直接查看变更、要求修改或验收。
 
 ### 内置 10 家智能体适配器（+ 回放驱动）
 
@@ -120,7 +126,9 @@ Veil 直接运行**未经修改的官方 CLI**（自带订阅或密钥）：支�
 
 ## 安装 Veil
 
-从 [GitHub Releases](https://github.com/veildawn/veil-macos/releases) 下载对应的 DMG。Apple Silicon 选 `arm64`，Intel 选 `x86_64`。打开镜像，把 Veil 拖入「应用程序」。当前构建使用临时签名，未经 Apple 公证，macOS 可能会拦截首次启动。
+从 [GitHub Releases](https://github.com/veildawn/veil-macos/releases) 下载对应的 DMG。Apple Silicon 选 `arm64`，Intel 选 `x86_64`。打开镜像，把 Veil 拖入「应用程序」。
+
+安装 0.1.0 后，通过 **Veil → 检查更新** 查找新版本。应用只在手动检查时访问 GitHub Releases。确认安装后，Sparkle 验证签名并优先下载差分包。没有适用的差分包或差分更新失败时，会下载完整 DMG。安装会重启 Veil 和已启用的后台服务，请先完成运行中的任务。
 
 ## 从源码构建
 
@@ -182,7 +190,9 @@ veil doctor                                   # 运行宿主与本机环境诊�
 
 本地运行 `Scripts/package-dmg.sh arm64 0.1.0` 或 `Scripts/package-dmg.sh x86_64 0.1.0`，镜像输出到 `dist/`。两个架构共用生成的工程和浏览器目录，在同一工作区中请依次执行。
 
-CI 并行执行测试和两个架构的打包任务。手动触发仅生成构建产物。推送形如 `v0.1.0` 的标签后，所有检查通过才会将两个 DMG 和 `SHA256SUMS` 发布到 GitHub Releases。
+CI 只生成临时签名测试包。正式分发时，在已登录 Xcode 且有云端 Developer ID 权限的 Mac 上设置团队变量 `VEIL_TEAM_ID`。完成构建后依次执行 `Scripts/distribute.sh arm64 0.1.0` 和 `Scripts/distribute.sh x86_64 0.1.0`。如果公证仍在处理中，稍后在原命令末尾加上第三个参数 `export` 重新导出。
+
+运行 `Scripts/prepare-release.sh 0.1.0` 校验两个架构的公证结果，生成 Sparkle 签名清单，并在有上一正式版时尝试生成差分包。把输出目录里的全部文件上传到同一个 `v0.1.0` GitHub Release，上传完成后再发布为最新版。妥善备份保存在仓库外的 `~/.config/veil-release/ed25519` 更新私钥。派生版本需要在 `project.yml` 配置自己的 `SUPublicEDKey`，并在构建时设置 `GITHUB_REPOSITORY=owner/repo`。
 
 ## 设计原则与合规边界
 
