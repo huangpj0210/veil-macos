@@ -15,7 +15,7 @@ struct HistoryImportDevinTests {
         let queue = try DatabaseQueue(path: directory.appendingPathComponent("sessions.db").path)
         try queue.write { db in
             try db.execute(sql: """
-                CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, last_activity_at INTEGER NOT NULL,
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, last_activity_at INTEGER,
                                        title TEXT, main_chain_id INTEGER, hidden INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE message_nodes (session_id TEXT NOT NULL, node_id INTEGER NOT NULL, parent_node_id INTEGER,
                                             chat_message TEXT NOT NULL, metadata TEXT);
@@ -43,10 +43,12 @@ struct HistoryImportDevinTests {
             try node("compact", 12, 11, "sum", "system", "Summary of the previous thread", summarizedFrom: 5)
             try node("compact", 13, 12, "u3", "user", "Third question", user: true)
             try node("compact", 14, 13, "a3", "assistant", "Third answer")
+            try node("undated", 0, nil, "u", "user", "Missing timestamp", user: true)
             try node("hidden", 0, nil, "h", "user", "Hidden", user: true)
             try db.execute(sql: """
                 INSERT INTO sessions VALUES ('compact', '/tmp/demo', 1800000000, 'Compacted work', 14, 0),
-                                            ('hidden', '/tmp/demo', 1800000001, NULL, 0, 1)
+                                            ('hidden', '/tmp/demo', 1800000001, NULL, 0, 1),
+                                            ('undated', '/tmp/demo', NULL, NULL, 0, 0)
                 """)
         }
 

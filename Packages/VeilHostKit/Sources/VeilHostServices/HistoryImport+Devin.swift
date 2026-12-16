@@ -27,16 +27,18 @@ extension HistoryImporter {
                     """)
                 for session in sessions where candidates.count < limit {
                     try Task.checkCancellation()
-                    let id: String = session["id"]
-                    let head: Int64 = session["main_chain_id"]
-                    let updatedAt = Date(timeIntervalSince1970: Double(session["last_activity_at"] as Int64))
+                    guard let id = try? session.decode(String.self, forColumn: "id"),
+                          let head = try? session.decode(Int64.self, forColumn: "main_chain_id"),
+                          let timestamp = try? session.decode(Int64.self, forColumn: "last_activity_at") else { continue }
+                    let updatedAt = Date(timeIntervalSince1970: Double(timestamp))
                     let key = path + "#" + id
                     let entry: Cache.Entry
                     if let cached = cache.entries[key], cached.modified == updatedAt, cached.size == Int(head) {
                         entry = cached
                     } else {
-                        let parsed = try devinSession(db, id: id, head: head, title: session["title"],
-                                                      projectPath: session["working_directory"], path: path, updatedAt: updatedAt)
+                        let parsed = try devinSession(db, id: id, head: head, title: session.decode(String?.self, forColumn: "title"),
+                                                      projectPath: session.decode(String?.self, forColumn: "working_directory"),
+                                                      path: path, updatedAt: updatedAt)
                         entry = Cache.Entry(modified: updatedAt, size: Int(head), changed: timespec(), inode: 0, candidate: parsed)
                     }
                     entries[key] = entry
@@ -75,8 +77,14 @@ extension HistoryImporter {
             FROM message_nodes WHERE session_id = ? AND json_valid(chat_message)
             """, arguments: [id])
         while let row = try rows.next() {
-            nodes[row["node_id"]] = DevinNode(parent: row["parent_node_id"], summarizedFrom: row["summarized_from"],
-                                              messageID: row["message_id"], role: row["role"], text: row["text"])
+            let nodeID = try row.decode(Int64.self, forColumn: "node_id")
+            nodes[nodeID] = try DevinNode(
+                parent: row.decode(Int64?.self, forColumn: "parent_node_id"),
+                summarizedFrom: row.decode(Int64?.self, forColumn: "summarized_from"),
+                messageID: row.decode(String?.self, forColumn: "message_id"),
+                role: row.decode(String?.self, forColumn: "role"),
+                text: row.decode(String?.self, forColumn: "text")
+            )
         }
         var visited = Set<Int64>()
         var expanded = Set<Int64>()
