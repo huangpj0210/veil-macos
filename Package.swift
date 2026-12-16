@@ -3,7 +3,7 @@ import Foundation
 import PackageDescription
 
 // The whole repository is one package: one build graph and one lockfile.
-// Module rules (architecture §4.2): the Mac app, the CLI and every VeilKit
+// Module rules: the Mac app, the CLI and every VeilKit
 // module depend on VeilKit modules only; host modules carry no UI framework
 // and no localized text. `Scripts/check-architecture.sh` verifies both, and
 // `make build` turns on explicit target dependency import checking.
@@ -48,7 +48,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", .upToNextMinor(from: "1.41.0")),
         .package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMinor(from: "7.12.1")),
         .package(url: "https://github.com/apple/swift-argument-parser.git", .upToNextMinor(from: "1.8.2")),
-        // Persistent hash maps for the engine's resident projections (§6.3).
+        // Persistent hash maps for the engine's resident projections.
         .package(url: "https://github.com/apple/swift-collections.git", .upToNextMinor(from: "1.7.7")),
     ],
     targets: [
@@ -56,21 +56,21 @@ let package = Package(
         .target(name: "VeilProtocol", dependencies: [protobuf], path: "\(kit)/Sources/VeilProtocol"),
         .target(name: "VeilTransport", dependencies: ["VeilProtocol"], path: "\(kit)/Sources/VeilTransport"),
         .target(name: "VeilClientRuntime", dependencies: ["VeilProtocol", "VeilTransport", protobuf], path: "\(kit)/Sources/VeilClientRuntime"),
-        // Live surface frames for display: H.264 to sample buffers (§10.2).
+        // Live surface frames for display: H.264 to sample buffers.
         .target(name: "VeilMedia", path: "\(kit)/Sources/VeilMedia"),
         // Shared SwiftUI components and labels for the Mac app.
         .target(name: "VeilUI", dependencies: ["VeilClientRuntime", "VeilProtocol", "VeilMedia"], path: "\(kit)/Sources/VeilUI",
                 resources: [.process("Localizable.xcstrings"), .process("Assets.xcassets")]),
 
         // MARK: VeilHostKit
-        // forkpty and window size for the visible terminal (§9.5); the only C in the host.
+        // forkpty and window size for the visible terminal; the only C in the host.
         .target(name: "CVeilPTY", path: "\(hostKit)/Sources/CVeilPTY"),
         .target(name: "VeilSystem", dependencies: ["CVeilPTY"], path: "\(hostKit)/Sources/VeilSystem"),
         .target(name: "VeilEngine", dependencies: ["VeilProtocol", grdb, hashTrees], path: "\(hostKit)/Sources/VeilEngine"),
         .target(name: "VeilProviders", dependencies: ["VeilEngine", "VeilSystem", "VeilProtocol"], path: "\(hostKit)/Sources/VeilProviders"),
         .target(name: "VeilWorkspace", dependencies: ["VeilSystem"], path: "\(hostKit)/Sources/VeilWorkspace"),
         .target(name: "VeilToolchain", dependencies: ["VeilSystem"], path: "\(hostKit)/Sources/VeilToolchain"),
-        // The browser control layer over the CEF kernel (§10.4, design doc 03).
+        // The browser control layer over the CEF kernel.
         .target(name: "CVeilFile", path: "\(hostKit)/Sources/CVeilFile"),
         .target(name: "VeilSurfaces", dependencies: ["CVeilFile", "VeilEngine", "VeilSystem", "VeilProtocol"], path: "\(hostKit)/Sources/VeilSurfaces"),
         .target(

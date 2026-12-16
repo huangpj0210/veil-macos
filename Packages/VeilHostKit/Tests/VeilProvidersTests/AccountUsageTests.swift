@@ -25,12 +25,12 @@ import VeilProtocol
     }
 
     @Test func accountIdentityFollowsStrictEmailUsernameIDPriority() {
-        let byEmail = AccountIdentity.resolve(email: " a@b.com ", username: "user", id: "id-1")
-        #expect(byEmail?.name == "a@b.com")
+        let byEmail = AccountIdentity.resolve(email: " a@example.com ", username: "user", id: "id-1")
+        #expect(byEmail?.name == "a@example.com")
         #expect(byEmail?.kind == .email)
 
-        let byUser = AccountIdentity.resolve(email: "  ", username: " 水墨凝香 ", id: "id-1")
-        #expect(byUser?.name == "水墨凝香")
+        let byUser = AccountIdentity.resolve(email: "  ", username: " 示例用户 ", id: "id-1")
+        #expect(byUser?.name == "示例用户")
         #expect(byUser?.kind == .username)
 
         let byID = AccountIdentity.resolve(email: nil, username: "", id: " usr_99 ")
@@ -42,7 +42,7 @@ import VeilProtocol
 
     @Test func codexKeepsEachPoolOnceAndExtractsResetCreditsAndIdentity() throws {
         let read: JSONValue = [
-            "account": ["type": "chatgpt", "planType": "plus", "email": "hedy@veildawn.host", "workspaceName": "近水楼台"],
+            "account": ["type": "chatgpt", "planType": "plus", "email": "owner@example.com", "workspaceName": "示例团队"],
             "userId": "user-123",
         ]
         let base: JSONValue = ["limitId": "codex", "primary": ["windowDurationMins": 300, "usedPercent": 86],
@@ -67,9 +67,9 @@ import VeilProtocol
         ]
         let value = try #require(CodexMapping.account(read, limits: limits))
         #expect(value.credits == .init(amount: "12.350", unlimited: false, hasCredits: true))
-        #expect(value.accountName == "hedy@veildawn.host")
+        #expect(value.accountName == "owner@example.com")
         #expect(value.accountNameKind == .email)
-        #expect(value.workspaceName == "近水楼台")
+        #expect(value.workspaceName == "示例团队")
         #expect(value.layout == .cadenceArcs)
         #expect(value.accent == .emerald)
         #expect(value.resetCredits?.availableCount == 2)
@@ -84,7 +84,7 @@ import VeilProtocol
         #expect(redacted.workspaceName == nil)
         #expect(redacted.resetCredits == nil)
         let encodedRedacted = String(decoding: try JSONEncoder().encode(redacted), as: UTF8.self)
-        #expect(!encodedRedacted.contains("hedy@veildawn.host"))
+        #expect(!encodedRedacted.contains("owner@example.com"))
         #expect(!encodedRedacted.contains("acct-omit"))
         #expect(CodexMapping.account(read, limits: ["rateLimitResetCredits": ["availableCount": 1]])?.credits == nil)
         let unavailable: JSONValue = ["rateLimits": ["credits": ["hasCredits": true, "unlimited": true, "balance": "not a number"]]]
@@ -125,7 +125,7 @@ import VeilProtocol
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agyBin.path)
         let oauthJSON: JSONValue = [
             "token": ["access_token": "agy-secret-token"],
-            "id_token_email": "cicgor@gmail.com",
+            "id_token_email": "tester@example.com",
         ]
         try oauthJSON.serialized().write(to: cliDir.appendingPathComponent("antigravity-oauth-token"))
         let context = ProbeContext(
@@ -149,7 +149,7 @@ import VeilProtocol
             return (200, try body.serialized())
         })
         #expect(enriched.plan == "Google AI Ultra")
-        #expect(enriched.accountName == "cicgor@gmail.com")
+        #expect(enriched.accountName == "tester@example.com")
         #expect(enriched.accountNameKind == .email)
         #expect(enriched.layout == .poolMatrix)
         #expect(enriched.usage.count == 3)
@@ -169,14 +169,14 @@ import VeilProtocol
             ],
         ]
         let oauth: JSONValue = [
-            "emailAddress": "apple@veildawn.host",
+            "emailAddress": "member@example.com",
             "displayName": "Ly",
             "accountUuid": "acc-990c",
             "organizationType": "claude_pro",
         ]
         let account = try #require(try UsageMapping.claude(response, oauthAccount: oauth))
         #expect(account.plan == "pro")
-        #expect(account.accountName == "apple@veildawn.host")
+        #expect(account.accountName == "member@example.com")
         #expect(account.accountNameKind == .email)
         #expect(account.layout == .structuredStack)
         #expect(account.accent == .terracotta)
@@ -251,8 +251,8 @@ import VeilProtocol
             "https://auth.x.ai::user-secret": [
                 "key": .string(jwtToken),
                 "auth_mode": "oidc",
-                "email": "cicgor@gmail.com",
-                "first_name": "Veildawn",
+                "email": "tester@example.com",
+                "first_name": "Test User",
                 "user_id": "u-123",
                 "expires_at": .string(future),
             ],
@@ -275,7 +275,7 @@ import VeilProtocol
             return (200, try body.serialized())
         })
         #expect(account.plan == "supergrok")
-        #expect(account.accountName == "cicgor@gmail.com")
+        #expect(account.accountName == "tester@example.com")
         #expect(account.accountNameKind == .email)
         #expect(account.layout == .burnPace)
         #expect(account.accent == .amber)
@@ -367,8 +367,8 @@ import VeilProtocol
             }
             if request.url?.absoluteString == "https://api.kimi.ai/coding/v1/me" {
                 let profile: JSONValue = [
-                    "user_id": "cp6tfcaul723lqe3g3s0",
-                    "nickname": "水墨凝香",
+                    "user_id": "demo-user-123",
+                    "nickname": "示例用户",
                     "user_level_name": "Allegretto",
                 ]
                 return (200, try profile.serialized())
@@ -385,7 +385,7 @@ import VeilProtocol
             return (200, try body.serialized())
         })
         #expect(account.plan == "Allegretto")
-        #expect(account.accountName == "水墨凝香")
+        #expect(account.accountName == "示例用户")
         #expect(account.accountNameKind == .username)
         #expect(account.layout == .horizonTracks)
         #expect(account.accent == .cyan)
@@ -427,11 +427,11 @@ import VeilProtocol
                 "usageLimit": 50,
                 "usageLimitWithPrecision": .double(50.0),
             ]],
-            "userInfo": ["email": "cicgor@gmail.com", "userId": "omit-user-id"],
+            "userInfo": ["email": "tester@example.com", "userId": "omit-user-id"],
         ]
         let mapped = try #require(try UsageMapping.kiro(live))
         #expect(mapped.plan == "free")
-        #expect(mapped.accountName == "cicgor@gmail.com")
+        #expect(mapped.accountName == "tester@example.com")
         #expect(mapped.accountNameKind == .email)
         #expect(mapped.layout == .creditVault)
         #expect(mapped.accent == .violet)
@@ -500,13 +500,13 @@ import VeilProtocol
             ],
         ]
         let userInfoPayload: JSONValue = [
-            "displayName": "Veildawn",
-            "rawProfile": ["email": "70****40@qq.com", "user_id": "161729"],
+            "displayName": "Test User",
+            "rawProfile": ["email": "12****34@example.com", "user_id": "123456"],
         ]
         let mapped = try #require(try UsageMapping.zcode(quotaPayload, booster: boosterPayload, userInfo: userInfoPayload, family: "bigmodel"))
         #expect(mapped.kind == "bigmodel")
         #expect(mapped.plan == "max")
-        #expect(mapped.accountName == "70****40@qq.com")
+        #expect(mapped.accountName == "12****34@example.com")
         #expect(mapped.accountNameKind == .email)
         #expect(mapped.layout == .tieredRail)
         #expect(mapped.accent == .cobalt)
@@ -578,7 +578,7 @@ import VeilProtocol
         })
         #expect(fetched.kind == "zai")
         #expect(fetched.plan == "max")
-        #expect(fetched.accountName == "70****40@qq.com")
+        #expect(fetched.accountName == "12****34@example.com")
         #expect(fetched.accountNameKind == .email)
 
         let mcpAndRemainingPayload: JSONValue = [
@@ -939,7 +939,7 @@ import VeilProtocol
         let seenRequests = OSAllocatedUnfairLock(initialState: [(url: String, body: Data)]())
         let responseBody = try JSONValue.object([
             "userStatus": [
-                "email": "veildawo@gmail.com",
+                "email": "alice@example.com",
                 "planStatus": [
                     "planInfo": [
                         "planName": "Max",
@@ -958,7 +958,7 @@ import VeilProtocol
             return (200, responseBody)
         })
         #expect(fetched.plan == "Devin Max")
-        #expect(fetched.accountName == "veildawo@gmail.com")
+        #expect(fetched.accountName == "alice@example.com")
         #expect(fetched.usage.first?.usedPercent == 20)
         let firstRequest = seenRequests.withLock { $0.first }
         let sent = try #require(firstRequest)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails when the committed Swift code is out of date with Proto/ (§4.1).
+# Fails when the committed Swift code is out of date with Proto/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"

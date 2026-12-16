@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fails when user-visible text bypasses the String Catalogs (I18N-01, §19.5).
+"""Fails when user-visible text bypasses the String Catalogs (I18N-01).
 
 - Every catalog key is translated in every shipped language, with matching
   placeholders (including plural variations).

@@ -1,6 +1,6 @@
 # Veil developer entry points. Every Swift module, executable and test target
 # lives in the root Package.swift (one build graph, one lockfile); the Mac app
-# is assembled with XcodeGen + xcodebuild. See AGENTS.md for what each step guarantees.
+# is assembled with XcodeGen + xcodebuild.
 
 DEV_DATA ?= /tmp/veil-dev
 DEV_SOCKET ?= /tmp/veil-dev.sock

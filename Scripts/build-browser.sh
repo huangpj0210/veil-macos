@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds veil-browser.app (the CEF kernel, architecture §10.4) into .build/browser/.
+# Builds veil-browser.app (the CEF kernel) into .build/browser/.
 #
 # The CEF binary distribution is pinned below (OBS Project's proprietary-codecs
 # build for macOS) and verified by its pinned SHA-256 before use.
@@ -74,7 +74,7 @@ for helper in "$APP"/Contents/Frameworks/*.app; do
   fi
 done
 # Ad-hoc signature for local runs; release builds re-sign the integrated
-# component inside-out and notarize it as part of Veil.app (architecture §10.4 "分发与更新").
+# component inside-out and notarize it as part of Veil.app.
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "build-browser: $APP (CEF $CEF_SHORT)"

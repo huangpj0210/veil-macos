@@ -4,8 +4,8 @@
 - `agent.<driver>`: each vendor's mark from lobe-icons (MIT), pinned below,
   rendered by headless Chrome at 1x/2x/3x. CoreSVG cannot draw these SVGs
   as published (packed arc flags, blur filters), so the catalog gets PNGs.
-  The marks belong to their vendors: requirements §7.3 C6 asks for written
-  permission before any release that shows them.
+  The marks belong to their vendors. Obtain written permission before
+  releasing a build that shows them.
 - lobe-icons has no ZCode mark, so `agent.zcode` comes from the glyph in
   zai-org/ZCode (Apache-2.0), `packages/ui/src/assets/provider-icons/logo-zai.svg`
   at commit 82a618d43999, embedded below with its tile and outline removed.

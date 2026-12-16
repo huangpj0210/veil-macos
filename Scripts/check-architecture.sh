@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforces the module rules in AGENTS.md and architecture §4.2, §6.6, §19.1.
+# Checks module dependencies, process ownership and localization boundaries.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -121,7 +121,7 @@ for p in swift_files(["Packages", "Apps"], exclude_generated=False):
     text = p.read_text(encoding="utf-8", errors="replace")
     for i, line in enumerate(text.splitlines(), 1):
         if kill_rx.search(line):
-            errors.append(f"{p.relative_to(ROOT)}:{i}: never kill processes by name; only recorded process stamps (§6.6)")
+            errors.append(f"{p.relative_to(ROOT)}:{i}: never kill processes by name; only recorded process stamps")
 
 # 4. Hardcoded driver-name branching is forbidden outside VeilProviders and VeilToolchain/Manifest.swift.
 DRIVERS = r"(?:codex|claude|antigravity|kiro|grok|kimi|zcode|pi|opencode|devin|replay)"

@@ -30,6 +30,6 @@ protoc \
   --swift_opt=Visibility=Public \
   --swift_opt=FileNaming=DropPath \
   "$ROOT"/Proto/veil/vp/v1/*.proto
-# The operation table and schema fingerprint, from service.proto (§11.3, §11.4).
+# The operation table and schema fingerprint, from service.proto.
 "$ROOT/Scripts/gen-ops.py" "$OUT"
 echo "Generated: $(ls "$OUT")"

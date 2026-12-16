@@ -102,7 +102,7 @@ private extension JSONValue {
         let replay = Task { await recorded.run() }
         let instance = InstanceID("pin_x")
         let server = ZCodeAppServer(rpc: JSONRPCConnection(input: recorded.toClient, writer: { recorded.receive($0) }), process: nil, observer: nil)
-        let selection = ModelSelection(instance: instance, model: "7039641d-4a91-44d9-b22c-7f5565cbf8c5/glm-5.3", options: ["effort": "max"])
+        let selection = ModelSelection(instance: instance, model: "11111111-2222-4333-8444-555555555555/glm-5.3", options: ["effort": "max"])
         let request = SessionRequest(threadID: ThreadID("thr_x"), sessionID: SessionID("ses_x"), instanceID: instance,
                                      workspacePath: "/w", selection: selection, runtimeMode: .supervised, environment: [:])
         let session = try await server.openSession(request)

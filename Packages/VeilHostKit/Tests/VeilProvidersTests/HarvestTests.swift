@@ -179,7 +179,7 @@ import VeilProtocol
 
     @Test func zcodeHarvestReadsTheCatalogAndClosesTheSession() async throws {
         // Shapes as zcode 0.18.4 publishes them (recorded in the write-with-permission fixture).
-        let provider = "7039641d-4a91-44d9-b22c-7f5565cbf8c5"
+        let provider = "11111111-2222-4333-8444-555555555555"
         let server = ScriptedZCodeServer(answers: [
             "session/create": [
                 "session": ["sessionId": "sess_harvest"],
@@ -342,7 +342,7 @@ import VeilProtocol
     }
 
     @Test func zcodeHarvestCapturesSlashCommands() async throws {
-        let provider = "7039641d-4a91-44d9-b22c-7f5565cbf8c5"
+        let provider = "11111111-2222-4333-8444-555555555555"
         let server = ScriptedZCodeServer(answers: [
             "session/create": [
                 "session": ["sessionId": "sess_harvest"],

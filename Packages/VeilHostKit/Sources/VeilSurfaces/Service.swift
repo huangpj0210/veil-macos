@@ -135,7 +135,7 @@ final class LivePage: Sendable {
     }
 }
 
-/// The browser control layer (architecture §10.4, design doc 03): owns the
+/// The browser control layer: owns the
 /// kernel process, the pages, the task spaces' serial lanes, viewers and
 /// people's input. Control state lives in the engine; this service asks for
 /// changes with commands and reconciles the kernel to what was committed.

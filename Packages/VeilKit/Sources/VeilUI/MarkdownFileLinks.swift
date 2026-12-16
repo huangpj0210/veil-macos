@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 /// Parsed file reference from an inline Markdown code span such as
-/// `ConversationView.swift:42` or `docs/README.md#L10-L20`.
+/// `ConversationView.swift:42` or `README.md#L10-L20`.
 public struct MarkdownFileReference: Equatable, Sendable {
     public let path: String
     public let line: Int?

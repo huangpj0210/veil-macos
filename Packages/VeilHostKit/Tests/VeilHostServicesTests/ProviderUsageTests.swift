@@ -30,9 +30,9 @@ private actor UsageDriver: ProviderDriver {
                 .init(usedPercent: 86.25, kind: .monthly, isBonus: true),
             ],
             credits: .init(amount: "0", unlimited: false, hasCredits: false),
-            accountName: "hedy@veildawn.host",
+            accountName: "owner@example.com",
             accountNameKind: .email,
-            workspaceName: "近水楼台",
+            workspaceName: "示例团队",
             resetCredits: .init(availableCount: 2, items: [.init(title: "Full reset", expiresAt: Date(timeIntervalSince1970: 1_800_100_000))]),
             layout: .cadenceArcs,
             accent: .emerald
@@ -62,9 +62,9 @@ private actor UsageDriver: ProviderDriver {
         #expect(reply.checkedAtMs > 0)
         #expect(reply.account.hasCredits && reply.account.credits.amount == "0")
         #expect(reply.account.plan == "team")
-        #expect(reply.account.accountName == "hedy@veildawn.host")
+        #expect(reply.account.accountName == "owner@example.com")
         #expect(reply.account.accountNameKind == .email)
-        #expect(reply.account.workspaceName == "近水楼台")
+        #expect(reply.account.workspaceName == "示例团队")
         #expect(reply.account.layout == .cadenceArcs)
         #expect(reply.account.accent == .emerald)
         #expect(reply.account.resetCredits.availableCount == 2)
